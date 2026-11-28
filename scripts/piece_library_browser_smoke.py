@@ -10,13 +10,22 @@ sys.path.insert(0, str(ROOT))
 
 
 def check_browser(url, directory):
-    from openpyxl import load_workbook
+    from openpyxl import Workbook, load_workbook
     from playwright.sync_api import expect, sync_playwright
     from scripts.browser_smoke import login
     from scripts.generate_pdf_demo import generate
     from scripts.project_browser_smoke import menu
 
     generate(directory)
+    piece_file = directory / 'equipo.xlsx'
+    workbook = Workbook()
+    workbook.active.title = 'Datos'
+    workbook.active['B2'] = '00123'
+    workbook.save(piece_file)
+    workbook.create_sheet('Inspección')['B2'] = 'Hoja seleccionada'
+    multiple_sheets = directory / 'equipo-multihoja.xlsx'
+    workbook.save(multiple_sheets)
+    workbook.close()
     errors = []
     with sync_playwright() as playwright, playwright.chromium.launch(channel='chrome', headless=True) as browser:
         page = browser.new_page(viewport={'width': 1280, 'height': 960})
@@ -29,6 +38,11 @@ def check_browser(url, directory):
             page.locator('#btnImportMotorRecord').click()
             page.locator('#pieceCreateCategory').select_option(label='Motores')
             page.locator('#pieceCreateName').fill(name)
+
+        def attach_piece(file):
+            with page.expect_file_chooser() as chooser:
+                page.locator('#pieceCreateImport').click()
+            chooser.value.set_files(file)
 
         def save_piece(name, sheet):
             expect(page.locator('#workbookEditorSheet')).to_have_value(sheet)
@@ -44,18 +58,36 @@ def check_browser(url, directory):
         page.locator('#pieceCreateBlank').click()
         save_piece('Ficha base', '1')
 
+        page.locator('#savedMotorsSearch').fill('solo la ficha anterior')
+        expect(page.locator('#savedMotorsList article')).to_have_count(0)
         start_piece('Ficha importada')
-        with page.expect_file_chooser() as chooser:
-            page.locator('#pieceCreateImport').click()
-        chooser.value.set_files({
-            'name': 'equipo.csv', 'mimeType': 'text/csv',
-            'buffer': b'Campo;Valor\nSerie;00123\n',
+        attach_piece(piece_file)
+        expect(page.locator('#savedMotorsList article', has_text='Ficha importada')).to_be_visible()
+        expect(page.locator('#workbookEditorClose')).to_be_hidden()
+
+        start_piece('Ficha importada')
+        attach_piece(multiple_sheets)
+        page.locator('#pieceCreateSheet').select_option(label='Inspección')
+        page.locator('#pieceCreateSave').click()
+        expect(page.locator('#pieceCreateStatus')).to_contain_text('Ya existe una pieza')
+        page.locator('#pieceCreateName').fill('Ficha de inspección')
+        page.locator('#pieceCreateSave').click()
+        card = page.locator('#savedMotorsList article', has_text='Ficha de inspección')
+        card.get_by_role('button', name='Ver ficha').click()
+        expect(page.locator('#workbookEditorSheet')).to_have_value('Inspección')
+        expect(page.locator('#workbookEditorSheet option')).to_have_count(1)
+        page.locator('#workbookEditorClose').click()
+
+        start_piece('Ficha CSV')
+        attach_piece({
+            'name': 'serie.csv', 'mimeType': 'text/csv',
+            'buffer': b'Campo;Valor\nSerie;00456\n',
         })
-        save_piece('Ficha importada', 'equipo')
+        expect(page.locator('#savedMotorsList article', has_text='Ficha CSV')).to_be_visible()
 
         page.reload()
         page.locator('#btnSavedMotors').click()
-        expect(page.locator('#savedMotorsList article')).to_have_count(2)
+        expect(page.locator('#savedMotorsList article')).to_have_count(4)
         page.locator('#btnSavedMotorsBack').click()
         page.locator('#btnGoToPdfSection').click()
         with page.expect_response('**/api/pdf/plans/import/') as imported:
@@ -94,7 +126,7 @@ def check_browser(url, directory):
         finally:
             workbook.close()
         assert not errors, errors
-        print('PASS: pieces survive reload, can be used by new and existing buttons, and persist in saved PDF plans')
+        print('PASS: Excel and CSV imports save to the catalog, and pieces persist in saved PDF plans')
 
 
 if __name__ == '__main__':
