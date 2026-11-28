@@ -1,0 +1,103 @@
+"""Check that catalog pieces persist and can be assigned to a PDF button."""
+
+from io import BytesIO
+from pathlib import Path
+import sys
+from urllib.parse import urljoin
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+def check_browser(url, directory):
+    from openpyxl import load_workbook
+    from playwright.sync_api import expect, sync_playwright
+    from scripts.browser_smoke import login
+    from scripts.generate_pdf_demo import generate
+    from scripts.project_browser_smoke import menu
+
+    generate(directory)
+    errors = []
+    with sync_playwright() as playwright, playwright.chromium.launch(channel='chrome', headless=True) as browser:
+        page = browser.new_page(viewport={'width': 1280, 'height': 960})
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(url)
+        login(page, 'empleado', open_import=False)
+        page.locator('#btnSavedMotors').click()
+
+        def start_piece(name):
+            page.locator('#btnImportMotorRecord').click()
+            page.locator('#pieceCreateCategory').select_option(label='Motores')
+            page.locator('#pieceCreateName').fill(name)
+
+        def save_piece(name, sheet):
+            expect(page.locator('#workbookEditorSheet')).to_have_value(sheet)
+            page.locator('#workbookEditorSaveMotor').click()
+            expect(page.locator('#motorRegisterName')).to_have_value(name)
+            with page.expect_response('**/api/piece-library/register/') as registered:
+                page.locator('#btnConfirmRegisterMotor').click()
+            assert registered.value.status == 201, registered.value.text()
+            page.locator('#workbookEditorClose').click()
+            expect(page.locator('#savedMotorsList')).to_contain_text(name)
+
+        start_piece('Ficha base')
+        page.locator('#pieceCreateBlank').click()
+        save_piece('Ficha base', '1')
+
+        start_piece('Ficha importada')
+        with page.expect_file_chooser() as chooser:
+            page.locator('#pieceCreateImport').click()
+        chooser.value.set_files({
+            'name': 'equipo.csv', 'mimeType': 'text/csv',
+            'buffer': b'Campo;Valor\nSerie;00123\n',
+        })
+        save_piece('Ficha importada', 'equipo')
+
+        page.reload()
+        page.locator('#btnSavedMotors').click()
+        expect(page.locator('#savedMotorsList article')).to_have_count(2)
+        page.locator('#btnSavedMotorsBack').click()
+        page.locator('#btnGoToPdfSection').click()
+        with page.expect_response('**/api/pdf/plans/import/') as imported:
+            page.locator('#pdfFileInput').set_input_files(directory / 'plano_pdf_configurable.pdf')
+        plan = imported.value.json()
+        expect(page.locator('#pdfViewport canvas')).to_be_visible()
+        page.locator('#btnPdfFullscreen').click()
+        menu(page, 'add')
+        page.locator('#newButtonOrigin').select_option('piece')
+        page.locator('#newButtonPiece').select_option(label='Motores - Ficha base')
+        page.locator('#btnConfirmNewButton').click()
+        expect(page.locator('#fullscreenAddMarker')).to_have_attribute('aria-pressed', 'true')
+        box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
+        page.mouse.click(box['x'] + box['width'] * .25, box['y'] + box['height'] * .4)
+        expect(page.locator('#workbookEditorSheet')).to_have_value('Motores-Ficha base')
+        page.locator('#workbookEditorClose').click()
+
+        menu(page, 'saved-motors')
+        imported_piece = page.locator('#savedMotorPicker article', has_text='Ficha importada')
+        imported_piece.get_by_role('button', name='Usar en botón seleccionado').click()
+        expect(page.locator('#workbookEditorSheet')).to_have_value('Motores-Ficha importada')
+        page.locator('#workbookEditorClose').click()
+
+        with page.expect_response('**/api/projects/pdf/*/save/') as saved:
+            page.locator('#fullscreenSavePlan').click()
+        assert saved.value.ok, saved.value.text()
+        page.reload()
+        page.wait_for_function('appState.authReady && appState.user')
+        published = page.request.get(urljoin(url, plan['detail_url'])).json()
+        marker, = published['markers']
+        assert marker['sheet_name'] == 'Motores-Ficha importada', marker
+        response = page.request.get(urljoin(url, marker['workbook']['download_url']))
+        workbook = load_workbook(BytesIO(response.body()), read_only=True)
+        try:
+            assert workbook[marker['sheet_name']]['B2'].value == '00123'
+        finally:
+            workbook.close()
+        assert not errors, errors
+        print('PASS: pieces survive reload, can be used by new and existing buttons, and persist in saved PDF plans')
+
+
+if __name__ == '__main__':
+    from scripts import browser_smoke
+    browser_smoke.check_browser = check_browser
+    browser_smoke.main()

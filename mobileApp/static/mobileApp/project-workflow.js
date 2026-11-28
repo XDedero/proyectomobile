@@ -494,7 +494,7 @@
         // Keep controls that operate on the current button usable while editing.
         if (window.workbookEditor?.visible || document.querySelector('.modal.show, .app-confirm[open]') || !byId('pdfMarkerDialog').hidden) return false;
         return !(target.closest('button, input, select, textarea, label, a') && target.closest(
-            '#fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnMoveCadMarker, #btnPdfCopyButton, #btnCadCopyButton, .plan-size-control'
+            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnMoveCadMarker, #btnPdfCopyButton, #btnCadCopyButton, .plan-size-control'
         ));
     }
     function resetOutsideClicks() {
