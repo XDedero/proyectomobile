@@ -303,9 +303,10 @@
                 throw error;
             }
         }
-        // Check the server while the local store opens, but finish loading the
-        // cached identity before applying the response or falling back offline.
-        const sessionRequest=url.pathname==='/api/auth/session/' ? send() : null;
+        // The home page can start its first request before loading any modules.
+        // Wait for the cached identity before applying it or falling back offline.
+        const sessionRequest=url.pathname==='/api/auth/session/'&&method==='GET'
+            ? (window.appStartupSession?.take()||send()) : null;
         sessionRequest?.catch(()=>{});
         await ready;
         const owner=account?.id;

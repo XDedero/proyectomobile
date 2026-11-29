@@ -9,7 +9,8 @@
     let refreshFlight = null;
     let refreshTimer = null;
     let redirectingToCompany = false;
-    const sessionChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('planos-auth-session') : null;
+    const sessionChannel = window.appStartupSession?.channel ??
+        (typeof BroadcastChannel === 'function' ? new BroadcastChannel('planos-auth-session') : null);
     const modulesReady = new Promise(resolve => {
         document.addEventListener('DOMContentLoaded', resolve, { once: true });
     });
