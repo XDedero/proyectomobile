@@ -1,4 +1,5 @@
 """Administrator-managed accounts and personal password changes."""
+import re
 from uuid import uuid4
 
 from django.conf import settings
@@ -15,7 +16,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_http_methods, require_POST
 
-from .accounts import (application_role, can_edit_user, invalidate_user_sessions, is_primary_administrator,
+from .accounts import (application_role, can_edit_user, invalidate_sessions, invalidate_user_sessions, is_primary_administrator,
                        next_test_rut, normalize_rut, rut_in_use, user_data, validate_account_password, validate_name)
 from .access import is_administrator
 from .management_views import administrators_only
@@ -103,23 +104,83 @@ def ensure_other_administrator(user):
         raise ValidationError('Debe conservarse al menos un administrador activo.')
 
 
+@transaction.atomic
+def manage_company_member(request, owner, action, data):
+    from . import shared_accounts
+    from .company_access import SESSION_KEY, company_user_data
+    from .tenant_runtime import using_schema, workspace_user
+
+    if not isinstance(owner, CompanyAdminSetup) or not is_primary_administrator(request.user):
+        return error_response('Solo el administrador principal puede modificar o eliminar a otros usuarios.', 403)
+    value = data.get('id')
+    identifier = re.fullmatch(r'member:([1-9][0-9]{0,18})', value) if isinstance(value, str) else None
+    if identifier is None:
+        raise ValidationError('Seleccione un empleado válido de su empresa.')
+    with using_schema(settings.PLANOS_DATABASE_SCHEMA), transaction.atomic():
+        Company.objects.select_for_update().get(pk=RELONCAVI_COMPANY_ID)
+        owner = get_object_or_404(CompanyAdminSetup.objects.select_for_update(), pk=owner.pk)
+        member = get_object_or_404(
+            CompanyAccount.objects.select_for_update(), pk=int(identifier[1]), company_id=owner.company_id,
+        )
+        member_pk = member.pk
+        if action == 'delete':
+            member.delete()
+        else:
+            for field, label in (('first_name', 'nombre'), ('last_name', 'apellido')):
+                if field in data and data[field] != getattr(member, field):
+                    setattr(member, field, validate_name(data[field], label))
+            rut = normalize_rut(data.get('rut', member.rut))
+            if rut != member.rut and (rut_in_use(rut) or (settings.APP_SHARED_ACCOUNTS and shared_accounts.account_rut_exists(rut))):
+                raise ValidationError('Ya existe un usuario con ese RUT.')
+            role = data.get('role', member.role)
+            if role not in UserProfile.Role.values:
+                raise ValidationError('Seleccione un rol válido para la cuenta.')
+            requires_login = role != member.role or rut != member.rut or 'password' in data
+            member.rut, member.role = rut, role
+            if 'password' in data:
+                validate_account_password(data['password'], rut=rut, first_name=member.first_name, last_name=member.last_name)
+                member.password_hash = make_password(data['password'])
+            member.save(update_fields=['first_name', 'last_name', 'rut', 'role', 'password_hash'])
+            if requires_login:
+                def member_session(session):
+                    entry = session.get(SESSION_KEY, {})
+                    return not entry.get('administrator') and entry.get('id') == str(member_pk)
+                invalidate_sessions(member_session)
+        CompanyAudit.objects.create(company_id=owner.company_id, company_code=owner.company_id, actor=owner.rut,
+                                    action='usuario_eliminado' if action == 'delete' else 'usuario_actualizado')
+
+    mirror = get_user_model().objects.filter(username=f'company_member_{member_pk}')
+    if action == 'delete':
+        # Keep the workspace user ID for existing plans and release the RUT for future accounts.
+        UserProfile.objects.filter(user__in=mirror).delete()
+        mirror.update(is_active=False)
+        return JsonResponse({'deleted': True})
+    if mirror.exists():
+        workspace_user(member)
+    return JsonResponse({
+        'user': company_user_data(member, can_manage_members=True),
+        'requires_login': requires_login,
+        'message': 'Cambios guardados. El usuario debe volver a iniciar sesión.' if requires_login else 'Usuario actualizado.',
+    })
+
+
 @require_POST
 @administrators_only
 def manage_user(request):
-    from .tenant_runtime import workspace
     try:
         data = json_body(request)
         action = data.get('action', 'update')
         if action == 'create':
             return create_user(request, data)
-        if workspace.get() is not None:
-            return error_response('Los usuarios de esta empresa cambian su contraseña desde su propia cuenta.', 403)
         if action not in ('update', 'delete'):
             raise ValidationError('La acción de usuario no es válida.')
+        company_account = getattr(request, 'company_account', None)
+        if company_account is not None:
+            return manage_company_member(request, company_account, action, data)
         with transaction.atomic():
             user = get_object_or_404(get_user_model().objects.select_for_update(), pk=record_id(data))
             if not can_edit_user(request.user, user):
-                return error_response('No puede modificar ni eliminar la cuenta de otro administrador.', 403)
+                return error_response('Solo el administrador principal puede modificar o eliminar a otros usuarios.', 403)
             previous_role = application_role(user)
             if action == 'delete':
                 if user.pk == request.user.pk:

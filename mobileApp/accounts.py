@@ -95,12 +95,16 @@ def next_test_rut():
     raise ValidationError('No se pudo asignar un RUT de prueba.')
 
 
-def invalidate_user_sessions(user_id):
-    """A role change takes effect only after the affected user signs in again."""
+def invalidate_sessions(matches):
     ids = [session.pk for session in Session.objects.filter(expire_date__gt=timezone.now())
-           if str(session.get_decoded().get('_auth_user_id')) == str(user_id)]
+           if matches(session.get_decoded())]
     if ids:
         Session.objects.filter(pk__in=ids).delete()
+
+
+def invalidate_user_sessions(user_id):
+    """A role change takes effect only after the affected user signs in again."""
+    invalidate_sessions(lambda session: str(session.get('_auth_user_id')) == str(user_id))
 
 
 def is_primary_administrator(user):
@@ -111,10 +115,7 @@ def is_primary_administrator(user):
 
 def can_edit_user(actor, user):
     from .authorization import is_administrator
-    profile = getattr(user, 'app_profile', None)
-    administrator = profile.role == 'administrator' if profile else (
-        user.is_superuser or (user.is_staff and user.has_perm('mobileApp.administer_application')))
-    return is_administrator(actor) and (actor.pk == user.pk or not administrator or is_primary_administrator(actor))
+    return is_administrator(actor) and (actor.pk == user.pk or is_primary_administrator(actor))
 
 
 def user_data(user):

@@ -1,4 +1,4 @@
-"""Only the primary admin can manage other admins; any admin can grant the role."""
+"""Only the primary administrator can manage other users."""
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -40,8 +40,10 @@ class PrimaryAdministratorTests(TestCase):
         self.assertEqual(UserProfile.objects.filter(is_primary_administrator=True).count(), 1)
         self.assertFalse(is_primary_administrator(self.administrator))
 
-    def test_administrators_can_grant_roles_but_only_primary_can_manage_other_administrators(self):
-        granted = self.post(self.administrator, id=self.worker.pk, role='administrator')
+    def test_only_primary_can_grant_roles_edit_or_delete_other_users(self):
+        for changes in ({'role': 'administrator'}, {'first_name': 'Cambio'}, {'action': 'delete'}):
+            self.assertEqual(self.post(self.administrator, id=self.worker.pk, **changes).status_code, 403)
+        granted = self.post(self.primary, id=self.worker.pk, role='administrator')
         self.assertEqual(granted.status_code, 200, granted.content)
         self.worker.refresh_from_db()
         self.assertEqual(self.worker.app_profile.role, 'administrator')
@@ -66,10 +68,10 @@ class PrimaryAdministratorTests(TestCase):
         self.assertFalse(self.administrator.app_profile.is_primary_administrator)
         self.assertEqual(UserProfile.objects.filter(is_primary_administrator=True).count(), 1)
 
-    def test_primary_can_edit_self_and_regular_administrator_keeps_own_and_worker_edits(self):
+    def test_regular_administrator_can_edit_only_their_own_account(self):
         self.assertEqual(self.post(self.primary, id=self.primary.pk, first_name='Principal').status_code, 200)
         self.assertEqual(self.post(self.administrator, id=self.administrator.pk, first_name='Usuario').status_code, 200)
-        self.assertEqual(self.post(self.administrator, id=self.worker.pk, first_name='Trabajador').status_code, 200)
+        self.assertEqual(self.post(self.administrator, id=self.worker.pk, first_name='Trabajador').status_code, 403)
         self.client.force_login(self.primary)
         primary_data = self.client.get(reverse('management_data')).json()
         self.assertTrue(primary_data['can_manage_administrators'])
@@ -78,10 +80,10 @@ class PrimaryAdministratorTests(TestCase):
         self.assertTrue(other['can_delete'])
         self.client.force_login(self.administrator)
         regular_data = self.client.get(reverse('management_data')).json()
-        self.assertTrue(regular_data['can_manage_administrators'])
-        primary = next(user for user in regular_data['users'] if user['id'] == self.primary.pk)
-        self.assertFalse(primary['can_edit'])
-        self.assertFalse(primary['can_delete'])
+        self.assertFalse(regular_data['can_manage_administrators'])
+        for user in regular_data['users']:
+            self.assertEqual(user['can_edit'], user['id'] == self.administrator.pk)
+            self.assertFalse(user['can_delete'])
 
     def test_django_admin_cannot_be_used_to_grant_primary_or_administrator_privileges(self):
         model_admin = admin.site._registry[get_user_model()]
@@ -93,6 +95,9 @@ class PrimaryAdministratorTests(TestCase):
         self.client.force_login(self.administrator)
         self.assertEqual(self.client.get(reverse('admin:auth_user_add')).status_code, 403)
         self.assertEqual(self.client.post(reverse('admin:auth_user_password_change', args=[self.primary.pk]), {}).status_code, 403)
+        for name in ('auth_user_change', 'auth_user_password_change', 'auth_user_delete'):
+            self.assertEqual(self.client.post(reverse('admin:' + name, args=[self.worker.pk]), {}).status_code, 403)
+        self.assertFalse(model_admin.has_delete_permission(request))
         self.client.force_login(self.primary)
         self.assertEqual(self.client.get(reverse('admin:auth_user_add')).status_code, 403)
         request.user = self.primary
@@ -109,7 +114,7 @@ class PrimaryAdministratorTests(TestCase):
         self.administrator.save()
         self.administrator.user_permissions.set(Permission.objects.all())
         self.assertFalse(is_primary_administrator(self.administrator))
-        self.assertEqual(self.post(self.administrator, id=self.worker.pk, role='administrator').status_code, 200)
+        self.assertEqual(self.post(self.administrator, id=self.worker.pk, role='administrator').status_code, 403)
         for target in (self.primary, self.worker):
             for changes in ({'first_name': 'Cambio'}, {'role': 'worker'}, {'action': 'delete'}):
                 with self.subTest(target=target.username, changes=changes):

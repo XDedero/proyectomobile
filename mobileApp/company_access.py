@@ -28,7 +28,7 @@ def usable_companies():
     return Company.objects.filter(legacy | provisioned, drive_ready=True)
 
 
-def company_user_data(account):
+def company_user_data(account, *, can_manage_members=False):
     owner = isinstance(account, CompanyAdminSetup)
     role = UserProfile.Role.ADMINISTRATOR if owner else account.role
     return {
@@ -36,7 +36,7 @@ def company_user_data(account):
         'name': f'{account.first_name} {account.last_name}',
         'first_name': account.first_name, 'last_name': account.last_name, 'rut': account.rut,
         'role': role, 'primary_administrator': owner, 'is_active': True,
-        'can_edit': False, 'can_delete': False,
+        'can_edit': can_manage_members and not owner, 'can_delete': can_manage_members and not owner,
     }
 
 

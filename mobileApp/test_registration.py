@@ -123,8 +123,8 @@ class AccountManagementTests(TestCase):
 
         company = self.verified_company('pitrufquen', '22222222-2')
         other = self.verified_company('valdivia', '44444444-4')
-        CompanyAccount.objects.create(company=other, rut='12345678-5', first_name='Rosa', last_name='Sur',
-                                      password_hash=make_password('Partida!Sur2026'), role='viewer')
+        foreign = CompanyAccount.objects.create(company=other, rut='12345678-5', first_name='Rosa', last_name='Sur',
+                                               password_hash=make_password('Partida!Sur2026'), role='viewer')
         with patch('mobileApp.tenant_runtime.resolve_workspace', return_value=(Workspace('', str(company.pk), {}, {}), False)), \
              patch('mobileApp.tenant_runtime.using_schema', side_effect=lambda _: nullcontext()), \
              patch('mobileApp.accounts.local_user_for_rut', return_value=None):
@@ -137,11 +137,22 @@ class AccountManagementTests(TestCase):
             self.assertEqual(member.company_id, company.pk)
             users = self.client.get(reverse('management_data')).json()['users']
             self.assertEqual({user['rut'] for user in users}, {'22222222-2', '33333333-3'})
+            member_id = created.json()['user']['id']
+            managed = next(user for user in users if user['id'] == member_id)
+            self.assertTrue(managed['can_edit'])
+            self.assertTrue(managed['can_delete'])
             member_client = Client()
             credentials = {'rut': member.rut, 'password': self.payload()['password']}
             self.assertEqual(self.post('auth_login', credentials, member_client).status_code, 200)
             self.assertNotContains(member_client.get(reverse('management_panel')), 'id="newUser"')
             self.assertEqual(self.post('manage_user', self.payload(), member_client).status_code, 403)
+            self.assertEqual(self.post('manage_user', {'id': 'principal', 'action': 'delete'}, member_client).status_code, 403)
+            self.assertEqual(self.post('manage_user', {'id': member_id, 'first_name': 'Cambio'}, member_client).status_code, 403)
+            for user in member_client.get(reverse('management_data')).json()['users']:
+                self.assertFalse(user['can_edit'])
+                self.assertFalse(user['can_delete'])
+            for changes in ({'first_name': 'Otra'}, {'action': 'delete'}):
+                self.assertEqual(self.post('manage_user', {'id': f'member:{foreign.pk}', **changes}).status_code, 404)
             new = 'Carretera!Norte2026'
             url = reverse('change_password')
             self.assertRedirects(member_client.post(url, {
@@ -151,7 +162,16 @@ class AccountManagementTests(TestCase):
             member.refresh_from_db()
             self.assertTrue(check_password(new, member.password_hash))
             self.assertEqual(self.post('auth_login', credentials, Client()).status_code, 401)
-            self.assertEqual(self.post('auth_login', {**credentials, 'password': new}, Client()).status_code, 200)
+            updated = self.post('manage_user', {'id': member_id, 'first_name': 'Luis', 'role': 'worker'})
+            self.assertEqual(updated.status_code, 200, updated.content)
+            self.assertTrue(updated.json()['requires_login'])
+            self.assertIsNone(member_client.get(reverse('auth_session')).json()['user'])
+            self.assertEqual(self.post('auth_login', {**credentials, 'password': new}, member_client).status_code, 200)
+            self.assertEqual(member_client.get(reverse('auth_session')).json()['user']['role'], 'worker')
+            self.assertEqual(self.post('manage_user', {'id': member_id, 'action': 'delete'}).status_code, 200)
+            self.assertFalse(CompanyAccount.objects.filter(pk=member.pk).exists())
+            self.assertIsNone(member_client.get(reverse('auth_session')).json()['user'])
+            self.assertTrue(CompanyAccount.objects.filter(pk=foreign.pk).exists())
 
     def test_only_the_general_admin_can_edit_its_brand(self):
         url = reverse('company_profile')
@@ -238,7 +258,7 @@ class AccountManagementTests(TestCase):
     def test_role_promotion_invalidates_prior_sessions_and_requires_login(self):
         client = Client()
         client.force_login(self.worker)
-        self.client.force_login(self.ordinary_administrator())
+        self.client.force_login(self.primary_administrator())
         response = self.post('manage_user', {'id': self.worker.pk, 'role': 'administrator'})
         self.assertEqual(response.status_code, 200, response.content)
         self.assertTrue(response.json()['requires_login'])
@@ -306,7 +326,7 @@ class AccountManagementTests(TestCase):
                                                   {'first_name': 'Cambio', 'post': 'yes'}).status_code, 403)
         response = self.client.post(reverse('admin:auth_user_changelist'),
                                     {'action': 'delete_selected', '_selected_action': [str(other.pk)], 'post': 'yes'})
-        self.assertEqual(response.status_code, 403)
+        self.assertNotContains(response, 'value="delete_selected"')
         self.assertTrue(get_user_model().objects.filter(pk=other.pk).exists())
         self.assertEqual(self.client.get(reverse('admin:auth_user_change', args=[self.admin.pk])).status_code, 200)
 
@@ -340,16 +360,17 @@ class AccountManagementTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()['user']['id'], user.pk)
 
-    def test_edit_and_delete_accounts_recheck_rut_and_guard_last_admin(self):
-        self.client.force_login(self.admin)
+    def test_primary_edit_and_delete_accounts_rechecks_rut_and_guards_own_account(self):
+        owner = self.primary_administrator()
+        self.client.force_login(owner)
         response = self.post('manage_user', {'id': self.worker.pk, 'first_name': 'Luis', 'last_name': 'Ochoa',
                                            'rut': '12345678-5', 'role': 'worker'})
         self.assertEqual(response.status_code, 200, response.content)
         self.worker.refresh_from_db()
         self.assertEqual(self.worker.first_name, 'Luis')
         self.assertEqual(self.worker.app_profile.rut, '12345678-5')
-        self.assertEqual(self.post('manage_user', {'id': self.admin.pk, 'role': 'viewer'}).status_code, 400)
-        self.assertEqual(self.post('manage_user', {'id': self.admin.pk, 'action': 'delete'}).status_code, 400)
+        self.assertEqual(self.post('manage_user', {'id': owner.pk, 'role': 'viewer'}).status_code, 400)
+        self.assertEqual(self.post('manage_user', {'id': owner.pk, 'action': 'delete'}).status_code, 400)
         self.assertEqual(self.post('manage_user', {'id': self.worker.pk, 'action': 'delete'}).status_code, 200)
         self.assertFalse(get_user_model().objects.filter(pk=self.worker.pk).exists())
 

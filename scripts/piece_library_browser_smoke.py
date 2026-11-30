@@ -27,8 +27,13 @@ def check_browser(url, directory):
     workbook.save(multiple_sheets)
     workbook.close()
     errors = []
-    with sync_playwright() as playwright, playwright.chromium.launch(channel='chrome', headless=True) as browser:
-        page = browser.new_page(viewport={'width': 1280, 'height': 960})
+    mobile = '--webkit' in sys.argv
+    with sync_playwright() as playwright, (
+        playwright.webkit.launch(headless=True) if mobile
+        else playwright.chromium.launch(channel='chrome', headless=True)
+    ) as browser:
+        options = playwright.devices['iPhone 13'] if mobile else {'viewport': {'width': 1280, 'height': 960}}
+        page = browser.new_page(**options)
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.goto(url)
         login(page, 'empleado', open_import=False)
@@ -44,19 +49,20 @@ def check_browser(url, directory):
                 page.locator('#pieceCreateImport').click()
             chooser.value.set_files(file)
 
-        def save_piece(name, sheet):
-            expect(page.locator('#workbookEditorSheet')).to_have_value(sheet)
-            page.locator('#workbookEditorSaveMotor').click()
-            expect(page.locator('#motorRegisterName')).to_have_value(name)
-            with page.expect_response('**/api/piece-library/register/') as registered:
-                page.locator('#btnConfirmRegisterMotor').click()
-            assert registered.value.status == 201, registered.value.text()
-            page.locator('#workbookEditorClose').click()
-            expect(page.locator('#savedMotorsList')).to_contain_text(name)
-
+        page.locator('#savedMotorsSearch').fill('otra pieza')
         start_piece('Ficha base')
         page.locator('#pieceCreateBlank').click()
-        save_piece('Ficha base', '1')
+        expect(page.locator('#workbookEditorSheet')).to_have_value('1')
+        expect(page.locator('#workbookEditorSave')).to_be_hidden()
+        expect(page.locator('#workbookEditorPieceName')).to_have_value('Ficha base')
+        page.locator('#workbookEditorAddress').fill('D11')
+        page.locator('#workbookEditorGo').click()
+        page.locator('#workbookEditorFormula').fill('Taller Sur')
+        with page.expect_response('**/api/piece-library/register/') as registered:
+            page.locator('#workbookEditorSaveMotor').click()
+        assert registered.value.status == 201, registered.value.text()
+        expect(page.locator('#workbookEditorClose')).to_be_hidden()
+        expect(page.locator('#savedMotorsList')).to_contain_text('Ficha base')
 
         page.locator('#savedMotorsSearch').fill('solo la ficha anterior')
         expect(page.locator('#savedMotorsList article')).to_have_count(0)
@@ -88,6 +94,12 @@ def check_browser(url, directory):
         page.reload()
         page.locator('#btnSavedMotors').click()
         expect(page.locator('#savedMotorsList article')).to_have_count(4)
+        page.locator('#savedMotorsList article', has_text='Ficha base').get_by_role('button', name='Ver ficha').click()
+        expect(page.locator('#workbookEditorSheet')).to_have_value('1')
+        page.locator('#workbookEditorAddress').fill('D11')
+        page.locator('#workbookEditorGo').click()
+        expect(page.locator('#workbookEditorFormula')).to_have_value('Taller Sur')
+        page.locator('#workbookEditorClose').click()
         page.locator('#btnSavedMotorsBack').click()
         page.locator('#btnGoToPdfSection').click()
         with page.expect_response('**/api/pdf/plans/import/') as imported:
@@ -103,6 +115,9 @@ def check_browser(url, directory):
         box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
         page.mouse.click(box['x'] + box['width'] * .25, box['y'] + box['height'] * .4)
         expect(page.locator('#workbookEditorSheet')).to_have_value('Motores-Ficha base')
+        page.locator('#workbookEditorAddress').fill('D11')
+        page.locator('#workbookEditorGo').click()
+        expect(page.locator('#workbookEditorFormula')).to_have_value('Taller Sur')
         page.locator('#workbookEditorClose').click()
 
         menu(page, 'saved-motors')
@@ -114,6 +129,7 @@ def check_browser(url, directory):
         with page.expect_response('**/api/projects/pdf/*/save/') as saved:
             page.locator('#fullscreenSavePlan').click()
         assert saved.value.ok, saved.value.text()
+        page.wait_for_function('async id => (await relOffline.downloadedPlans()).some(row => row.plan_id === id)', arg=plan['id'])
         page.reload()
         page.wait_for_function('appState.authReady && appState.user')
         published = page.request.get(urljoin(url, plan['detail_url'])).json()
@@ -126,7 +142,7 @@ def check_browser(url, directory):
         finally:
             workbook.close()
         assert not errors, errors
-        print('PASS: Excel and CSV imports save to the catalog, and pieces persist in saved PDF plans')
+        print('PASS: manually entered data and file imports persist in the catalog and can be assigned to PDF buttons')
 
 
 if __name__ == '__main__':

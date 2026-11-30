@@ -127,7 +127,9 @@ def management_users(request):
             identifier = company_account.company_id
             owner = CompanyAdminSetup.objects.filter(company_id=identifier).first()
             members = CompanyAccount.objects.filter(company_id=identifier).order_by('first_name', 'last_name', 'pk')
-            return [company_user_data(account) for account in ([owner] if owner else []) + list(members)]
+            can_manage_members = isinstance(company_account, CompanyAdminSetup) and is_primary_administrator(request.user)
+            return [company_user_data(account, can_manage_members=can_manage_members)
+                    for account in ([owner] if owner else []) + list(members)]
     return [{**user_data(user), 'can_edit': can_edit_user(request.user, user),
              'can_delete': user.pk != request.user.pk and can_edit_user(request.user, user)}
             for user in get_user_model().objects.select_related('app_profile').order_by('first_name', 'last_name', 'username')]
@@ -144,7 +146,7 @@ def management_data(request):
     except (CloudUnavailable, ValidationError) as exc:
         return error_response(exc, 503)
     return JsonResponse({
-        'can_manage_administrators': is_administrator(request.user),
+        'can_manage_administrators': is_primary_administrator(request.user),
         'can_create_users': is_primary_administrator(request.user),
         'users': management_users(request),
         'roles': [{'id': r.pk, 'name': r.name, 'description': r.description,

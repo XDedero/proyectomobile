@@ -51,10 +51,11 @@
     function card(record, pickerMode = false) {
         const row = document.createElement('article');
         row.className = 'saved-motor-card';
+        row.dataset.pieceId = record.id;
         const title = document.createElement('strong');
         title.textContent = record.name;
         const meta = document.createElement('small');
-        meta.textContent = `${record.category_name || 'Sin categoría'} · ${record.cloud_status === 'synced' ? 'Guardado en la base de datos y almacenado en la nube' : record.cloud_status === 'uploaded' ? 'Almacenado en la nube · Confirmando registro' : 'Guardado en este PC · Subida pendiente'}`;
+        meta.textContent = `${record.category_name || 'Sin categoría'} · ${record.cloud_status === 'synced' ? 'Guardado en la base de datos y almacenado en la nube' : record.cloud_status === 'uploaded' ? 'Almacenado en la nube · Confirmando registro' : 'Guardado en la aplicación · Sincronización pendiente'}`;
         const actions = document.createElement('div');
         actions.className = 'saved-motor-actions';
         const open = document.createElement('button');
@@ -117,15 +118,20 @@
         const offset = append ? nextOffset || 0 : 0;
         const savedMessage = savedPiece ? `Pieza «${savedPiece.name}» guardada. ` : '';
         status.textContent = savedMessage + 'Cargando piezas…';
-        if (savedPiece) list.prepend(card(savedPiece));
-        else if (!append) list.replaceChildren();
+        if (!append) list.replaceChildren();
+        if (savedPiece) list.append(card(savedPiece));
         try {
             const data = await request(`/api/piece-library/?q=${encodeURIComponent(byId('savedMotorsSearch').value)}&offset=${offset}`);
             if (version !== epoch || !appState.user) return;
             canManage = data.can_manage === true;
             byId('btnImportMotorRecord').hidden = !canManage;
-            if (savedPiece) list.replaceChildren();
-            for (const record of data.pieces) list.append(card(record));
+            if (savedPiece) {
+                list.replaceChildren(card(data.pieces.find(record => record.id === savedPiece.id) || savedPiece));
+            }
+            const visibleIds = new Set([...list.children].map(row => row.dataset.pieceId));
+            for (const record of data.pieces) {
+                if (!visibleIds.has(String(record.id))) list.append(card(record));
+            }
             nextOffset = data.next_offset;
             byId('btnMoreSavedMotors').hidden = nextOffset === null;
             status.textContent = savedMessage + (data.total ? `${data.total} piezas guardadas` : 'Todavía no hay piezas guardadas. Rellene una ficha y use Guardar pieza, o importe una ficha del dispositivo.');
@@ -175,6 +181,7 @@
 
     async function registerCurrent(editor) {
         if (registerContext || editor.busy || !editor.visible || !editor.canSavePiece) return;
+        if (editor.context === 'piece-import') return saveNewPiece(editor);
         editor.commitAll();
         if (editor.hasUnsavedChanges && !(await editor.save())) return;
         if (!editor.pieceEdit && (editor.pieceRegistration || editor.metadata.motor_registration)?.registered) {
@@ -182,13 +189,46 @@
             return;
         }
         registerContext = { editor, epoch: editor.epoch, id: editor.metadata.id, revision: editor.metadata.revision, sheet: editor.sheet, category:editor.pieceCategoryId, edit:editor.pieceEdit };
-        byId('motorRegisterName').value = editor.pieceDraftName || (editor.context !== 'piece-import' ? target?.name : null) || editor.metadata.name.replace(/\.xlsx$/i, '');
+        byId('motorRegisterName').value = editor.pieceDraftName || target?.name || editor.metadata.name.replace(/\.xlsx$/i, '');
         try { await fillCategories(byId('pieceRegisterCategory'), registerContext.category); }
         catch(error) { registerContext=null; editor.setStatus(error.message,'error'); return; }
         byId('pieceRegisterCategorySection').hidden = !!registerContext.category && !registerContext.edit;
         byId('motorRegisterStatus').textContent = '';
         registerController.show();
         [...document.querySelectorAll('.modal-backdrop')].at(-1)?.classList.add('motor-register-backdrop');
+    }
+
+    async function saveNewPiece(editor) {
+        const name = editor.pieceNameInput.value.trim();
+        if (!name) {
+            editor.setStatus('Indique el nombre de la pieza.', 'error');
+            editor.pieceNameInput.focus();
+            return;
+        }
+        const current = editor.epoch;
+        editor.commitAll();
+        if (editor.hasUnsavedChanges && !(await editor.save())) return;
+        if (editor.epoch !== current || !editor.visible) return;
+        editor.setBusy(true);
+        editor.setStatus('Guardando pieza en el catálogo…');
+        try {
+            const { piece } = await post('/api/piece-library/register/', {
+                workbook_id: editor.metadata.id,
+                revision: editor.metadata.revision,
+                sheet: editor.sheet,
+                name,
+                category_id: editor.pieceCategoryId,
+            });
+            if (editor.epoch === current) {
+                editor.setBusy(false);
+                editor.close(true);
+                showSavedPiece(piece);
+            }
+        } catch (error) {
+            if (editor.epoch === current) editor.setStatus(error.message, 'error');
+        } finally {
+            if (editor.epoch === current) editor.setBusy(false);
+        }
     }
 
     byId('motorRegisterForm').addEventListener('submit', async (event) => {
@@ -339,12 +379,16 @@
         });
     }
 
-    function finishImport({ piece }) {
-        createController.hide();
+    function showSavedPiece(piece) {
         clearTimeout(searchTimer);
         byId('savedMotorsSearch').value = '';
         refresh(false, piece);
         document.dispatchEvent(new CustomEvent('piece-library:changed'));
+    }
+
+    function finishImport({ piece }) {
+        createController.hide();
+        showSavedPiece(piece);
     }
 
     function displayImportedFile(file, sheets = []) {

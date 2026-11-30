@@ -5,7 +5,7 @@
     const roleDescriptions = {
         viewer: 'Puede consultar e importar planos para verlos. No puede modificarlos ni guardar un historial propio.',
         worker: 'Puede crear y modificar planos, asociar Excel, guardar en Drive y crear categorías. Solo puede eliminar sus propios planos.',
-        administrator: 'Puede administrar usuarios y categorías, y gestionar todos los planos. Al recibir este rol debe cerrar sesión y volver a entrar.',
+        administrator: 'Puede administrar categorías y todos los planos. Al recibir este rol debe cerrar sesión y volver a entrar.',
     };
     const state = {users: [], categories: []};
     let userId = null, creatingUser = false, categoryId = null, busy = false, dataRevision = 0;
@@ -101,7 +101,7 @@
     function roleHelp() {
         const user = state.users.find(item => item.id === userId);
         $('userRoleHelp').textContent = user?.primary_administrator
-            ? 'Puede crear cuentas y administrar otros administradores. Debe conservar su rol.'
+            ? 'Puede crear, modificar y eliminar cuentas de su empresa. Debe conservar su rol.'
             : roleDescriptions[$('userRole').value];
     }
     function applyRolePermissions() {
@@ -180,7 +180,7 @@
         await mutate(() => request('/api/administration/users/', data));
     };
     $('deleteUser').onclick = async () => {
-        const user = state.users.find(item => item.id === userId); if (!user || busy) return;
+        const user = state.users.find(item => item.id === userId); if (!user?.can_delete || busy) return;
         if (await confirmAction('¿Seguro que desea eliminar este usuario?', `La cuenta de ${user.name || user.username} dejará de tener acceso a la aplicación.`, 'Eliminar')) {
             await mutate(async () => { const result = await request('/api/administration/users/', {id: userId, action: 'delete'}); userId = null; return result; }, 'Usuario eliminado.');
         }
