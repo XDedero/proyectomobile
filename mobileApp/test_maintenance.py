@@ -74,7 +74,7 @@ class MaintenanceTests(TestCase):
 
     def test_daily_alerts_for_the_actual_button_creator_and_legacy_replies(self):
         plan = self.plan('pdf')
-        self.assertEqual(self.post(plan['permissions_url'], {'user_ids': [self.creator.pk]}).status_code, 200)
+        self.assertEqual(self.post(plan['permissions_url'], {'grants': [{'user_id': self.creator.pk, 'level': 'add'}]}).status_code, 200)
         creator_client = Client()
         creator_client.force_login(self.creator)
         draft = self.post(plan['draft_url'], client=creator_client).json()['plan']
@@ -566,8 +566,8 @@ class MaintenanceTests(TestCase):
         for url in (foreign['details_url'], foreign['update_url'], foreign['delete_url'], foreign['assign_url']):
             self.assertEqual(self.post(url, {'label': 'Ajeno'}, client=worker).status_code, 403)
         own = self.add_button('pdf', worker_draft, client=worker, maintenance=self.schedule)
-        self.assertTrue(own['can_edit'])
-        self.assertEqual(self.post(own['details_url'], {'name': 'Mi botón'}, client=worker).status_code, 200)
+        self.assertFalse(own['can_edit'])
+        self.assertEqual(self.post(own['details_url'], {'name': 'Mi botón'}, client=worker).status_code, 403)
 
         admin_draft = self.post(plan['draft_url'], client=admin).json()['plan']
         self.assertEqual(self.post(admin_draft['markers'][0]['delete_url'], client=admin).status_code, 200)

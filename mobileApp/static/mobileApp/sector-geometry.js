@@ -172,8 +172,23 @@
         const cx=sx?anchorX+sx*width/2:0,cy=sy?anchorY+sy*height/2:0;
         return {...sector,width,height,x:sector.x+cx*c-cy*s,y:sector.y+cx*s+cy*c};
     }
+    function sectorAt(sectors, point) {
+        let closest, smallest = Infinity;
+        for (const sector of sectors) {
+            if (sector.page !== point.page) continue;
+            const surface = sector.width * sector.height * (
+                sector.shape === 'polygon' ? area(sector.points) :
+                sector.shape === 'circle' ? Math.PI / 4 : sector.shape === 'triangle' ? .5 : 1);
+            if (surface > smallest || (surface === smallest && sector.id >= closest.id)) continue;
+            if (containsPoint(sector, point)) {
+                closest = sector;
+                smallest = surface;
+            }
+        }
+        return closest;
+    }
     const api={coverage, contains:(sector,button)=>coverage(sector,button)>.5+1e-8,
-        containsPoint, simplePolygon, polygons, transform, resize};
+        containsPoint, sectorAt, simplePolygon, polygons, transform, resize};
     if(typeof module!=='undefined') module.exports=api;
     else root.SectorGeometry=api;
 })(typeof window!=='undefined'?window:globalThis);

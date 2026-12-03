@@ -39,8 +39,6 @@ def json_body(request):
 
 
 def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=None):
-    from .authorization import can_edit_button_sheets
-
     if document.plan_mode == 'source':
         context = 'button-source'
         sheet_name = None
@@ -54,8 +52,7 @@ def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=
         'save_url': reverse('workbook_save', args=[document.pk]),
         'download_url': reverse('workbook_download', args=[document.pk]),
         'csv_url': reverse('workbook_csv', args=[document.pk]),
-        'can_edit': bool(user is not None and not snapshot and can_edit_workbook(user, document, plans=plans)
-                         and can_edit_button_sheets(user, document, [sheet_name or ''])),
+        'can_edit': bool(user is not None and not snapshot and can_edit_workbook(user, document, plans=plans)),
         'can_export': bool(user is not None and can_export_workbook(user, plans)),
         'is_motor': bool(document.is_motor or (document.plan_mode and sheet_name and context != 'listing')),
         'is_piece': bool(context != 'listing' and (document.is_motor or document.plan_mode == 'source' or sheet_name)),
@@ -109,7 +106,7 @@ def marker_data(marker):
         'maintenance': schedule_data(marker),
         'maintenance_required': marker.maintenance_required,
         'details_url': reverse('button_details', args=['pdf', marker.pk]),
-        '_button_creator': marker.button_creator,
+        '_plan_button': True,
         'sheet_name': marker.sheet_name,
         'category_id': marker.category_id,
         'category_name': marker.category.name if marker.category_id else '',
@@ -266,7 +263,7 @@ def validated_marker(plan, data, *, partial=False):
 
 
 @require_POST
-@api_permissions()
+@api_permissions(allow_add=True)
 def create_marker(request, plan_id):
     from .maintenance import new_schedule
     from .plan_workbook import initialize_button, new_button_options, WorkbookConflict
@@ -295,26 +292,25 @@ def create_marker(request, plan_id):
 def update_marker(request, marker_id):
     from .sectors import validate_button_sector
 
-    # Assigning a label or a workbook is open to registered users; moving an
-    # existing button changes the saved drawing and requires modification rights.
     try:
         data = json_body(request)
     except ValidationError as exc:
         return error_response(exc)
-    moving = any(key in data for key in ('page', 'x', 'y'))
-    if moving and not capabilities(request.user)['can_change_pdf_plan']:
-        return error_response('No tiene permiso para modificar este plano.', status=403)
+    placing = any(key in data for key in ('page', 'x', 'y', 'sector_id'))
     marker = get_object_or_404(PdfMarker.objects.select_related('plan', 'workbook'), pk=marker_id)
     try:
         with transaction.atomic():
             plan = marker.plan
-            if moving:
+            if placing:
                 plan = PdfPlan.objects.select_for_update().get(pk=marker.plan_id)
                 marker.refresh_from_db(from_queryset=PdfMarker.objects.select_for_update())
             values = validated_marker(plan, data, partial=True)
-            if moving and marker.sector_id:
-                validate_button_sector(plan, marker.sector_id, values.get('page', marker.page),
-                                       (values.get('x', marker.x), values.get('y', marker.y)))
+            if placing:
+                sector_id = data.get('sector_id', marker.sector_id)
+                if 'sector_id' in data and sector_id is None:
+                    sector_id = ''
+                values['sector_id'] = validate_button_sector(plan, sector_id, values.get('page', marker.page),
+                                                             (values.get('x', marker.x), values.get('y', marker.y)))
             if 'workbook_id' in data:
                 from .plan_workbook import assign_marker
                 assign_marker(marker, request.user, {'blank': True} if data['workbook_id'] is None else {'workbook_id': data['workbook_id']})
@@ -417,8 +413,6 @@ def workbook_cells(request, workbook_id):
 @require_POST
 @api_permissions()
 def workbook_save(request, workbook_id):
-    from .authorization import can_edit_button_sheets
-
     if not capabilities(request.user)['can_change_excel']:
         return error_response('No tiene permiso para modificar el contenido del Excel.', status=403)
     try:
@@ -432,11 +426,6 @@ def workbook_save(request, workbook_id):
         if document.revision != revision:
             return error_response('Otro usuario modificó este Excel. Recargue el libro antes de guardar.', status=409)
         edits, operations = data.get('edits', []), data.get('operations', [])
-        if isinstance(edits, list) and isinstance(operations, list):
-            affected = {item['sheet'] for item in (*edits, *operations)
-                        if isinstance(item, dict) and isinstance(item.get('sheet'), str)}
-            if not can_edit_button_sheets(request.user, document, affected):
-                return error_response('Esta hoja está vinculada a un botón creado por otro usuario.', status=403)
         content, sheets = edited_document(document.content, edits, operations)
         from .plan_workbook import MAX_WORKBOOK_BYTES
         limit = MAX_WORKBOOK_BYTES if document.plan_mode else settings.PLAN_UPLOAD_MAX_BYTES

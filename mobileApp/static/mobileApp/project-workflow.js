@@ -58,7 +58,7 @@
     const permissionDialog = document.createElement('dialog');
     permissionDialog.className = 'app-confirm plan-permissions-dialog';
     permissionDialog.setAttribute('aria-label', 'Permisos de edición del plano');
-    permissionDialog.innerHTML = `<h2>Permisos de edición</h2><p>Selecciona los usuarios que pueden editar este plano. Los administradores conservan su acceso de administración.</p>
+    permissionDialog.innerHTML = `<h2>Permisos de edición</h2><p><strong>Edición total</strong> permite cambiar el plano y mover sus botones. <strong>Solo agregar</strong> permite añadir y guardar botones y sectores.</p>
         <div class="plan-permission-users"></div><p class="plan-permission-status" role="status"></p>
         <div class="app-confirm-actions"><button type="button" class="btn btn-light" data-permission-close>Cancelar</button><button type="button" class="btn btn-primary" data-permission-save>Aplicar permisos</button></div>`;
     document.body.append(permissionDialog);
@@ -75,16 +75,23 @@
             const data = await request(current.plan.permissions_url);
             if (active !== current || appState.user?.id !== user) { permissionDialog.close(); return; }
             for (const account of data.users) {
-                const label = document.createElement('label'), input = document.createElement('input');
-                input.type = 'checkbox'; input.value = account.id; input.checked = account.can_edit;
-                label.append(input, document.createTextNode(` ${account.name} (${account.username})`)); list.append(label);
+                const label = document.createElement('label'), select = document.createElement('select');
+                const name = document.createElement('span');
+                name.textContent = `${account.name} (${account.username})`;
+                select.className = 'form-select form-select-sm';
+                select.dataset.userId = account.id;
+                select.append(new Option('Sin permiso', ''), new Option('Solo agregar', 'add'), new Option('Edición total', 'full'));
+                select.value = account.level;
+                label.append(name, select); list.append(label);
             }
             feedback.textContent = data.users.length ? '' : 'No hay otros trabajadores o administradores activos.';
             save.disabled = false;
             save.onclick = async () => {
                 save.disabled = true; feedback.textContent = 'Aplicando permisos…';
                 try {
-                    await post(current.plan.permissions_url, {user_ids: [...list.querySelectorAll('input:checked')].map(input => Number(input.value))});
+                    const grants = [...list.querySelectorAll('select')].filter(select => select.value)
+                        .map(select => ({user_id: Number(select.dataset.userId), level: select.value}));
+                    await post(current.plan.permissions_url, {grants});
                     permissionDialog.close(); status('Permisos de edición actualizados.');
                 } catch (error) { feedback.textContent = error.message; }
                 finally { save.disabled = false; }
@@ -174,10 +181,11 @@
         const editable = Boolean(rights().can_assign);
         byId('fullscreenAddMarker').hidden = !editable;
         fullMenu.querySelector('[data-project-action="export"]').hidden = rights().can_export === false;
-        for (const action of ['add', 'saved-motors', 'assign-listing']) fullMenu.querySelector(`[data-project-action="${action}"]`).hidden = !editable;
+        fullMenu.querySelector('[data-project-action="add"]').hidden = !editable;
+        for (const action of ['saved-motors', 'assign-listing']) fullMenu.querySelector(`[data-project-action="${action}"]`).hidden = !rights().can_change_plan;
         for (const prefix of ['Pdf', 'Cad']) {
             const kind = prefix === 'Pdf' ? 'pdf' : 'dxf';
-            byId(`btn${prefix}AssignListing`).hidden = !rights(kind).can_assign;
+            byId(`btn${prefix}AssignListing`).hidden = !rights(kind).can_change_plan;
             byId(`btn${prefix}ExportProject`).hidden = rights(kind).can_export === false;
         }
         byId('fullscreenSavePlan').hidden = byId('fullscreenSaveMenu').hidden = !active || !canSave();
@@ -364,7 +372,7 @@
         const sidebar = active?.viewport.closest('.plan-view-frame')?.querySelector('.plan-button-sidebar');
         if (!sidebar) return;
         const busy = isBusy();
-        for (const [action, allowed] of [['assign', rights().can_assign], ['remove', canDeleteMarker()]]) {
+        for (const [action, allowed] of [['assign', rights().can_change_plan], ['remove', canDeleteMarker()]]) {
             const button = sidebar.querySelector(`[data-button-action="${action}"]`);
             const available = Boolean(selectedActions?.[action]);
             button.hidden = !allowed || !available;
@@ -583,10 +591,17 @@
             if (currentSaved && !saving && (!active.plan.saved_at || Date.parse(currentSaved.date) >= Date.parse(active.plan.saved_at))) {
                 const current = active;
                 const granted = !current.plan.permissions?.can_assign && currentSaved.permissions?.can_assign;
+                const fullEditChanged = current.plan.permissions?.can_change_plan !== currentSaved.permissions?.can_change_plan;
                 if (currentSaved.permissions) {
                     current.plan.permissions = {...currentSaved.permissions};
                     if (granted && !current.plan.is_draft) {
-                        for (const key of ['can_assign', 'can_save_plan', 'can_save_pdf_plan', 'can_change_plan', 'can_change_pdf_plan']) current.plan.permissions[key] = false;
+                        for (const key of ['can_assign', 'can_save_plan', 'can_save_pdf_plan', 'can_change_plan', 'can_change_pdf_plan', 'can_edit_sectors']) current.plan.permissions[key] = false;
+                    }
+                    if (fullEditChanged) {
+                        for (const button of current.plan.markers || current.plan.motors) {
+                            button.can_edit = current.plan.permissions.can_change_plan;
+                        }
+                        current.refresh?.();
                     }
                 }
                 if (!active.plan.saved_at || Date.parse(currentSaved.date) > Date.parse(active.plan.saved_at)) active.plan._saveRequestError = '';

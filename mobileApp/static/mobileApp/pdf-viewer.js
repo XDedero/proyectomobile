@@ -647,11 +647,10 @@ class PdfPlanViewer {
                 if (button) this.positionButton(button, pointer.markerStart.x, pointer.markerStart.y);
             }
         } else if (!cancelled && !pointer.moved && !this.gesture) {
-            if (pointer.markerId !== null) this.emit('onSelect', pointer.markerId);
-            else if (this.placing) {
+            if (this.placing) {
                 const point = this.point(event.clientX, event.clientY);
                 if (point) this.emit('onPlace', point);
-            }
+            } else if (pointer.markerId !== null) this.emit('onSelect', pointer.markerId);
         }
         if (!this.pointers.size) {
             this.gesture = false;

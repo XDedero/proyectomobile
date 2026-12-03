@@ -1,6 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {coverage,contains,containsPoint,simplePolygon,resize,transform}=require('../mobileApp/static/mobileApp/sector-geometry.js');
+const {coverage,contains,containsPoint,sectorAt,simplePolygon,resize,transform}=require('../mobileApp/static/mobileApp/sector-geometry.js');
 const sector={id:'test',name:'Zona',shape:'rectangle',page:1,x:200,y:200,width:200,height:200,rotation:0};
 const button=(x,y=200,radius=20,page=1)=>({x,y,radius,page});
 
@@ -70,4 +70,11 @@ test('six-point concave sectors follow their contour, including after rotation',
     assert.equal(containsPoint(polygon,at(0,.25)),true);
     assert.equal(contains(polygon,at(-.25,.25)),true);
     assert.equal(contains(polygon,at(.25,.25)),false);
+});
+test('an old button inside nested sectors resolves to one sector regardless of drawing order',()=>{
+    const inner={...sector,id:'inner',width:60,height:40};
+    assert.equal(sectorAt([sector,inner],button(200)).id,'inner');
+    assert.equal(sectorAt([inner,sector],button(200)).id,'inner');
+    assert.equal(sectorAt([inner,sector],button(250)).id,sector.id);
+    assert.equal(sectorAt([sector,inner],button(200,200,20,2)),undefined);
 });

@@ -101,6 +101,7 @@
         return marker.label || `Botón ${plan?.markers.findIndex((item) => item.id === marker.id) + 1}`;
     }
     async function setMode(next, placement = null) {
+        if (next === 'add' && !(placement?.reassignButtonId ? getPermissions().can_change_pdf_plan : getPermissions().can_assign)) return;
         let sector;
         if (next === 'add' && window.planExcel) {
             const current = plan;
@@ -129,7 +130,8 @@
             : next === 'move' ? 'Arrastre un botón hasta su nueva posición. También puede moverlo con las flechas del teclado.'
             : 'Pulse un botón para seleccionarlo y vuelva a pulsarlo para abrir su ficha.';
         if (sector) {
-            const message = `Coloca el botón dentro del sector «${sector.name}».`;
+            const message = placement?.reassignButtonId ? `Reubica el botón dentro del sector «${sector.name}».`
+                : `Coloca el botón dentro del sector «${sector.name}».`;
             byId('pdfModeHint').textContent = message;
             if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(message);
         }
@@ -302,7 +304,7 @@
     }
 
     async function placeMarker(position) {
-        if (!plan || busy || mode !== 'add' || !getPermissions().can_assign) return;
+        if (!plan || busy || mode !== 'add') return;
         const target = plan;
         const currentRevision = revision;
         const options = placementOptions;
@@ -312,6 +314,13 @@
             if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(placementError, true);
             return;
         }
+        if (options?.reassignButtonId) {
+            try {
+                if (await moveMarker(options.reassignButtonId, {...position, sector_id: options.sector_id})) setMode('explore');
+            } catch (error) { showError(error); }
+            return;
+        }
+        if (!getPermissions().can_assign) return;
         const source = options?.origin === 'copy' ? target.markers.find(item => item.id === options.copy_button_id) : null;
         const isCurrent = () => currentRevision === revision && plan === target;
         let pieceWorkbook = null;
@@ -354,7 +363,7 @@
 
     async function moveMarker(id, position) {
         const marker = plan?.markers.find((item) => item.id === Number(id));
-        if (!marker?.can_edit || busy || !appState.user) return false;
+        if (!marker?.can_edit || busy || !getPermissions().can_change_pdf_plan) return false;
         const currentRevision = revision;
         setBusy(true);
         try {
@@ -362,8 +371,11 @@
             if (currentRevision !== revision) return;
             Object.assign(marker, result.marker);
             selectedId = marker.id;
-            status('Posición del botón guardada.');
+            const message = 'sector_id' in position ? 'Sector del botón actualizado.' : 'Posición del botón guardada.';
+            status(message);
+            if ('sector_id' in position) window.projectWorkspace?.reportStatus(message);
             window.projectWorkspace?.dirty();
+            return true;
         } finally { if (currentRevision === revision) updateMarkers(); setBusy(false); }
     }
 
@@ -610,7 +622,8 @@
 
     function activateProject() {
         if (plan && view.classList.contains('active')) {
-            window.projectWorkspace?.activate({ kind: 'pdf', plan, viewport, viewer, setMode, areaPanel, applyArea: saveAreaControls, refresh: updateMarkers, isBusy: () => busy });
+            window.projectWorkspace?.activate({ kind: 'pdf', plan, viewport, viewer, setMode, moveButton: moveMarker,
+                areaPanel, applyArea: saveAreaControls, refresh: updateMarkers, isBusy: () => busy });
             updateSelection();
         }
     }

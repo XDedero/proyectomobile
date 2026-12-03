@@ -35,6 +35,13 @@
           <button type="button" id="btnButtonMaintenanceOptions" class="btn btn-outline-secondary btn-sm">Mantención</button>
           <button type="button" id="btnCopyPlanButton" class="btn btn-outline-primary btn-sm">Copiar botón</button>
         </div>
+        <div id="buttonSectorOptions" class="mb-3" hidden>
+          <label class="form-label" for="buttonSector">Sector</label>
+          <div class="input-group">
+            <select id="buttonSector" class="form-select"></select>
+            <button type="button" id="btnChangeButtonSector" class="btn btn-outline-success">Cambiar sector</button>
+          </div>
+        </div>
         <div class="border rounded p-2 mb-3">
           <div class="form-check form-switch mb-2">
             <input type="checkbox" class="form-check-input" id="sheetButtonDescriptionEnabled">
@@ -218,6 +225,14 @@
         newButtonMaintenance.setRequired(Boolean(newButton?.copySource?.maintenance_required) || assigned?.dataset.maintenanceRequired === 'true');
     }
 
+    function fillSectors(select, context, selected, choose = false) {
+        const sectors = context.plan.sectors || [];
+        select.replaceChildren(new Option('Sin sector', 'none'), ...sectors.map(sector =>
+            new Option(context.kind === 'pdf' ? `${sector.name} · Página ${sector.page}` : sector.name, sector.id)));
+        if (choose) select.prepend(new Option('Elige un sector o Sin sector', ''));
+        select.value = sectors.some(sector => sector.id === selected) ? selected : (choose ? '' : 'none');
+    }
+
     async function newButtonOptions(copySource = null) {
         if (newButton || !(await window.workbookEditor.requestClose())) return null;
         const context = target();
@@ -227,10 +242,7 @@
         byId('newPlanButtonTitle').textContent = copySource ? (sectors.length ? 'Opciones de la copia' : 'Mantención de la copia') : 'Añadir botón';
         byId('newButtonOptions').hidden = Boolean(copySource);
         byId('newButtonSectorOptions').hidden = !sectors.length;
-        const sectorSelect = byId('newButtonSector');
-        sectorSelect.replaceChildren(new Option('Sin sector', ''), ...sectors.map(sector =>
-            new Option(context.kind === 'pdf' ? `${sector.name} · Página ${sector.page}` : sector.name, sector.id)));
-        sectorSelect.value = sectors.some(sector => sector.id === copySource?.sector_id) ? copySource.sector_id : '';
+        fillSectors(byId('newButtonSector'), context, copySource?.sector_id, !copySource);
         byId('newButtonName').value = '';
         byId('newButtonName').maxLength = context.kind === 'dxf' ? 255 : 120;
         byId('newButtonColor').value = defaultPlanButtonColor;
@@ -270,7 +282,9 @@
     async function chooseNewButtonSource() {
         const draft = newButton;
         if (!draft || !valid(draft.context)) return;
-        const sector_id = byId('newButtonSectorOptions').hidden ? undefined : byId('newButtonSector').value;
+        const selection = byId('newButtonSectorOptions').hidden ? undefined : byId('newButtonSector').value;
+        if (selection === '') return message(newButtonModal, 'Elige un sector o selecciona Sin sector.', true);
+        const sector_id = selection === 'none' ? '' : selection;
         let maintenance, assignment;
         try {
             maintenance = newButtonMaintenance.read();
@@ -338,6 +352,7 @@
         bookTarget = target();
         if (!bookTarget) return;
         message(bookModal, ''); bookModal.controller.show(); busy(bookModal, true);
+        for (const id of ['btnPlanExcelTemplate', 'btnPlanExcelImport']) byId(id).hidden = !bookTarget.plan.permissions?.can_change_excel;
         try {
             const data = await load(bookTarget);
             byId('planWorkbookName').textContent = data.workbook.name;
@@ -348,7 +363,7 @@
     }
     async function replaceWorkbook(data, file) {
         const context = bookTarget;
-        if (!valid(context)) return;
+        if (!valid(context) || !context.plan.permissions?.can_change_excel) return;
         busy(bookModal, true); message(bookModal, 'Preparando Excel…');
         try {
             const result = await request(context.plan.workbook_url, data, file);
@@ -361,7 +376,7 @@
     }
 
     async function assign(kind, plan, marker) {
-        if (!plan.permissions?.can_assign) return;
+        if (!plan.permissions?.can_change_plan || !marker.can_edit) return;
         if (!(await window.workbookEditor.requestClose())) return;
         assignment = { ...target(), kind, plan, marker };
         if (!valid(assignment)) return;
@@ -371,6 +386,8 @@
         message(sheetModal, ''); sheetModal.controller.show(); busy(sheetModal, true);
         byId('sheetAssignmentName').textContent = marker.label || marker.name || `Botón ${marker.id}`;
         byId('sheetButtonDescriptionEnabled').checked = marker.show_description === true;
+        byId('buttonSectorOptions').hidden = !plan.sectors?.length;
+        if (plan.sectors?.length) fillSectors(byId('buttonSector'), assignment, window.planSectors.sectorForButton(marker));
 
         try {
             const data = await load(assignment);
@@ -448,7 +465,7 @@
             open.textContent = listing.name + (listing.is_primary ? ' · Original' : listing.is_protected ? ' · Protegido' : '');
             open.onclick = async () => { await hide(listingsModal); await openListings(listing.name); };
             row.append(open);
-            if (context.plan.permissions?.can_assign) {
+            if (context.plan.permissions?.can_change_excel) {
                 const rename = document.createElement('button'); rename.type = 'button'; rename.className = 'btn btn-outline-secondary';
                 rename.textContent = 'Cambiar nombre'; rename.setAttribute('aria-label', `Cambiar nombre de ${listing.name}`);
                 rename.onclick = () => {
@@ -489,6 +506,7 @@
         if (!(await window.workbookEditor.requestClose())) return;
         listingTarget = target(); if (!listingTarget) return;
         const context = listingTarget;
+        if (!context.plan.permissions?.can_change_excel) return;
         byId('planListingRename').hidden = true;
         delete byId('planListingRename').dataset.listingId;
         byId('planListingImport').hidden = true;
@@ -670,6 +688,26 @@
         else window.planWorkflow.editButtonDetails(mode);
     }
     byId('btnButtonNameOptions').onclick = () => editButtonOption('name');
+    byId('btnChangeButtonSector').onclick = async () => {
+        const context = assignment;
+        if (!valid(context) || !context.marker.can_edit || !context.plan.permissions?.can_change_plan) return;
+        const selection = byId('buttonSector').value;
+        const sector_id = selection === 'none' ? '' : selection;
+        if (sector_id === context.marker.sector_id) return;
+        await hide(sheetModal);
+        if (!valid(context)) return;
+        const workspace = active();
+        const placementError = window.planSectors.placementError(sector_id, context.marker);
+        try {
+            if (placementError) {
+                await workspace.setMode('add', {sector_id, reassignButtonId: context.marker.id});
+            } else {
+                await workspace.moveButton(context.marker.id, {sector_id});
+            }
+        } catch (error) {
+            window.projectWorkspace.reportStatus(error.message, true);
+        }
+    };
     byId('btnButtonAppearanceOptions').onclick = () => editButtonOption('appearance');
     byId('btnButtonDetailsOptions').onclick = () => editButtonOption('description');
     byId('btnButtonMaintenanceOptions').onclick = () => editButtonOption('maintenance');

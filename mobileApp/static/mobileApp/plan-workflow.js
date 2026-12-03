@@ -310,7 +310,7 @@
     let placementOptions = null;
     viewer.onPlace = async (svg_x, svg_y) => {
         const plan = appState.currentPlan;
-        if (!plan || busy || !placing || !permissions().can_assign) return;
+        if (!plan || busy || !placing) return;
         const currentRevision = revision;
         const options = placementOptions;
         const source = options?.origin === 'copy' ? plan.motors.find(item => item.id === options.copy_button_id) : null;
@@ -323,6 +323,11 @@
             if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(placementError, true);
             return;
         }
+        if (options?.reassignButtonId) {
+            if (await moveMotor(options.reassignButtonId, {svg_x, svg_y, sector_id: options.sector_id})) setMode('explore');
+            return;
+        }
+        if (!permissions().can_assign) return;
         let openPiece = false;
         setMode('explore');
         errorNoPlanAlert.style.display = 'none';
@@ -364,6 +369,7 @@
     };
     async function setMode(mode, placement = null) {
         if (mode === 'move' && !permissions().can_change_plan) return;
+        if (mode === 'add' && !(placement?.reassignButtonId ? permissions().can_change_plan : permissions().can_assign)) return;
         if (mode === 'add' && window.planExcel) {
             const current = appState.currentPlan;
             const options = placement || await window.planExcel.newButtonOptions();
@@ -382,13 +388,15 @@
         status.textContent = placing ? (placement?.origin === 'copy' ? 'Elige dónde colocar la copia del botón.' : 'Toque el plano donde desea añadir el botón.') : viewer.moving ? 'Arrastre un botón hasta su nueva ubicación.' : 'Puede recorrer el plano.';
         const sector = appState.currentPlan?.sectors?.find(item => item.id === placementOptions?.sector_id);
         if (placing && sector) {
-            status.textContent = `Coloca el botón dentro del sector «${sector.name}».`;
+            status.textContent = placement?.reassignButtonId ? `Reubica el botón dentro del sector «${sector.name}».`
+                : `Coloca el botón dentro del sector «${sector.name}».`;
             if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(status.textContent);
         }
     }
     document.getElementById('btnAddCadMarker').addEventListener('click', () => setMode(placing ? 'explore' : 'add'));
     document.getElementById('btnMoveCadMarker').addEventListener('click', () => setMode(viewer.moving ? 'explore' : 'move'));
-    viewer.onMove = async (id, position) => {
+    viewer.onMove = moveMotor;
+    async function moveMotor(id, position) {
         const motor = appState.currentPlan?.motors.find((item) => item.id === id);
         if (!motor?.can_edit || busy || !permissions().can_change_plan) return false;
         const currentRevision = revision;
@@ -409,12 +417,15 @@
             viewer.update();
             selectMotor(id);
             window.projectWorkspace?.dirty();
+            if ('sector_id' in position) window.projectWorkspace?.reportStatus('Sector del botón actualizado.');
+            return true;
         } catch (error) { showError(error.message); }
         finally { setBusy(false); }
-    };
+    }
     function activateProject() {
         if (appState.currentPlan && viewImportAutoCAD.classList.contains('active')) {
-            window.projectWorkspace?.activate({ kind: 'dxf', plan: appState.currentPlan, viewport: viewer.container, viewer, setMode, refresh: updateMotorCard, isBusy: () => busy });
+            window.projectWorkspace?.activate({ kind: 'dxf', plan: appState.currentPlan, viewport: viewer.container,
+                viewer, setMode, moveButton: moveMotor, refresh: updateMotorCard, isBusy: () => busy });
             updateMotorCard();
         }
     }

@@ -190,14 +190,10 @@ def plan_for_workbook(document):
 
 
 def can_delete_listing(record, user, plan=None):
-    if not user or not user.is_authenticated or not user.is_active:
-        return False
-    from .access import capabilities
+    from .authorization import can_edit_plan_fully
+
     plan = plan or plan_for_workbook(record.workbook)
-    if not plan:
-        return False
-    permission = 'can_delete_pdf_plan' if plan._meta.model_name == 'pdfplan' else 'can_delete_plan'
-    return capabilities(user, plan)[permission]
+    return bool(user and plan and can_edit_plan_fully(user, plan))
 
 
 def workspace_data(plan, user=None, *, document=None):
@@ -823,7 +819,7 @@ def delete_listing(plan, record_id, user):
     if not record:
         raise ValidationError('El listado ya no existe en este plano.')
     if not can_delete_listing(record, user, plan):
-        raise PermissionError('Solo el creador puede eliminar este listado adicional. El listado original requiere permiso de eliminar.')
+        raise PermissionError('Necesitas edición total para eliminar un listado.')
     if markers(plan).filter(sheet_name=record.name).exists():
         raise ValidationError('La hoja está asignada a un botón y no puede eliminarse.')
     if len(sheet_names(document.content)) == 1:

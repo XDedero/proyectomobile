@@ -18,7 +18,7 @@
         document.body.append(node); return {node,modal:new bootstrap.Modal(node)};
     }
     const list=dialog('planSectorsModal','Sectores del plano',`
-      <p class="small text-muted">Los botones con sector asignado aparecen solo en ese sector. Los botones anteriores figuran en los sectores que cubren más de la mitad de su superficie.</p>
+      <p class="small text-muted">Cada botón aparece en un solo sector. Para los botones antiguos sin una elección guardada, se usa el sector más pequeño que contiene su posición.</p>
       <div class="d-flex gap-2 mb-3"><button id="btnCreatePlanSector" class="btn btn-primary" type="button">Crear sector</button><button id="btnSectorBack" class="btn btn-outline-secondary" type="button" hidden>Todos los sectores</button></div>
       <div id="planSectorRows" class="sector-list"></div><div id="planSectorMembers" hidden></div>`);
     const settings=dialog('planSectorSettings','Crear sector',`
@@ -59,7 +59,8 @@
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
     let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,memberSector=null,configTarget=null;
-    const editable=()=>Boolean(current?.plan.permissions?.can_assign);
+    const canAdd=()=>Boolean(current?.plan.permissions?.can_assign);
+    const editable=()=>Boolean(current?.plan.permissions?.can_edit_sectors);
     const selectable=()=>selecting && editable() && !editing && !saving && !current.isBusy?.() &&
         !current.viewer.placing && !current.viewer.moving;
     const valid=context=>context && appState.user && window.projectWorkspace?.active?.plan===context.plan;
@@ -277,7 +278,7 @@
         const context=current;memberSector=null;status(list,'Cargando sectores…');
         byId('planSectorRows').replaceChildren();byId('planSectorMembers').hidden=true;
         byId('planSectorRows').hidden=false;byId('btnSectorBack').hidden=true;
-        byId('btnCreatePlanSector').hidden=!editable();list.modal.show();
+        byId('btnCreatePlanSector').hidden=!canAdd();list.modal.show();
         try {if(await request(context)) {renderList();status(list,'');}}
         catch(error) {if(valid(context)) status(list,error.message);}
     }
@@ -291,16 +292,17 @@
         }
         if(!rows.childElementCount) rows.textContent='Este plano no tiene sectores. Puedes crearlos cuando los necesites.';
     }
-    function footprint(button) {
-        const d=dimensions();
+    function planPoint(position) {
         if(current.kind==='pdf') {
-            const element=current.viewer.buttons.get(button.id),stage=current.viewer.stage.getBoundingClientRect();
-            const radius=element && button.page===d.page ? element.offsetWidth/2/stage.width*d.width : 17 * (button.button_scale ?? 1);
-            return {page:button.page,x:button.x*d.width,y:button.y*d.height,radius};
+            const {width,height}=current.plan.pages[position.page-1];
+            const unit=Math.max(width,height)/1000;
+            return {page:position.page,x:position.x*width/unit,y:position.y*height/unit};
         }
-        const scale=current.viewer.svg.getScreenCTM()?.a||1;
-        const radius=current.viewer.pins.get(button.id)?.circle.r.baseVal.value || 12*(button.button_scale ?? 1)/scale;
-        return {page:1,x:(button.svg_x-current.viewer.initial.x)/d.unit,y:(button.svg_y-current.viewer.initial.y)/d.unit,radius:radius/d.unit};
+        const d=dimensions();
+        return {page:1,x:(position.svg_x-current.viewer.initial.x)/d.unit,y:(position.svg_y-current.viewer.initial.y)/d.unit};
+    }
+    function sectorForButton(button) {
+        return button.sector_id ?? SectorGeometry.sectorAt(current.plan.sectors||[],planPoint(button))?.id ?? '';
     }
     function placementError(sectorId, position) {
         if(!sectorId) return '';
@@ -310,14 +312,10 @@
         if(current.kind==='pdf'&&sector.page!==position.page) {
             return `Coloca el botón en el sector «${sector.name}» de la página ${sector.page}.`;
         }
-        const point=current.kind==='pdf'
-            ? {page:position.page,x:position.x*d.width,y:position.y*d.height}
-            : {page:1,x:(position.svg_x-current.viewer.initial.x)/d.unit,y:(position.svg_y-current.viewer.initial.y)/d.unit};
-        return SectorGeometry.containsPoint(sector,point)?'':`Coloca el botón dentro del sector «${sector.name}».`;
+        return SectorGeometry.containsPoint(sector,planPoint(position))?'':`Coloca el botón dentro del sector «${sector.name}».`;
     }
     async function showMembers(sector) {
-        // Load the selected PDF page so membership uses the same geometry and
-        // visible button footprint as its drawing, including rotated pages.
+        // Selecting a button from the list opens its page in the viewer.
         const context=current;
         if(context.kind==='pdf' && context.viewer.pageNumber!==sector.page) await context.viewer.setPage(sector.page);
         if(!valid(context)) return;
@@ -346,10 +344,7 @@
         const buttons=context.kind==='pdf'?context.plan.markers:context.plan.motors;
         let count=0;
         for(const [index,button] of buttons.entries()) {
-            const belongs=button.sector_id==null
-                ? (button.page||1)===sector.page && SectorGeometry.contains(sector,footprint(button))
-                : button.sector_id===sector.id;
-            if(!belongs) continue;
+            if(sectorForButton(button)!==sector.id) continue;
             count++;
             const row=document.createElement('button');row.type='button';row.className='btn btn-outline-secondary text-start';
             row.textContent=[button.label||button.name||`Botón ${index+1}`,button.category_name,button.sheet_name||button.source_sheet||'Sin hoja'].filter(Boolean).join(' · ');
@@ -376,7 +371,7 @@
         byId('btnSectorSave').focus();
     }
     async function configure(sector=null) {
-        if(!editable()||editing||!(await window.workbookEditor.requestClose())) return;
+        if(!(sector?editable():canAdd())||editing||!(await window.workbookEditor.requestClose())) return;
         const context=current;
         await hide(list);if(!valid(context)) return;
         configTarget={context,previous:sector?clone(sector):null};
@@ -386,12 +381,12 @@
     }
     byId('btnStartSectorDrawing').onclick=async()=>{
         const target=configTarget;
-        if(!target||!valid(target.context)||!editable()) return;
+        if(!target||!valid(target.context)||!(target.previous?editable():canAdd())) return;
         const name=byId('sectorName').value.trim();if(!name) {status(settings,'Escribe un nombre para el sector.');return;}
         const shape=byId('sectorShape').value,color=byId('sectorColor').value;
-        await hide(settings);if(!valid(target.context)||!editable()) return;
+        await hide(settings);if(!valid(target.context)||!(target.previous?editable():canAdd())) return;
         await current.setMode('explore');
-        if(!valid(target.context)||!editable()) return;
+        if(!valid(target.context)||!(target.previous?editable():canAdd())) return;
         const d=dimensions();if(!d) return;
         const previous=target.previous;
         let draft=previous?clone(previous):{id:newId(),page:d.page,x:d.width/2,y:d.height/2,width:Math.min(d.width,d.height)*.35,height:Math.min(d.width,d.height)*.35,rotation:0};
@@ -413,7 +408,7 @@
     byId('btnSectorCancel').onclick=()=>{if(!saving)stopEditing();};
     byId('btnSectorSave').onclick=async()=>{
         const draft=editing;if(!draft||saving||gesture) return;
-        if(!editable()||!valid(draft.context)) return;
+        if(!(draft.previous?editable():canAdd())||!valid(draft.context)) return;
         if(draft.draft.shape==='brush'&&!draft.draft.strokes?.length) {byId('sectorDrawingHint').textContent='Dibuja al menos un trazo antes de guardar.';return;}
         const sector=draft.vertices?tracedPolygon():draft.draft;
         if(!sector) {syncFields();return;}
@@ -441,7 +436,7 @@
         draw();
     };
     function pointerDown(event) {
-        if(!editable()||saving||!valid(current)||event.button!==0||!layer||event.currentTarget!==current.viewport) return;
+        if(!canAdd()||saving||!valid(current)||event.button!==0||!layer||event.currentTarget!==current.viewport) return;
         if(editing?.vertices) {
             vertexTap=event.isPrimary?{id:event.pointerId,x:event.clientX,y:event.clientY}:null;
             return;
@@ -519,13 +514,13 @@
         if(!context) {stopEditing();removeLayer();legend.remove();legend.hidden=true;current=null;updateEditButtons();list.modal.hide();settings.modal.hide();return;}
         if(current?.plan!==context.plan) {stopEditing();removeLayer();list.modal.hide();settings.modal.hide();}
         current=context;
-        if(!editable()&&(editing||selecting)) stopEditing();
+        if((editing&&!(editing.previous?editable():canAdd()))||(!editable()&&selecting)) stopEditing();
         if(selecting&&!current.plan.sectors?.length) leaveSelection();
         for(const prefix of ['Pdf','Cad']) {
             const relevant=context.kind===(prefix==='Pdf'?'pdf':'dxf');
-            byId(`btn${prefix}CreateSector`).hidden=!relevant||!editable();
+            byId(`btn${prefix}CreateSector`).hidden=!relevant||!canAdd();
         }
-        byId('fullscreenCreateSector').hidden=!editable();
+        byId('fullscreenCreateSector').hidden=!canAdd();
         for(const id of ['fullscreenCreateSector','btnPdfCreateSector','btnCadCreateSector','fullscreenSectors','btnPdfSectors','btnCadSectors']) byId(id).disabled=Boolean(editing)||Boolean(context.isBusy?.());
         if(!bound.has(context.viewport)) {
             bound.add(context.viewport);
@@ -565,6 +560,6 @@
         if(editing) {event.preventDefault();stopEditing();}
         else if(selecting) {event.preventDefault();leaveSelection();}
     });
-    window.planSectors={render,open:openList,create:()=>configure(),leaveSelection,placementError,get selecting(){return selecting;},get editing(){return Boolean(editing);}};
+    window.planSectors={render,open:openList,create:()=>configure(),leaveSelection,placementError,sectorForButton,get selecting(){return selecting;},get editing(){return Boolean(editing);}};
     render(window.projectWorkspace?.active);
 })();

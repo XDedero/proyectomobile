@@ -255,6 +255,13 @@ class SectorTests(TestCase):
                 self.assertEqual(button['sector_id'], child['id'])
                 move_url = button['update_url' if kind == 'pdf' else 'move_url']
                 self.assertEqual(self.post(move_url, notch).status_code, 400)
+                self.assertEqual(self.post(move_url, dict(notch, sector_id=child['id'])).status_code, 400)
+                reassigned = self.post(move_url, dict(notch, sector_id=parent['id']))
+                self.assertEqual(reassigned.status_code, 200, reassigned.content)
+                self.assertEqual(reassigned.json()[result_key]['sector_id'], parent['id'])
+                self.assertEqual(self.post(move_url, {'sector_id': child['id']}).status_code, 400)
+                self.assertEqual(self.post(move_url, dict(inside, sector_id=child['id'])).json()[result_key]['sector_id'],
+                                 child['id'])
                 self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
                 confirmed = plan_model.objects.get(pk=workspace.draft_of_id)
                 self.assertTrue(button_model.objects.filter(plan=confirmed, sector_id=child['id']).exists())

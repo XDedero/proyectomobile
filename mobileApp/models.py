@@ -588,8 +588,13 @@ class PieceDeletion(models.Model):
 
 
 class PlanEditGrant(models.Model):
+    class Level(models.TextChoices):
+        ADD = 'add', 'Solo agregar'
+        FULL = 'full', 'Edición total'
+
     cloud_key = models.CharField(max_length=80)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='plan_edit_grants')
+    level = models.CharField(max_length=4, choices=Level.choices, default=Level.ADD)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['cloud_key', 'user'], name='unique_plan_edit_grant')]

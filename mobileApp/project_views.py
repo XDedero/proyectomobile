@@ -14,7 +14,7 @@ from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 from openpyxl import load_workbook
 
-from .access import api_permissions, capabilities, can_access_plan, can_edit_plan, can_delete_plan, is_administrator
+from .access import api_permissions, capabilities, can_access_plan, can_delete_plan, is_administrator
 from .models import Motor, PdfPlan, Plan, SavedProject, WorkbookDocument
 from .pdf_views import error_response, json_body, pdf_data, uploaded_document, workbook_data
 from .project_service import export_project, import_project, plan_model
@@ -80,8 +80,6 @@ def project_display(request, kind, plan_id):
     from .display_settings import clean_display, clean_shape, clean_button_scale
     from .plan_workbook import markers
     plan = get_plan(kind, plan_id)
-    if not can_edit_plan(request.user, plan):
-        return error_response('No tiene permiso para modificar este plano.', 403)
     try:
         data = json_body(request)
         if 'display_settings' in data:
@@ -343,7 +341,7 @@ def delete_cloud_project(request, pdf_id):
 
 
 @require_POST
-@api_permissions()
+@api_permissions(allow_add=True)
 def save_project(request, kind, plan_id):
     from .cloud_projects import CloudUnavailable
     from .cloud_save import merge_only_additions

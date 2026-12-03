@@ -6,6 +6,8 @@ from django.db import transaction
 
 from .models import LatestMaintenance, Motor, PdfMarker, Plan, PlanWorkbookSheet, SavedProject, WorkbookDocument
 
+PERMISSION_CHANGED = 'permission_changed'
+
 
 def saved_version(plan):
     target = {'cad_plan_id' if isinstance(plan, Plan) else 'pdf_plan_id': plan.pk}
@@ -110,11 +112,15 @@ def validate_maintenance_assignments(draft, original):
 
 @transaction.atomic
 def working_copy(original, user):
+    from .authorization import can_edit_plan
+
     if original.draft_of_id:
         original = original.draft_of
     # Every opening gets a fresh editing session from the published drawing.
     # Never resume a previous session's unsaved buttons, even for the same user.
     original = type(original).objects.select_for_update().get(pk=original.pk)
+    if not can_edit_plan(user, original):
+        raise PermissionError('El permiso de edición de este plano ya no está disponible.')
     excluded = {'id', 'cloud_key', 'cloud_snapshot', 'imported_at', 'workbook', 'listing',
                 'draft_of', 'draft_user', 'draft_version', 'draft_markers', 'draft_dirty'}
     values = {f.attname: deepcopy(getattr(original, f.attname)) for f in original._meta.concrete_fields
@@ -135,6 +141,9 @@ def publish_draft(draft, user):
     original = type(draft).objects.select_for_update().get(pk=draft.draft_of_id)
     if draft.draft_user_id != user.pk or not can_edit_plan(user, original):
         raise ValidationError('El permiso de edición de este plano ya no está disponible.')
+    draft.refresh_from_db(from_queryset=type(draft).objects.select_for_update())
+    if draft.draft_version == PERMISSION_CHANGED:
+        raise ValidationError('Tu permiso sobre este plano cambió. Reabre el plano para trabajar con el permiso actual.', code='draft_conflict')
     if saved_version(original) != draft.draft_version:
         raise ValidationError('Otro usuario guardó una versión más reciente. Reabra el plano antes de guardar; su borrador se conserva.', code='draft_conflict')
     validate_maintenance_assignments(draft, original)

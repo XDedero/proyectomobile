@@ -115,7 +115,7 @@ def check(url, directory):
                         page.locator('#fullscreenPage').select_option('1')
                         page.wait_for_function('projectWorkspace.active.viewer.pageNumber === 1')
                     page.locator('#fullscreenAddMarker').click()
-                    expect(page.locator('#newButtonSector option')).to_have_count(3)
+                    expect(page.locator('#newButtonSector option')).to_have_count(4)
                     page.locator('#newButtonSector').select_option(polygon['id'])
                     page.locator('#newButtonCategory').select_option(label='Motores')
                     page.locator('#newButtonName').fill('Botón asignado')
@@ -138,8 +138,50 @@ def check(url, directory):
                     page.locator('#btnSectorBack').click()
                     page.get_by_role('button', name='Sector interior', exact=not pdf).click()
                     expect(page.locator('#planSectorMembers')).to_contain_text('Botón asignado')
+                    page.locator('#planSectorMembers').get_by_role('button', name=re.compile('Botón asignado')).click()
+                    exterior = page.evaluate('''async ({x,y,size}) => {
+                        const plan = projectWorkspace.active.plan;
+                        const sector = {id:crypto.randomUUID(), name:'Sector destino', color:'#3b82f6',
+                            shape:'rectangle', page:plan.kind==='pdf'?2:1, x:x+size*.75, y:y-size*.25,
+                            width:size*.35, height:size*.35, rotation:0};
+                        const response = await fetch(plan.sectors_url, {method:'POST',
+                            headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()},
+                            body:JSON.stringify({action:'save',sector})});
+                        if(!response.ok) throw new Error(await response.text());
+                        plan.sectors = (await response.json()).sectors;
+                        projectWorkspace.update();
+                        return sector.id;
+                    }''', dimensions)
+                    page.locator('.plan-button-sidebar [data-button-action="assign"]:visible').click()
+                    page.locator('#buttonSector').select_option(exterior)
+                    page.locator('#btnChangeButtonSector').click()
+                    expect(viewport).to_have_class(re.compile('placing-marker'))
+                    tap(-.25, .25)
+                    expect(page.locator('#fullscreenPlanStatus.has-error')).to_contain_text('Sector destino')
+                    move_pattern = '**/api/pdf/markers/*/' if pdf else '**/api/motors/*/position/'
+                    with page.expect_response(move_pattern) as reassigned:
+                        tap(.75, -.25)
+                    assert reassigned.value.status == 200, reassigned.value.text()
+                    assert reassigned.value.json()['marker' if pdf else 'motor']['sector_id'] == exterior
+                    expect(viewport).not_to_have_class(re.compile('placing-marker'))
+                    page.locator('#btnPlanFullscreenMenu').click()
+                    page.locator('#fullscreenSectors').click()
+                    page.get_by_role('button', name='Sector interior', exact=not pdf).click()
+                    expect(page.locator('#planSectorMembers')).not_to_contain_text('Botón asignado')
+                    page.locator('#btnSectorBack').click()
+                    page.get_by_role('button', name='Sector destino', exact=not pdf).click()
+                    expect(page.locator('#planSectorMembers')).to_contain_text('Botón asignado')
+                    page.locator('#planSectorsModal').get_by_role('button', name='Cerrar').click()
+                    page.locator('#btnPlanFullscreenMenu').click()
+                    page.locator('#fullscreenPermissions').click()
+                    worker = page.locator('.plan-permission-users label', has_text='worker').locator('select')
+                    worker.select_option('add')
+                    with page.expect_response('**/permissions/') as permission:
+                        page.locator('[data-permission-save]').click()
+                    assert permission.value.status == 200
+                    assert next(row for row in permission.value.json()['users'] if row['username'] == 'worker')['level'] == 'add'
                     assert not errors, errors
-                    print(f'PASS: {kind} sector tracing, exclusive membership and placement blocking', flush=True)
+                    print(f'PASS: {kind} exclusive sector placement, reassignment and delegated permission', flush=True)
 
 
 if __name__ == '__main__':
