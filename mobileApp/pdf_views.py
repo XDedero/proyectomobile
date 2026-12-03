@@ -104,6 +104,7 @@ def marker_data(marker):
         workbook = workbook_data(marker.workbook, sheets=False, sheet_name=marker.sheet_name) if marker.workbook_id and (marker.sheet_name or not marker.workbook.plan_mode) else None
     return {
         'id': marker.pk, 'page': marker.page, 'x': marker.x, 'y': marker.y, 'label': marker.label,
+        'sector_id': marker.sector_id,
         'button_color': marker.button_color, 'show_description': marker.show_description,
         'maintenance': schedule_data(marker),
         'maintenance_required': marker.maintenance_required,
@@ -269,14 +270,16 @@ def validated_marker(plan, data, *, partial=False):
 def create_marker(request, plan_id):
     from .maintenance import new_schedule
     from .plan_workbook import initialize_button, new_button_options, WorkbookConflict
+    from .sectors import validate_button_sector
 
-    plan = get_object_or_404(PdfPlan, pk=plan_id)
     try:
-        values, category, origin, upload = new_button_options(request, plan)
-        data = validated_marker(plan, values)
         with transaction.atomic():
+            plan = get_object_or_404(PdfPlan.objects.select_for_update(), pk=plan_id)
+            values, category, origin, upload = new_button_options(request, plan)
+            data = validated_marker(plan, values)
+            sector_id = validate_button_sector(plan, values.get('sector_id'), data['page'], (data['x'], data['y']))
             marker = PdfMarker.objects.create(plan=plan, category=category, show_description=values.get('show_description', False),
-                button_color=values['button_color'], descriptions=values.get('descriptions'),
+                button_color=values['button_color'], descriptions=values.get('descriptions'), sector_id=sector_id,
                 **data, **new_schedule(values, request.user, category))
             initialize_button(marker, request.user, origin, upload)
             if marker.maintenance_key and not plan.draft_of_id:
@@ -290,26 +293,37 @@ def create_marker(request, plan_id):
 @require_POST
 @api_permissions()
 def update_marker(request, marker_id):
+    from .sectors import validate_button_sector
+
     # Assigning a label or a workbook is open to registered users; moving an
     # existing button changes the saved drawing and requires modification rights.
     try:
         data = json_body(request)
     except ValidationError as exc:
         return error_response(exc)
-    if any(key in data for key in ('page', 'x', 'y')) and not capabilities(request.user)['can_change_pdf_plan']:
+    moving = any(key in data for key in ('page', 'x', 'y'))
+    if moving and not capabilities(request.user)['can_change_pdf_plan']:
         return error_response('No tiene permiso para modificar este plano.', status=403)
     marker = get_object_or_404(PdfMarker.objects.select_related('plan', 'workbook'), pk=marker_id)
     try:
-        values = validated_marker(marker.plan, data, partial=True)
-        if 'workbook_id' in data:
-            from .plan_workbook import assign_marker
-            assign_marker(marker, request.user, {'blank': True} if data['workbook_id'] is None else {'workbook_id': data['workbook_id']})
+        with transaction.atomic():
+            plan = marker.plan
+            if moving:
+                plan = PdfPlan.objects.select_for_update().get(pk=marker.plan_id)
+                marker.refresh_from_db(from_queryset=PdfMarker.objects.select_for_update())
+            values = validated_marker(plan, data, partial=True)
+            if moving and marker.sector_id:
+                validate_button_sector(plan, marker.sector_id, values.get('page', marker.page),
+                                       (values.get('x', marker.x), values.get('y', marker.y)))
+            if 'workbook_id' in data:
+                from .plan_workbook import assign_marker
+                assign_marker(marker, request.user, {'blank': True} if data['workbook_id'] is None else {'workbook_id': data['workbook_id']})
+            for key, value in values.items():
+                setattr(marker, key, value)
+            if values:
+                marker.save(update_fields=list(values))
     except ValidationError as exc:
         return error_response(exc)
-    for key, value in values.items():
-        setattr(marker, key, value)
-    if values:
-        marker.save(update_fields=list(values))
     return JsonResponse({'marker': marker_data(marker)})
 
 

@@ -317,6 +317,12 @@
         const isCurrent = () => currentRevision === revision && appState.currentPlan === plan;
         const number = plan.motors.length + 1;
         const position = { svg_x, svg_y, name: `Botón ${number}` };
+        const placementError = window.planSectors?.placementError(options?.sector_id, position);
+        if (placementError) {
+            status.textContent = placementError;
+            if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(placementError, true);
+            return;
+        }
         let openPiece = false;
         setMode('explore');
         errorNoPlanAlert.style.display = 'none';
@@ -374,6 +380,11 @@
         document.getElementById('btnMoveCadMarker').setAttribute('aria-pressed', String(viewer.moving));
         window.projectWorkspace?.modeChanged(mode, placement?.origin === 'copy');
         status.textContent = placing ? (placement?.origin === 'copy' ? 'Elige dónde colocar la copia del botón.' : 'Toque el plano donde desea añadir el botón.') : viewer.moving ? 'Arrastre un botón hasta su nueva ubicación.' : 'Puede recorrer el plano.';
+        const sector = appState.currentPlan?.sectors?.find(item => item.id === placementOptions?.sector_id);
+        if (placing && sector) {
+            status.textContent = `Coloca el botón dentro del sector «${sector.name}».`;
+            if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(status.textContent);
+        }
     }
     document.getElementById('btnAddCadMarker').addEventListener('click', () => setMode(placing ? 'explore' : 'add'));
     document.getElementById('btnMoveCadMarker').addEventListener('click', () => setMode(viewer.moving ? 'explore' : 'move'));

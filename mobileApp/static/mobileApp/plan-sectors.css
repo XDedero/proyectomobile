@@ -20,7 +20,7 @@ svg.plan-sectors-layer { position: absolute; inset: 0; width: 100%; height: 100%
 .sector-rotation { fill: var(--company-border, #bfdbfe); cursor: grab; }
 .sector-rotation-guide { stroke: var(--company-hover, #1d4ed8); }
 .sector-editor-dock { position: fixed; z-index: 1045; bottom: max(12px, env(safe-area-inset-bottom)); right: 12px; width: min(540px, calc(100vw - 24px)); max-height: 45dvh; overflow: auto; padding: 12px; border: 1px solid var(--company-border, #bfdbfe); border-radius: 12px; background: var(--company-surface, #fffffff5); color: var(--company-ink, #172554); box-shadow: 0 8px 28px #0f172a33; }
-.sector-editor-dock[hidden], #sectorBrushTools[hidden], #sectorFigureTools[hidden] { display: none !important; }
+.sector-editor-dock[hidden], #sectorBrushTools[hidden], #sectorFigureTools[hidden], #sectorEditShapeField[hidden] { display: none !important; }
 .sector-list { display: grid; gap: 8px; }
 .sector-row { display: flex; align-items: center; gap: 10px; overflow-wrap: anywhere; }
 .sector-swatch { width: 18px; height: 18px; border-radius: 4px; flex-shrink: 0; }

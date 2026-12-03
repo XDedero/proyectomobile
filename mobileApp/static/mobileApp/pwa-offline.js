@@ -264,10 +264,14 @@
                 const id=row.body.sector?.id||row.body.id;
                 data.sectors=data.sectors.filter(sector=>sector.id!==id);
                 if(row.body.action==='save') data.sectors.push(row.body.sector);
+                else clearSectorAssignments(data,id);
             }
         }
         if(workbook) data.offline_pending=true;
         return offlineResponse(data);
+    }
+    function clearSectorAssignments(data,id) {
+        for(const button of data.markers||data.motors||[]) if(button.sector_id===id) button.sector_id='';
     }
     window.fetch=async (input,options={})=>{
         const url=new URL(input instanceof Request?input.url:input,location.href);
@@ -398,6 +402,7 @@
             if(detail) {
                 const data=JSON.parse(await detail.body.text());
                 data.sectors=result.sectors;
+                if(row.body.action==='delete') clearSectorAssignments(data,row.body.id);
                 await updateStores(['downloadFiles'],tx=>{
                     const files=tx.objectStore('downloadFiles');
                     for(const [url,value] of [[row.detail,data],[row.url,{sectors:result.sectors}]]) {
@@ -421,6 +426,7 @@
             let value;
             if(row.kind==='sector' && [row.detail,row.url].includes(url.pathname)) {
                 value=JSON.parse(new TextDecoder().decode(cached.body));value.sectors=result.sectors;
+                if(row.body.action==='delete') clearSectorAssignments(value,row.body.id);
             } else if(row.kind==='workbook' && url.pathname===row.metadataUrl) value=result;
             else if(row.kind==='workbook' && url.pathname===row.metadataUrl.replace('metadata/','cells/')) {
                 value=JSON.parse(new TextDecoder().decode(cached.body));value.revision=result.revision;

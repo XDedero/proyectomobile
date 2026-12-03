@@ -100,6 +100,10 @@
         <label class="form-label small" for="planPrimaryListingSheet">Hoja del listado original</label>
         <div class="input-group"><select id="planPrimaryListingSheet" class="form-select"></select><button type="button" id="btnChangePrimaryListing" class="btn btn-outline-secondary">Cambiar</button></div>`);
     const newButtonModal = modal('newPlanButton', 'Añadir botón', `
+        <div id="newButtonSectorOptions" class="mb-3" hidden>
+          <label class="form-label" for="newButtonSector">Sector</label>
+          <select id="newButtonSector" class="form-select"></select>
+        </div>
         <div id="newButtonOptions">
         <label class="form-label" for="newButtonCategory">Categoría</label>
         <select id="newButtonCategory" class="form-select mb-3" required></select>
@@ -218,9 +222,15 @@
         if (newButton || !(await window.workbookEditor.requestClose())) return null;
         const context = target();
         if (!context) return null;
+        const sectors = context.plan.sectors || [];
         const selection = new Promise(resolve => { newButton = { context, resolve, result: null, copySource }; });
-        byId('newPlanButtonTitle').textContent = copySource ? 'Mantención de la copia' : 'Añadir botón';
+        byId('newPlanButtonTitle').textContent = copySource ? (sectors.length ? 'Opciones de la copia' : 'Mantención de la copia') : 'Añadir botón';
         byId('newButtonOptions').hidden = Boolean(copySource);
+        byId('newButtonSectorOptions').hidden = !sectors.length;
+        const sectorSelect = byId('newButtonSector');
+        sectorSelect.replaceChildren(new Option('Sin sector', ''), ...sectors.map(sector =>
+            new Option(context.kind === 'pdf' ? `${sector.name} · Página ${sector.page}` : sector.name, sector.id)));
+        sectorSelect.value = sectors.some(sector => sector.id === copySource?.sector_id) ? copySource.sector_id : '';
         byId('newButtonName').value = '';
         byId('newButtonName').maxLength = context.kind === 'dxf' ? 255 : 120;
         byId('newButtonColor').value = defaultPlanButtonColor;
@@ -260,6 +270,7 @@
     async function chooseNewButtonSource() {
         const draft = newButton;
         if (!draft || !valid(draft.context)) return;
+        const sector_id = byId('newButtonSectorOptions').hidden ? undefined : byId('newButtonSector').value;
         let maintenance, assignment;
         try {
             maintenance = newButtonMaintenance.read();
@@ -267,7 +278,7 @@
         }
         catch (error) { message(newButtonModal, error.message, true); return; }
         if (draft.copySource) {
-            draft.result = { origin: 'copy', copy_button_id: draft.copySource.id, maintenance,
+            draft.result = { origin: 'copy', copy_button_id: draft.copySource.id, sector_id, maintenance,
                 maintenance_assignment: assignment };
             await hide(newButtonModal);
             return;
@@ -288,7 +299,7 @@
                 sheet: origin === 'sheet' ? byId('newButtonSheet').value : undefined,
                 category_id: byId('newButtonCategory').value, show_description: byId('newButtonDescriptionEnabled').checked,
                 button_color: byId('newButtonColor').value, descriptions: descriptions.length ? descriptions : undefined, maintenance,
-                maintenance_assignment: assignment,
+                maintenance_assignment: assignment, sector_id,
                 name: byId('newButtonName').value.trim() || undefined, label: byId('newButtonName').value.trim() || undefined, file: upload };
             await hide(newButtonModal);
         } catch (error) {
@@ -672,7 +683,7 @@
             `¿Copiar «${name}»${info ? ` (${info})` : ''}? Se copiarán su ficha, descripción y apariencia.`, 'Copiar botón'))) return;
         if (dialog) await hide(dialog);
         if (!valid(context)) return;
-        const options = marker.maintenance_required || appState.user?.permissions?.can_administer
+        const options = context.plan.sectors?.length || marker.maintenance_required || appState.user?.permissions?.can_administer
             ? await newButtonOptions(marker)
             : { origin: 'copy', copy_button_id: marker.id };
         if (options && valid(context)) await active().setMode('add', options);

@@ -966,7 +966,7 @@
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
         preparePlan,
         activate, deactivate, selection, dirty, update, saveActive, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
-        reportStatus(message) { status(message); },
+        reportStatus(message, error = false) { status(message, error); },
         reportError(message) { status(message, true); },
         reset() {
             permissionDialog.close();

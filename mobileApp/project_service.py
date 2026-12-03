@@ -83,11 +83,13 @@ def export_project(kind, plan, *, source=None):
                     'area_radius_y': getattr(item, 'area_radius_y', None),
                     'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
                     'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+                    **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
                     **category_data(item), **snapshot_details(item, reader), **export_schedule(item)}
                        for item in plan.markers.select_related('category')]
         else:
             markers = [{'entity_key': item.entity_key, 'name': item.name, 'x': item.x, 'y': item.y, 'z': item.z,
                     'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+                    **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
                     **category_data(item), **snapshot_details(item, reader), **export_schedule(item)}
                        for item in plan.motors.select_related('category')]
     manifest = {
@@ -153,7 +155,7 @@ def finite(value):
 
 @transaction.atomic
 def import_shared_project(plan, source, markers, books, manifest, user, *, restore_maintenance=False):
-    from .sectors import clean_sectors
+    from .sectors import button_sector, clean_sectors
     plan.sectors = clean_sectors(manifest.get('sectors', []), pages=len(plan.pages))
     from .button_descriptions import imported_details
     from .display_settings import clean_display
@@ -199,7 +201,10 @@ def import_shared_project(plan, source, markers, books, manifest, user, *, resto
         sheet = item.get('sheet')
         if not isinstance(sheet, str) or (sheet and (sheet not in motor_names or item.get('workbook') != key)) or (not sheet and item.get('workbook') is not None):
             raise ValidationError('Un botón apunta a una hoja de motor inexistente.')
-        details.append({**imported_details(item), **import_schedule(item, user, restore=restore_maintenance)})
+        sector_id = item.get('sector_id')
+        sector = button_sector(plan.sectors, sector_id, item['page'])
+        details.append({'sector_id': sector['id'] if sector else sector_id,
+                        **imported_details(item), **import_schedule(item, user, restore=restore_maintenance)})
     if restore_maintenance:
         from .models import LatestMaintenance
 

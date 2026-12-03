@@ -698,17 +698,20 @@ class PdfPlanViewer {
         const original = { page: marker.page, x: marker.x, y: marker.y };
         Object.assign(marker, point);
         this.positionButton(this.buttons.get(Number(id)), point.x, point.y);
-        const restore = (error) => {
+        const restore = () => {
             if (this.markers.includes(marker)) {
                 Object.assign(marker, original);
                 this.positionButton(this.buttons.get(Number(id)), original.x, original.y);
             }
+        };
+        const onError = (error) => {
+            restore();
             this.emit('onError', error);
         };
         try {
             const result = this.options.onMove?.(Number(id), point);
-            if (result?.catch) result.catch(restore);
-        } catch (error) { restore(error); }
+            Promise.resolve(result).then(updated => { if (updated === false) restore(); }, onError);
+        } catch (error) { onError(error); }
     }
 
     emit(name, ...arguments_) {

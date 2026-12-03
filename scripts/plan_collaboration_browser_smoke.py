@@ -25,7 +25,8 @@ def serve():
     from django.contrib.auth import get_user_model
     from mobileApp.models import ButtonCategory, UserProfile
     ButtonCategory.objects.filter(name='Motores').update(maintenance_required=False)
-    get_user_model().objects.create_superuser('admin', password='PruebaDXF!')
+    admin = get_user_model().objects.create_superuser('admin', password='PruebaDXF!')
+    UserProfile.objects.create(user=admin, rut='22222222-2', role='administrator')
     worker = get_user_model().objects.create_user('worker', password='PruebaDXF!')
     UserProfile.objects.create(user=worker, rut='11111111-1', role='worker')
     call_command('runserver', '127.0.0.1:' + os.environ['PLAN_BROWSER_PORT'], use_reloader=False)

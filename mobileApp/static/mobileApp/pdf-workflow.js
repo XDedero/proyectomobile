@@ -101,10 +101,17 @@
         return marker.label || `Botón ${plan?.markers.findIndex((item) => item.id === marker.id) + 1}`;
     }
     async function setMode(next, placement = null) {
+        let sector;
         if (next === 'add' && window.planExcel) {
             const current = plan;
             const options = placement || await window.planExcel.newButtonOptions();
             if (!options || current !== plan) return;
+            sector = current.sectors?.find(item => item.id === options.sector_id);
+            if (sector && viewer.pageNumber !== sector.page) {
+                try { await viewer.setPage(sector.page); }
+                catch (error) { showError(error); return; }
+                if (current !== plan) return;
+            }
             placementOptions = options;
         } else {
             placementOptions = null;
@@ -121,6 +128,11 @@
             ? (placement?.origin === 'copy' ? 'Elige dónde colocar la copia del botón.' : 'Toque el punto del plano donde desea colocar el botón.')
             : next === 'move' ? 'Arrastre un botón hasta su nueva posición. También puede moverlo con las flechas del teclado.'
             : 'Pulse un botón para seleccionarlo y vuelva a pulsarlo para abrir su ficha.';
+        if (sector) {
+            const message = `Coloca el botón dentro del sector «${sector.name}».`;
+            byId('pdfModeHint').textContent = message;
+            if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(message);
+        }
     }
 
     function renderMarkerList() {
@@ -294,6 +306,12 @@
         const target = plan;
         const currentRevision = revision;
         const options = placementOptions;
+        const placementError = window.planSectors?.placementError(options?.sector_id, position);
+        if (placementError) {
+            status(placementError);
+            if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(placementError, true);
+            return;
+        }
         const source = options?.origin === 'copy' ? target.markers.find(item => item.id === options.copy_button_id) : null;
         const isCurrent = () => currentRevision === revision && plan === target;
         let pieceWorkbook = null;
@@ -346,8 +364,7 @@
             selectedId = marker.id;
             status('Posición del botón guardada.');
             window.projectWorkspace?.dirty();
-        } catch (error) { showError(error); }
-        finally { if (currentRevision === revision) updateMarkers(); setBusy(false); }
+        } finally { if (currentRevision === revision) updateMarkers(); setBusy(false); }
     }
 
     async function openPlan(nextPlan, currentRevision, {versionChecked = false} = {}) {

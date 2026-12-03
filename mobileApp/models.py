@@ -260,6 +260,8 @@ class MaintenanceUnit(models.TextChoices):
 
 class ButtonSource(models.Model):
     button_creator = models.CharField(max_length=150, blank=True)
+    # NULL preserves geometric membership for buttons created before explicit assignment.
+    sector_id = models.CharField(max_length=36, null=True, blank=True)
     maintenance_key = models.UUIDField(null=True, blank=True, editable=False, db_index=True)
     maintenance_responsibles = models.JSONField(null=True, blank=True, editable=False)
     maintenance_supervisors = models.JSONField(null=True, blank=True, editable=False)
