@@ -265,6 +265,7 @@ class ButtonSource(models.Model):
     maintenance_key = models.UUIDField(null=True, blank=True, editable=False, db_index=True)
     maintenance_responsibles = models.JSONField(null=True, blank=True, editable=False)
     maintenance_supervisors = models.JSONField(null=True, blank=True, editable=False)
+    maintenance_defects = models.JSONField(default=list, blank=True)
     last_maintenance = models.DateField(null=True, blank=True)
     maintenance_interval = models.PositiveSmallIntegerField(null=True, blank=True)
     maintenance_unit = models.CharField(max_length=6, choices=MaintenanceUnit.choices, blank=True)
@@ -394,6 +395,7 @@ class MaintenanceNotification(models.Model):
         RETRY = 'retry', 'Mantención por completar'
         CONFIRMED = 'confirmed', 'Mantención confirmada'
         REVIEW = 'review', 'Mantención realizada'
+        DEFECT = 'defect', 'Desperfecto de mantención'
 
     class PushState(models.TextChoices):
         PENDING = 'pending'

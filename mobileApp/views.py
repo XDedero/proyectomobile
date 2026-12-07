@@ -158,6 +158,7 @@ def motor_data(motor):
         'button_color': motor.button_color, 'show_description': motor.show_description,
         'maintenance': schedule_data(motor),
         'maintenance_required': motor.maintenance_required,
+        'has_maintenance_defects': bool(motor.maintenance_defects),
         'has_area': motor.has_area, 'area_shape': motor.area_shape,
         'button_scale': motor.button_scale,
         'sector_id': motor.sector_id,

@@ -221,6 +221,76 @@ class MaintenanceTests(TestCase):
         self.assertEqual(self.post(marker['details_url'], {'maintenance': self.schedule}).status_code, 200)
         self.assertIsNone(self.post(marker['details_url'], {'maintenance': None}).json()['maintenance'])
 
+    def test_published_defects_notify_the_selected_user_and_escalate_above_seven(self):
+        UserProfile.objects.create(user=self.admin, rut='22222222-2', role=UserProfile.Role.ADMINISTRATOR,
+                                   is_primary_administrator=True)
+        reader = get_user_model().objects.create_user('defect-reader')
+        UserProfile.objects.create(user=reader, rut='33333333-3', role=UserProfile.Role.VIEWER)
+        clients = {user.pk: Client() for user in (reader, self.admin)}
+        for user in (reader, self.admin):
+            client = clients[user.pk]
+            client.force_login(user)
+            registered = self.post(reverse('push_subscription'), {
+                'endpoint': f'https://fcm.googleapis.com/fcm/send/defect-{user.pk}',
+                'keys': {'p256dh': public_key(), 'auth': 'AAAAAAAAAAAAAAAAAAAAAA'},
+            }, client=client)
+            self.assertEqual(registered.status_code, 204)
+
+        plan = self.plan('pdf')
+        draft = self.post(plan['draft_url']).json()['plan']
+        marker = self.add_button('pdf', draft, category=self.optional)
+        defects = [
+            {'key': 'Sello', 'value': 'Hay una fuga', 'urgency': 7.0, 'recipient': str(reader.pk)},
+            {'key': 'Eje', 'value': 'La pieza vibra', 'urgency': 7.01, 'recipient': str(self.admin.pk)},
+            {'key': 'Rotor', 'value': 'Aspa doblada', 'urgency': 8, 'recipient': str(reader.pk)},
+            {'key': 'Carcasa', 'value': 'Pintura rayada', 'urgency': 1, 'recipient': ''},
+        ]
+        result = self.post(marker['details_url'], {'maintenance_defects': defects})
+        self.assertEqual(result.status_code, 200, result.content)
+        self.assertTrue(result.json()['button']['has_maintenance_defects'])
+        self.assertFalse(MaintenanceNotification.objects.exists())
+
+        published = self.post(draft['save_project_url'])
+        self.assertEqual(published.status_code, 200, published.content)
+        published_marker = published.json()['published_plan']['markers'][0]
+        read_client = clients[reader.pk]
+        details = read_client.get(published_marker['details_url']).json()
+        self.assertEqual([row['key'] for row in details['maintenance_defects']], ['Sello', 'Eje', 'Rotor', 'Carcasa'])
+        self.assertNotIn('recipient', details['maintenance_defects'][0])
+        self.assertNotIn('defect_recipient_options', details)
+        self.assertEqual(self.post(published_marker['details_url'], {'maintenance_defects': []}, client=read_client).status_code, 403)
+        self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+        self.assertEqual(MaintenanceNotification.objects.filter(kind=MaintenanceNotification.Kind.DEFECT).count(), 4)
+        for user, visible, absent in ((reader, 'Hay una fuga', 'La pieza vibra'),
+                                      (self.admin, 'La pieza vibra', 'Hay una fuga')):
+            inbox = clients[user.pk].get(reverse('notifications'))
+            self.assertContains(inbox, visible)
+            self.assertContains(inbox, 'Aspa doblada')
+            self.assertNotContains(inbox, absent)
+            self.assertNotContains(inbox, 'Pintura rayada')
+        with patch('mobileApp.device_push._send') as send:
+            deliver_push_notifications()
+            deliver_push_notifications()
+        self.assertCountEqual([call.args[0].notification.recipient_id for call in send.call_args_list],
+                              [reader.pk, reader.pk, self.admin.pk, self.admin.pk])
+
+    def test_defect_validation_and_updates_on_a_dxf_button(self):
+        plan = self.plan('dxf')
+        marker = self.add_button('dxf', plan, category=self.optional)
+        url = marker['details_url']
+        defect = {'key': 'Sello', 'value': 'Fuga', 'urgency': 7, 'recipient': str(self.creator.pk)}
+        for rows in ([{**defect, 'urgency': 0}], [{**defect, 'urgency': 10.1}], [{**defect, 'urgency': float('inf')}],
+                     [{**defect, 'urgency': True}], [{**defect, 'recipient': '99999'}],
+                     [defect, {**defect, 'key': ' sello '}]):
+            self.assertEqual(self.post(url, {'maintenance_defects': rows}).status_code, 400)
+        self.assertFalse(MaintenanceNotification.objects.exists())
+        self.assertEqual(self.post(url, {'maintenance_defects': [defect]}).status_code, 200)
+        self.assertEqual(self.post(url, {'maintenance_defects': [defect]}).status_code, 200)
+        self.assertEqual(MaintenanceNotification.objects.get().recipient, self.creator)
+        edited = self.post(url, {'maintenance_defects': []})
+        self.assertFalse(edited.json()['button']['has_maintenance_defects'])
+        self.assertEqual(self.client.get(url).json()['maintenance_defects'], [])
+
     def test_backdated_monthly_schedule_shows_overdue_and_keeps_actual_due_date_for_inbox(self):
         today, due = date(2026, 11, 26), date(2026, 8, 26)
         plan = self.plan('pdf')

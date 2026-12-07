@@ -212,7 +212,7 @@
     }
 
     async function openSelectedButton(marker) {
-        if (marker.show_description || marker.maintenance || marker.maintenance_required) await showButtonDetails(marker);
+        if (marker.show_description || marker.maintenance || marker.maintenance_required || marker.has_maintenance_defects) await showButtonDetails(marker);
         else if (marker.workbook) await openWorkbook(marker.workbook);
         else await configureMarker();
     }

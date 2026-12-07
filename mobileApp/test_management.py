@@ -217,3 +217,5 @@ class ManagementAndVersionTests(TestCase):
             downloaded, _ = open_cloud_project('remote-pdf', self.other)
         self.assertEqual(downloaded.owner_username, self.owner.username)
         self.assertFalse(can_edit_plan(self.other, downloaded)); self.assertTrue(can_edit_plan(self.owner, downloaded))
+        from .pdf_views import pdf_data
+        self.assertEqual(pdf_data(downloaded)['owner_name'], self.owner.get_full_name() or self.owner.username)
