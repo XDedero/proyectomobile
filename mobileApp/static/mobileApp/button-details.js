@@ -55,6 +55,11 @@
                     <label class="col-12">Avisar a un usuario (opcional)
                       <select class="form-select form-select-sm" name="recipient"></select>
                     </label>
+                    <label class="col-12" data-repair-control hidden>
+                      <input type="checkbox" class="form-check-input me-1" name="assign_repair">
+                      Asignar el arreglo al usuario avisado
+                    </label>
+                    <span class="small text-secondary" data-repair-status hidden>Arreglo asignado · Pendiente de confirmación</span>
                   </div>
                   <button type="button" class="btn btn-outline-secondary btn-sm mt-2">Quitar desperfecto</button>
                 </div>
@@ -173,6 +178,22 @@
             recipient.add(new Option('Usuario no disponible', defect.recipient));
         }
         recipient.value = defect.recipient || '';
+        const checkbox = row.querySelector('[name="assign_repair"]');
+        row.dataset.repairId = defect.repair_id || '';
+        checkbox.checked = Boolean(defect.repair_id);
+        const locked = current.data.locked_repairs.includes(defect.repair_id);
+        row.querySelector('[data-repair-control]').hidden = !current.data.can_assign_repair;
+        row.querySelector('[data-repair-status]').hidden = !locked;
+        function updateAssignment() {
+            const eligible = current.data.defect_recipient_options.find(option => option.value === recipient.value)?.can_repair;
+            checkbox.disabled = locked || !eligible;
+            if (!locked && !eligible) checkbox.checked = false;
+        }
+        recipient.onchange = updateAssignment;
+        updateAssignment();
+        if (locked) {
+            for (const field of row.querySelectorAll('input, textarea, select, button')) field.disabled = true;
+        }
         row.querySelector('button').onclick = () => {
             row.remove();
             byId('AddDefect').focus();
@@ -186,7 +207,11 @@
             const [key, urgency, value, recipient] = row.querySelectorAll('input, textarea, select');
             if (!key.value.trim() || !value.value.trim()) throw new Error('Completa la pieza y su desperfecto.');
             if (!urgency.validity.valid) throw new Error('Indica una urgencia entre 1 y 10.');
-            return { key: key.value.trim(), value: value.value.trim(), urgency: urgency.valueAsNumber, recipient: recipient.value };
+            const result = { key: key.value.trim(), value: value.value.trim(), urgency: urgency.valueAsNumber, recipient: recipient.value };
+            if (row.dataset.repairId) result.repair_id = row.dataset.repairId;
+            const assigned = row.querySelector('[name="assign_repair"]').checked;
+            if (assigned !== Boolean(result.repair_id)) result.assign_repair = assigned;
+            return result;
         });
     }
 

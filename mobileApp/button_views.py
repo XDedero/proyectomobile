@@ -1,4 +1,5 @@
 from copy import copy
+from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -10,9 +11,9 @@ from .authorization import api_permissions, can_edit_button, is_administrator
 from .button_descriptions import TemplateReader, clean_color, clean_rows, effective_descriptions
 from .maintenance import keep_approved_date, schedule_data, update_schedule
 from .maintenance_assignments import assignment_changes, assignment_data
-from .maintenance_defects import clean_defects, notify_defects
+from .maintenance_defects import can_receive_repair, edit_defects, notify_defects
 from .maintenance_reports import refresh_button_inboxes
-from .models import LatestMaintenance, Motor, PdfMarker
+from .models import DefectRepair, LatestMaintenance, Motor, PdfMarker
 from .notification_recipients import recipient_catalog
 from .pdf_views import error_response, json_body, marker_data
 from .tenant_runtime import workspace
@@ -63,7 +64,9 @@ def button_details(request, kind, button_id):
                 rows = clean_rows(data['descriptions'], rows)
                 button.descriptions = rows
             if 'maintenance_defects' in data:
-                button.maintenance_defects = clean_defects(data['maintenance_defects'])
+                button.maintenance_defects = edit_defects(data['maintenance_defects'], button, request.user, catalog)
+                if not button.maintenance_key and any(row.get('repair_id') for row in button.maintenance_defects):
+                    button.maintenance_key = maintenance.setdefault('maintenance_key', uuid4())
                 previous_recipients = {row['key'].casefold(): row['recipient'] for row in previous.maintenance_defects}
                 if any(row['recipient'] and row['recipient'] not in catalog
                        and row['recipient'] != previous_recipients.get(row['key'].casefold())
@@ -103,8 +106,12 @@ def button_details(request, kind, button_id):
         for row in button.maintenance_defects
     ]
     if can_edit:
+        result['can_assign_repair'] = is_administrator(request.user)
+        ids = [row['repair_id'] for row in button.maintenance_defects if row.get('repair_id')]
+        result['locked_repairs'] = list(DefectRepair.objects.filter(pk__in=ids).values_list('pk', flat=True))
         result['maintenance_assignment'] = assignment_data(request.user, button)
-        result['defect_recipient_options'] = [{'value': key, 'label': label} for key, (_, label) in catalog.items()]
+        result['defect_recipient_options'] = [{'value': key, 'label': label, 'can_repair': can_receive_repair(account)}
+                                              for key, (account, label) in catalog.items()]
     if request.method == 'POST':
         result['button'] = marker_data(button) if kind == 'pdf' else motor_data(button)
     return JsonResponse(result)

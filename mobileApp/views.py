@@ -159,6 +159,7 @@ def motor_data(motor):
         'maintenance': schedule_data(motor),
         'maintenance_required': motor.maintenance_required,
         'has_maintenance_defects': bool(motor.maintenance_defects),
+        'has_unscheduled_maintenance_result': motor.has_unscheduled_maintenance_result,
         'has_area': motor.has_area, 'area_shape': motor.area_shape,
         'button_scale': motor.button_scale,
         'sector_id': motor.sector_id,

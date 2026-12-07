@@ -106,6 +106,7 @@ def marker_data(marker):
         'maintenance': schedule_data(marker),
         'maintenance_required': marker.maintenance_required,
         'has_maintenance_defects': bool(marker.maintenance_defects),
+        'has_unscheduled_maintenance_result': marker.has_unscheduled_maintenance_result,
         'details_url': reverse('button_details', args=['pdf', marker.pk]),
         '_plan_button': True,
         'sheet_name': marker.sheet_name,

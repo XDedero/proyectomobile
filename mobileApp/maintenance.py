@@ -113,7 +113,7 @@ def export_schedule(button):
 
 
 def import_schedule(item, user, *, restore):
-    from .maintenance_defects import clean_defects
+    from .maintenance_defects import restore_defects
 
     values = clean_schedule(item.get('maintenance'))
     if restore:
@@ -141,5 +141,5 @@ def import_schedule(item, user, *, restore):
                     or len(set(names)) != len(names)):
                 raise ValidationError('La asignación de mantención del botón no es válida.')
             assignments[field] = names
-    defects = clean_defects(item.get('maintenance_defects', []), keep_recipients=restore)
+    defects = restore_defects(item.get('maintenance_defects', []), restore=restore, maintenance_key=key)
     return {**values, **assignments, 'maintenance_key': key, 'button_creator': creator, 'maintenance_defects': defects}

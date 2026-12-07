@@ -23,7 +23,7 @@ from .maintenance_alerts import generate_alerts
 from .maintenance_reports import cleanup_reports, restore_pending_review_notices
 from .maintenance_storage import EvidenceUnavailable
 from .models import (
-    ButtonCategory, LatestMaintenance, MaintenanceNotification, MaintenanceSubmission,
+    ButtonCategory, DefectRepair, LatestMaintenance, MaintenanceNotification, MaintenanceSubmission,
     PdfMarker, SavedPiece, UserProfile, WorkbookDocument,
 )
 from .motor_service import template_bytes
@@ -290,6 +290,145 @@ class MaintenanceTests(TestCase):
         edited = self.post(url, {'maintenance_defects': []})
         self.assertFalse(edited.json()['button']['has_maintenance_defects'])
         self.assertEqual(self.client.get(url).json()['maintenance_defects'], [])
+
+    def test_repair_assignments_and_independent_review_decisions(self):
+        from .maintenance_defects import restore_defects
+        from .repair_evidence import cleanup_repair_evidence
+
+        drive = self.enterContext(patch('mobileApp.repair_evidence.EvidenceDrive')).return_value
+        drive.reserve.side_effect = lambda count: [uuid4().hex for _ in range(count)]
+        self.enterContext(patch('mobileApp.repair_views.EvidenceDrive', return_value=drive))
+        drive.download.return_value = b'private-jpeg'
+
+        plan = self.plan('pdf')
+        admin, worker, other = Client(), Client(), Client()
+        admin.force_login(self.admin)
+        worker.force_login(self.creator)
+        other.force_login(self.other_admin)
+        for fixed, maintained in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(fixed=fixed, maintained=maintained):
+                marker = self.add_button('pdf', plan, maintenance=self.schedule)
+                row = {'key': 'Eje', 'value': 'Ruido', 'urgency': 7, 'recipient': str(self.creator.pk), 'assign_repair': True}
+                self.assertEqual(self.post(marker['details_url'], {'maintenance_defects': [row]}).status_code, 403)
+                changed = self.post(marker['details_url'], {'maintenance_defects': [row]}, admin)
+                self.assertEqual(changed.status_code, 200, changed.content)
+                snapshot = changed.json()['maintenance_defects']
+                task = DefectRepair.objects.get(pk=snapshot[0]['repair_id'])
+                pinned = task.notices.get()
+                submit = reverse('submit_repair', args=[task.pk])
+                review = reverse('review_repair', args=[task.pk])
+                self.assertContains(worker.get(reverse('notifications')), submit)
+                self.assertEqual(worker.post(reverse('dismiss_notification', args=[pinned.pk])).status_code, 403)
+                self.assertEqual(worker.post(reverse('decline_repair', args=[task.pk])).status_code, 403)
+                self.assertEqual(self.post(marker['details_url'], {'maintenance_defects': []}, admin).status_code, 400)
+                self.assertEqual(other.post(submit).status_code, 404)
+                LatestMaintenance.objects.create(pk=task.maintenance_key, title='Anterior', performed_on=date(2026, 9, 26))
+                report = {'attempt': 0, 'title': 'Eje reparado', 'description': 'Se cambió el eje', 'full_maintenance': 'on',
+                          'maintenance_title': 'Revisión general', 'maintenance_description': 'Se inspeccionó el motor'}
+                worker.post(submit, {**report, 'images': self.evidence(), 'maintenance_images': self.evidence()})
+                self.assertEqual(task.photos.count(), 2)
+                page = admin.get(reverse('notifications'))
+                self.assertContains(page, review)
+                photo = reverse('repair_image', args=[task.photos.first().pk])
+                self.assertContains(page, photo)
+                self.assertEqual(admin.get(photo).status_code, 200)
+                self.assertEqual(other.get(photo).status_code, 404)
+                self.assertEqual(other.post(review).status_code, 404)
+                decisions = {'attempt': 1, 'repair_decision': 'accept' if fixed else 'reject',
+                             'maintenance_decision': 'accept' if maintained else 'reject',
+                             'repair_feedback': 'Revisar eje', 'maintenance_feedback': 'Falta lubricar'}
+                self.assertRedirects(admin.post(review, decisions), reverse('notifications'))
+                task.refresh_from_db()
+                self.assertEqual(task.status, 'done' if fixed else 'open')
+                self.assertEqual(task.maintenance_result, 'accepted' if maintained else 'rejected')
+                self.assertFalse(task.photos.exists())
+                cleanup_repair_evidence()
+                self.assertTrue(drive.delete.called)
+                self.assertEqual(task.notices.get().pk, pinned.pk)
+                button = admin.get(marker['details_url']).json()
+                self.assertEqual(bool(button['maintenance_defects']), not fixed)
+                self.assertEqual(button['latest_maintenance']['title'], 'Revisión general' if maintained else 'Anterior')
+                history = reverse('repair_history')
+                delete = reverse('delete_repair_history', args=[task.pk])
+                if fixed:
+                    self.assertContains(admin.get(history), delete)
+                    self.assertNotContains(worker.get(history), delete)
+                    self.assertEqual(worker.post(delete, {'confirm': 'yes'}).status_code, 403)
+                    self.assertEqual(admin.post(delete).status_code, 400)
+                    self.assertRedirects(admin.post(delete, {'confirm': 'yes'}), history)
+                    self.assertEqual(restore_defects(snapshot, restore=True), [])
+                else:
+                    inbox = worker.get(reverse('notifications'))
+                    self.assertContains(inbox, 'Revisar eje')
+                    if not maintained:
+                        self.assertContains(inbox, 'Falta lubricar')
+                    worker.post(submit, {'attempt': 1, 'title': 'Corregido', 'description': 'Comprobado'})
+                    self.assertContains(admin.get(reverse('notifications')), review)
+                    admin.post(review, decisions)
+                    task.refresh_from_db()
+                    self.assertEqual(task.status, 'review')
+                    admin.post(review, {'attempt': 2, 'repair_decision': 'accept'})
+                    task.refresh_from_db()
+                    self.assertEqual(task.status, 'done')
+
+    def test_admin_recipient_can_decline_published_draft_assignment(self):
+        plan = self.plan('dxf')
+        self.client.force_login(self.admin)
+        draft = self.post(plan['draft_url']).json()['plan']
+        marker = self.add_button('dxf', draft, category=self.optional)
+        row = {'key': 'Fusible', 'value': 'Quemado', 'urgency': 5, 'recipient': str(self.other_admin.pk)}
+        self.post(marker['details_url'], {'maintenance_defects': [row]})
+        self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+        row['assign_repair'] = True
+        self.assertEqual(self.post(marker['details_url'], {'maintenance_defects': [row]}).status_code, 200)
+        self.assertFalse(DefectRepair.objects.exists())
+        self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+        self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+        task = DefectRepair.objects.get()
+        decline = reverse('decline_repair', args=[task.pk])
+        self.assertEqual(self.client.post(decline).status_code, 404)
+        self.client.force_login(self.other_admin)
+        self.assertContains(self.client.get(reverse('notifications')), decline)
+        self.assertRedirects(self.client.post(decline), reverse('notifications'))
+        self.assertFalse(DefectRepair.objects.exists())
+        self.client.force_login(self.admin)
+        defect = self.client.get(marker['details_url']).json()['maintenance_defects'][0]
+        self.assertNotIn('repair_id', defect)
+        self.assertContains(self.client.get(reverse('notifications')), 'declinó el arreglo')
+
+    def test_unscheduled_repair_recovers_from_photo_failure_and_confirms_general_maintenance(self):
+        from .models import RepairEvidence
+        from .repair_evidence import cleanup_repair_evidence
+
+        self.client.force_login(self.admin)
+        plan = self.plan('pdf')
+        marker = self.add_button('pdf', plan, category=self.optional)
+        result = self.post(marker['details_url'], {'maintenance_defects': [
+            {'key': 'Motor', 'value': 'Desgaste', 'urgency': 3, 'recipient': str(self.creator.pk), 'assign_repair': True}]})
+        self.assertEqual(result.status_code, 200, result.content)
+        task = DefectRepair.objects.get()
+        self.client.force_login(self.creator)
+        submit = reverse('submit_repair', args=[task.pk])
+        report = {'attempt': 0, 'title': 'Cambio', 'description': 'Pieza instalada', 'performed_on': '2026-11-25', 'full_maintenance': 'on',
+                  'maintenance_title': 'Limpieza', 'maintenance_description': 'Equipo completo'}
+        with patch('mobileApp.repair_evidence.EvidenceDrive') as drive:
+            drive.return_value.reserve.return_value = ['file-id-photo']
+            drive.return_value.upload.side_effect = EvidenceUnavailable('Carga incompleta')
+            self.assertContains(self.client.post(submit, {**report, 'images': self.evidence()}, follow=True), 'Carga incompleta')
+            self.assertFalse(task.notices.filter(kind='inspect').exists())
+            cleanup_repair_evidence()
+            drive.return_value.delete.assert_called_once_with('file-id-photo')
+            self.assertFalse(RepairEvidence.objects.exists())
+        self.client.post(submit, report)
+        self.client.force_login(self.admin)
+        self.client.post(reverse('review_repair', args=[task.pk]),
+                         {'attempt': 1, 'repair_decision': 'accept', 'maintenance_decision': 'accept'})
+        details = self.client.get(marker['details_url']).json()
+        self.assertEqual(details['maintenance_defects'], [])
+        self.assertIsNone(details['maintenance'])
+        self.assertEqual(details['latest_maintenance']['title'], 'Limpieza')
+        self.assertEqual(details['latest_maintenance']['performed_on'], '2026-11-25')
+        self.assertTrue(self.client.get(plan['detail_url']).json()['markers'][0]['has_unscheduled_maintenance_result'])
 
     def test_backdated_monthly_schedule_shows_overdue_and_keeps_actual_due_date_for_inbox(self):
         today, due = date(2026, 11, 26), date(2026, 8, 26)
