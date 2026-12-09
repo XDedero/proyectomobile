@@ -347,7 +347,7 @@ def delete_cloud_project(request, pdf_id):
 @api_permissions()
 def save_project(request, kind, plan_id):
     from .cloud_projects import CloudUnavailable
-    from .cloud_save import merge_only_additions
+    from .cloud_save import merge_only_additions, remote_changed_since_base
     from .plan_workbook import materialize_button_sources, organize_project_sheets
     from .terminal_monitor import is_monitor_enabled, queue_saved_project_sync
 
@@ -357,6 +357,12 @@ def save_project(request, kind, plan_id):
         return error_response('No tiene permiso para guardar planos.', status=403)
     plan = get_plan(kind, plan_id)
     working = plan if plan.draft_of_id else None
+    offline_sync = False
+    if request.body:
+        try:
+            offline_sync = bool(json_body(request).get('offline_sync'))
+        except ValidationError:
+            offline_sync = False
     try:
         with transaction.atomic():
             if working:
@@ -366,9 +372,15 @@ def save_project(request, kind, plan_id):
             layout_changed = materialize_button_sources(plan, request.user)
             layout_changed = organize_project_sheets(plan, request.user) or layout_changed
             content = export_project(kind, plan)
-            if kind == 'pdf' and is_monitor_enabled() and merge_only_additions(plan, request.user, content):
-                layout_changed = True
-                content = export_project(kind, plan)
+            if kind == 'pdf' and is_monitor_enabled():
+                if merge_only_additions(plan, request.user, content):
+                    layout_changed = True
+                    content = export_project(kind, plan)
+                elif (working is not None or offline_sync) and remote_changed_since_base(plan, content):
+                    raise ValidationError(
+                        'Otro usuario guardó cambios más recientes en la nube para este plano. Revisa o exporta tu borrador antes de continuar para no perder el trabajo del otro usuario.',
+                        code='draft_conflict',
+                    )
             saved, _ = SavedProject.objects.update_or_create(
                 **{'pdf_plan' if kind == 'pdf' else 'cad_plan': plan},
                 defaults={'name': plan.name, 'content': content, 'saved_by': request.user},

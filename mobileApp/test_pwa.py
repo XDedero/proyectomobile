@@ -90,3 +90,85 @@ class PwaResourcesTests(TestCase):
         response = self.client.post('/api/projects/pdf/1/sectors/', {},
                                     HTTP_X_RELONCAVI_EXPECTED_USER='123')
         self.assertEqual(response.status_code, 409)
+
+    def test_pwa_shell_does_not_include_apk_github_update(self):
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'APK_planos')
+        self.assertNotContains(response, 'nativeUpdate')
+        self.assertNotContains(response, 'app-version')
+
+    def test_retry_cloud_registrations_requeues_stale_pending(self):
+        from datetime import timedelta
+        from io import BytesIO
+        import tempfile
+        from unittest.mock import patch
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from django.utils import timezone
+        from openpyxl import Workbook
+        from pypdf import PdfWriter
+        from .models import PdfPlan, SavedProject, WorkbookDocument
+        from .terminal_monitor import _ACTIVE_PUBLISH_KEYS, _REGISTRATION_RETRIES, retry_cloud_registrations
+
+        with tempfile.TemporaryDirectory(prefix='pwa-retry-') as directory, override_settings(MEDIA_ROOT=directory):
+            pdf_stream = BytesIO()
+            writer = PdfWriter()
+            writer.add_blank_page(width=600, height=400)
+            writer.write(pdf_stream)
+            wb = Workbook()
+            wb_stream = BytesIO()
+            wb.save(wb_stream)
+            wb.close()
+            doc = WorkbookDocument.objects.create(name='libro.xlsx', content=wb_stream.getvalue())
+            plan = PdfPlan.objects.create(
+                name='plano.pdf', size=len(pdf_stream.getvalue()), pages=[{'width': 600, 'height': 400}],
+                source=SimpleUploadedFile('plano.pdf', pdf_stream.getvalue(), content_type='application/pdf'),
+                workbook=doc,
+            )
+            saved = SavedProject.objects.create(pdf_plan=plan, name='plano.pdf', content=b'zip-data', cloud_status='pending')
+            stale_time = timezone.now() - timedelta(seconds=120)
+            SavedProject.objects.filter(pk=saved.pk).update(saved_at=stale_time)
+            _REGISTRATION_RETRIES.clear()
+            _ACTIVE_PUBLISH_KEYS.clear()
+            with patch('mobileApp.terminal_monitor.is_monitor_enabled', return_value=True), \
+                 patch('mobileApp.terminal_monitor.queue_saved_project_sync') as requeue:
+                retry_cloud_registrations([saved.pk])
+            requeue.assert_called_once()
+            self.assertEqual(requeue.call_args[0][0], 'pdf')
+            self.assertEqual(requeue.call_args[0][1].pk, plan.pk)
+
+    def test_save_project_rejects_remote_conflict_and_preserves_draft(self):
+        from io import BytesIO
+        import json
+        import tempfile
+        from unittest.mock import patch
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from django.urls import reverse
+        from pypdf import PdfWriter
+        from .models import PdfMarker, PdfPlan
+        from .plan_drafts import working_copy
+
+        with tempfile.TemporaryDirectory(prefix='pwa-conflict-') as directory, override_settings(MEDIA_ROOT=directory):
+            user = get_user_model().objects.create_user('editor_conflicto', password='clave')
+            self.client.force_login(user)
+            pdf_stream = BytesIO()
+            writer = PdfWriter()
+            writer.add_blank_page(width=600, height=400)
+            writer.write(pdf_stream)
+            plan = PdfPlan.objects.create(
+                name='plano.pdf', size=len(pdf_stream.getvalue()), pages=[{'width': 600, 'height': 400}],
+                source=SimpleUploadedFile('plano.pdf', pdf_stream.getvalue(), content_type='application/pdf'),
+                imported_by=user,
+            )
+            draft = working_copy(plan, user)
+            PdfMarker.objects.create(plan=draft, page=1, x=0.4, y=0.5, label='Botón borrador')
+            with patch('mobileApp.terminal_monitor.is_monitor_enabled', return_value=True), \
+                 patch('mobileApp.cloud_save.merge_only_additions', return_value=False), \
+                 patch('mobileApp.cloud_save.remote_changed_since_base', return_value=True):
+                response = self.client.post(reverse('save_project', args=['pdf', draft.pk]), json.dumps({}), content_type='application/json')
+            self.assertEqual(response.status_code, 409)
+            self.assertIn('Otro usuario', response.json()['error'])
+            self.assertEqual(plan.markers.count(), 0)
+            self.assertEqual(draft.markers.count(), 1)

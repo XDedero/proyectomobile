@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 from zipfile import ZipFile
 
@@ -677,6 +677,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     from .cloud_projects import (CloudUnavailable, drive_pair_version, manifest_metadata,
                                  shared_publish_target, snapshot_identity, workbook_version)
     from .cloud_save import capture_base_state
+    from .file_content import read_content
+    from .tenant_runtime import workspace
 
     plan_pk, plan_name = plan.pk, plan.name
     document = plan.workbook
@@ -690,10 +692,17 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     previous_workbook_version = getattr(plan, 'cloud_workbook_version', '')
     has_snapshot = bool(getattr(plan, 'cloud_snapshot', None))
     pages = list(plan.pages) if kind == 'pdf' else []
-    base_state = capture_base_state(plan, content) if kind == 'pdf' else None
     target = {'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan_pk, 'saved_at': saved_at}
+    saved_pk = SavedProject.objects.filter(**target).values_list('pk', flat=True).first()
     if content_reference is None:
         content_reference = SavedProject.objects.filter(**target).values_list('content', flat=True).get()
+    if content is None and kind == 'pdf' and content_reference:
+        content = read_content(content_reference)
+    base_state = capture_base_state(plan, content) if kind == 'pdf' else None
+    company = workspace.get()
+    active_key = (company.company_id if company else None, saved_pk or plan_pk, saved_at.isoformat())
+    with _REGISTRATION_LOCK:
+        _ACTIVE_PUBLISH_KEYS.add(active_key)
     SavedProject.objects.filter(**target).update(cloud_status='pending', cloud_error='', cloud_stage='queued', cloud_progress=5)
     queued_at = time.perf_counter()
 
@@ -718,7 +727,6 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         try:
             # Queued saves retain only a small immutable reference, not every
             # multi-megabyte archive or its loaded model instances in RAM.
-            from .file_content import read_content
             with ZipFile(BytesIO(read_content(content_reference))) as archive:
                 manifest = json.loads(archive.read('manifest.json'))
                 source = archive.read(f'plan/source.{kind}')
@@ -799,6 +807,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         except Exception as exc:
             _log_line(f'  ↳ [SYNC ERROR] No se completó la publicación de {plan_name}: {exc}')
         finally:
+            with _REGISTRATION_LOCK:
+                _ACTIVE_PUBLISH_KEYS.discard(active_key)
             next_stage('finished')
             _log_line(f"  [PROJECT PERF] kind={kind} state={state} pdf_reused={pdf_reused} {' '.join(timings)}")
             SavedProject.objects.filter(**target).update(cloud_status=state, cloud_error=error,
@@ -808,6 +818,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
 
 
 _REGISTRATION_RETRIES = {}
+_ACTIVE_PUBLISH_KEYS = set()
 _REGISTRATION_LOCK = threading.Lock()
 
 
@@ -834,6 +845,32 @@ def retry_cloud_registrations(project_ids=None):
             if query.exists() and run_supabase_sql_sync('Confirmación automática del guardado', sql, attempts=1):
                 query.update(cloud_status='synced', cloud_stage='done', cloud_progress=100, cloud_error='')
         enqueue_sync_task(resume)
+
+    cutoff = timezone.now() - timedelta(seconds=90)
+    stale_pending = SavedProject.objects.filter(
+        cloud_status='pending', saved_at__lte=cutoff,
+    ).select_related('pdf_plan__workbook', 'cad_plan__workbook')
+    if project_ids is not None:
+        stale_pending = stale_pending.filter(pk__in=project_ids)
+    for saved in stale_pending:
+        plan = saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan
+        content_ref = saved.__dict__.get('content')
+        if not plan or not plan.workbook_id or not content_ref:
+            continue
+        with _REGISTRATION_LOCK:
+            key = (company.company_id if company else None, saved.pk, saved.saved_at.isoformat())
+            if key in _ACTIVE_PUBLISH_KEYS or time.monotonic() - _REGISTRATION_RETRIES.get(key, -1000) < 60:
+                continue
+            _REGISTRATION_RETRIES[key] = time.monotonic()
+        kind = 'pdf' if saved.pdf_plan_id else 'dxf'
+        try:
+            queue_saved_project_sync(kind, plan, None, saved.saved_at, content_reference=content_ref)
+        except OSError:
+            SavedProject.objects.filter(pk=saved.pk, saved_at=saved.saved_at, cloud_status='pending').update(
+                cloud_status='error',
+                cloud_error='No se pudo reanudar la subida pendiente a la nube. Vuelve a pulsar Guardar plano.',
+                cloud_stage='error',
+            )
 
 
 @receiver(post_save, sender=Plan)
