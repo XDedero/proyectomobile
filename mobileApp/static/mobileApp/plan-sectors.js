@@ -260,8 +260,12 @@
         const send=async()=>{
             const response=await fetch(context.plan.sectors_url,{credentials:'same-origin',cache:'no-store',
                 ...(body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()},body:JSON.stringify(body)}:{})});
-            const data=await response.json();
-            if(!response.ok) throw new Error(data.error||'No se pudieron guardar los sectores.');
+            const data=await response.json().catch(()=>({}));
+            if(!response.ok) {
+                const error=new Error(data.error||'No se pudieron guardar los sectores.');
+                error.status=response.status;
+                throw error;
+            }
             return data;
         };
         const data=body&&window.relOffline?await window.relOffline.sectorRequest(context,body,send):await send();

@@ -17,6 +17,8 @@
     let mode = 'explore';
     let placementOptions = null;
     let focusBeforeDialog = null;
+    let localMarkerSeq = 0;
+    const nextLocalMarkerId = () => -(Date.now() * 1000 + (++localMarkerSeq % 1000));
 
     async function request(url, options = {}) {
         const method = options.method || 'GET';
@@ -25,7 +27,11 @@
         let response;
         try {
             response = await fetch(url, { ...options, credentials: 'same-origin', cache: 'no-store', headers });
-        } catch (_) { throw new Error('No se pudo acceder a los datos de la aplicación. Intente nuevamente.'); }
+        } catch (cause) {
+            const error = new Error('No se pudo acceder a los datos de la aplicación. Intente nuevamente.', { cause });
+            error.isNetworkError = true;
+            throw error;
+        }
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
             if (response.status === 401) window.appAuth?.expire();
@@ -304,6 +310,32 @@
         } finally { setBusy(false); }
     }
 
+    async function updateMarkerWithOfflineFallback(marker, payload) {
+        if (marker.id >= 0) {
+            try { return await post(marker.update_url, payload); }
+            catch (error) {
+                if (!plan?.is_draft || !window.relOffline?.projectUnavailable(error)) throw error;
+            }
+        }
+        await window.relOffline.queuePlanMutation(plan, {
+            op: 'update-marker', markerId: marker.id, url: marker.update_url, data: payload,
+        });
+        return { marker: { ...marker, ...payload } };
+    }
+
+    async function deleteMarkerWithOfflineFallback(marker) {
+        if (marker.id >= 0) {
+            try { return await post(marker.delete_url, {}); }
+            catch (error) {
+                if (!plan?.is_draft || !window.relOffline?.projectUnavailable(error)) throw error;
+            }
+        }
+        await window.relOffline.queuePlanMutation(plan, {
+            op: 'delete-marker', markerId: marker.id, url: marker.delete_url,
+        });
+        return { deleted: true };
+    }
+
     async function placeMarker(position) {
         if (!plan || busy || mode !== 'add') return;
         const target = plan;
@@ -335,9 +367,49 @@
             await waitForPlacementPaint();
             if (!isCurrent()) return;
             setBusy(true);
-            const { marker } = options
-                ? await window.planExcel.createButton(target.markers_url, position, options)
-                : await post(target.markers_url, position);
+            let marker;
+            try {
+                ({ marker } = options
+                    ? await window.planExcel.createButton(target.markers_url, position, options)
+                    : await post(target.markers_url, position));
+            } catch (error) {
+                if (!isCurrent() || !target.is_draft || !window.relOffline?.projectUnavailable(error) || ['copy', 'piece', 'sheet'].includes(options?.origin)) {
+                    throw error;
+                }
+                const { file, ...restOptions } = options || {};
+                const category = (target.button_categories || []).find(item => String(item.id) === String(restOptions.category_id));
+                const tempId = nextLocalMarkerId();
+                await window.relOffline.queuePlanMutation(target, {
+                    op: 'create-marker', tempId, url: target.markers_url, position,
+                    options: options ? restOptions : null, file: file || null,
+                });
+                marker = {
+                    id: tempId, page: position.page, x: position.x, y: position.y,
+                    label: restOptions.label || restOptions.name || '',
+                    sector_id: restOptions.sector_id ?? '',
+                    category_id: restOptions.category_id || null,
+                    category_name: category?.name || '',
+                    button_color: restOptions.button_color || defaultPlanButtonColor,
+                    button_scale: 1,
+                    show_description: Boolean(restOptions.show_description),
+                    descriptions: restOptions.descriptions || null,
+                    maintenance: restOptions.maintenance || null,
+                    maintenance_required: Boolean(category?.maintenance_required),
+                    has_area: false, area_shape: 'ellipse', area_radius_x: null, area_radius_y: null,
+                    area_color: 'rgba(59, 130, 246, 0.25)',
+                    can_edit: true,
+                    _localSheetFile: file || null,
+                };
+                if (!isCurrent()) return;
+                viewer.setPendingMarker(null);
+                target.markers.push(marker);
+                selectedId = marker.id;
+                updateMarkers();
+                status('Botón guardado en este dispositivo · Pendiente de sincronizar.');
+                if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Botón guardado en este dispositivo.');
+                window.projectWorkspace?.dirty();
+                return;
+            }
             if (!isCurrent()) return;
             if (!marker?.id) throw new Error('No se recibió la confirmación del botón.');
             viewer.setPendingMarker(null);
@@ -368,7 +440,7 @@
         const currentRevision = revision;
         setBusy(true);
         try {
-            const result = await post(marker.update_url, position);
+            const result = await updateMarkerWithOfflineFallback(marker, position);
             if (currentRevision !== revision) return;
             Object.assign(marker, result.marker);
             selectedId = marker.id;
@@ -403,7 +475,7 @@
         try {
             // Start the self-contained viewer while the verified PDF is read or downloaded.
             viewer.library().catch(() => {});
-            const source = await window.relOffline?.planSource(nextPlan).catch(() => null);
+            const source = nextPlan._localSourceFile || await window.relOffline?.planSource(nextPlan).catch(() => null);
             if (currentRevision !== revision) return;
             const loaded = await viewer.load(nextPlan.source_url, nextPlan.markers, 1, source);
             if (currentRevision !== revision || !loaded) return;
@@ -458,6 +530,7 @@
             let imported;
             try {
                 imported = await upload('/api/pdf/plans/import/', file);
+                imported._localSourceFile = file;
             } catch (error) {
                 if (!appState.user?.permissions?.can_save_pdf_plan || !window.relOffline?.projectUnavailable(error)) throw error;
                 const draft = await window.relOffline.createProjectDraft(file, 'pdf');
@@ -481,7 +554,7 @@
     byId('btnPdfFit').addEventListener('click', () => viewer.fit());
     byId('btnPdfCloseMarkerDialog').addEventListener('click', hideDialog);
     byId('btnPdfSaveMarkerLabel').addEventListener('click', () => markerAction(
-        (marker) => post(marker.update_url, { label: byId('pdfMarkerLabel').value }), 'Nombre del botón guardado.',
+        (marker) => updateMarkerWithOfflineFallback(marker, { label: byId('pdfMarkerLabel').value }), 'Nombre del botón guardado.',
     ));
 
     const areaPanel = byId('pdfAreaPanel');
@@ -528,7 +601,7 @@
     async function saveAreaControls() {
         if (areaPanel.hidden) return true;
         if (areaMarkerId !== selectedId || busy || !getPermissions().can_change_pdf_plan) return false;
-        const saved = await markerAction(marker => post(marker.update_url, {
+        const saved = await markerAction(marker => updateMarkerWithOfflineFallback(marker, {
             has_area: areaEnabled.checked, area_radius_x: Number(radiusX.value) / 100, area_radius_y: Number(radiusY.value) / 100,
         }), 'Radio actualizado en el plano.');
         if (saved) closeAreaControls();
@@ -578,7 +651,7 @@
         if (!(await window.confirmAppAction('Eliminar botón', `¿Eliminar el botón «${markerName(marker)}» del plano?`, 'Eliminar botón', { danger: true }))) return;
         if (plan !== currentPlan || selectedMarker() !== marker || busy || !(await editor.requestClose())) return;
         if (plan !== currentPlan || selectedMarker() !== marker) return;
-        await markerAction(() => post(marker.delete_url, {}), 'Botón eliminado.');
+        await markerAction((marker) => deleteMarkerWithOfflineFallback(marker), 'Botón eliminado.');
         setMode('explore');
     }
     byId('btnPdfDeleteMarker').addEventListener('click', deleteSelectedMarker);
@@ -598,9 +671,19 @@
         if (name === null || name === plan.name) return;
         setBusy(true);
         try {
-            const updated = await post(plan.update_url, { name });
-            plan.name = updated.name;
-            byId('pdfPlanName').textContent = updated.name;
+            try {
+                const updated = await post(plan.update_url, { name });
+                plan.name = updated.name;
+            } catch (error) {
+                if (!plan?.is_draft || !window.relOffline?.projectUnavailable(error)) throw error;
+                const cleaned = name.trim();
+                if (!cleaned || cleaned.length > 255) throw new Error('El nombre del plano no es válido.');
+                await window.relOffline.queuePlanMutation(plan, { op: 'rename-plan', url: plan.update_url, data: { name: cleaned } });
+                plan.name = cleaned;
+                window.projectWorkspace?.dirty();
+            }
+            byId('pdfPlanName').textContent = plan.name;
+            window.projectWorkspace?.update();
         } catch (error) { showError(error); }
         finally { setBusy(false); }
     });

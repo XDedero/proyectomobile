@@ -159,7 +159,7 @@
     function canMove() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_change_pdf_plan' : 'can_change_plan']); }
     function canSave(kind = active?.kind) {
         const permissions = rights(kind);
-        return active?.kind === kind && active.plan.is_draft === true && permissions.can_assign === true && permissions[kind === 'pdf' ? 'can_save_pdf_plan' : 'can_save_plan'] === true && (!active.plan.saved_at || !window.relOffline?.offline);
+        return active?.kind === kind && active.plan.is_draft === true && permissions.can_assign === true && permissions[kind === 'pdf' ? 'can_save_pdf_plan' : 'can_save_plan'] === true && (Boolean(window.relOffline) || !active.plan.saved_at || !window.relOffline?.offline);
     }
     function canDelete(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan)[kind === 'pdf' ? 'can_delete_pdf_plan' : 'can_delete_plan'] || appState.user?.permissions?.can_administer); }
     function canDeleteMarker() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_delete_pdf_marker' : 'can_delete_cad_marker']); }
@@ -235,11 +235,56 @@
     }
     function dirty() { if (active) { active.plan._projectDirty = true; status('Cambios pendientes'); update(); } }
 
+    async function buildPlanFallback(current) {
+        if (current.kind !== 'pdf') return null;
+        const filename = current.plan.name.toLowerCase().endsWith('.pdf') ? current.plan.name : `${current.plan.name}.pdf`;
+        let file = current.plan._localSourceFile || null;
+        if (!file && current.viewer?.document?.getData) {
+            const bytes = await current.viewer.document.getData().catch(() => null);
+            if (bytes?.byteLength) file = new File([bytes], filename, { type: 'application/pdf' });
+        }
+        if (!file && window.relOffline?.planSource) {
+            const blob = await window.relOffline.planSource(current.plan).catch(() => null);
+            if (blob?.size) file = new File([blob], filename, { type: 'application/pdf' });
+        }
+        if (!file || !file.size || file.size > 20 * 1024 * 1024) return null;
+        return {
+            file,
+            name: current.plan.name,
+            sectors: JSON.parse(JSON.stringify(current.plan.sectors || [])),
+            display_settings: JSON.parse(JSON.stringify(current.plan.display_settings || {})),
+            markers: (current.plan.markers || []).map(marker => ({
+                page: marker.page,
+                x: marker.x,
+                y: marker.y,
+                label: marker.label || '',
+                sector_id: marker.sector_id ?? null,
+                category_id: marker.category_id ? String(marker.category_id) : null,
+                category_name: marker.category_name || '',
+                button_color: marker.button_color || '',
+                button_scale: marker.button_scale ?? 1,
+                show_description: Boolean(marker.show_description),
+                descriptions: marker.descriptions ? JSON.parse(JSON.stringify(marker.descriptions)) : null,
+                has_area: Boolean(marker.has_area),
+                area_shape: marker.area_shape || 'ellipse',
+                area_radius_x: marker.area_radius_x ?? null,
+                area_radius_y: marker.area_radius_y ?? null,
+                area_color: marker.area_color || 'rgba(59, 130, 246, 0.25)',
+                maintenance: marker.maintenance ? {
+                    last_date: marker.maintenance.last_date,
+                    interval: marker.maintenance.interval,
+                    unit: marker.maintenance.unit,
+                } : null,
+                ...(marker._localSheetFile ? { sheet: marker._localSheetFile } : {}),
+            })),
+        };
+    }
+
     async function saveActive() {
         if (!active || isBusy() || !canSave()) return false;
         const current = active;
-        const firstSave = !current.plan.saved_at && Boolean(window.relOffline);
-        const token = firstSave ? window.relOffline.newToken() : null;
+        const canQueueOffline = Boolean(window.relOffline);
+        const token = canQueueOffline ? window.relOffline.newToken() : null;
         current.plan._saveRequestError = '';
         saving = true;
         update();
@@ -257,16 +302,36 @@
                     return false;
                 }
             }
-            if (window.planDisplay && !(await window.planDisplay.flush())) return false;
-            if (current.applyArea && !(await current.applyArea())) return false;
-            const local = await window.relOffline?.state().catch(() => null);
-            if (firstSave && (window.relOffline.offline || local?.rows.some(row => row.projectDetail === current.plan.detail_url || row.kind === 'project-save' && row.detail === current.plan.detail_url))) {
-                return await queueFirstSave(current, token);
+            if (window.planDisplay && !(await window.planDisplay.flush())) {
+                if (!canQueueOffline || !window.relOffline.offline) return false;
             }
-            if (local?.rows.some(row => !window.relOffline.isProject(row))) {
-                status('Sincroniza los borradores pendientes antes de guardar el plano en la nube.', true);
+            if (current.applyArea && !(await current.applyArea())) {
+                if (!canQueueOffline || !window.relOffline.offline) return false;
+            }
+            const local = await window.relOffline?.state().catch(() => null);
+            const ownRows = (local?.rows || []).filter(row => row.projectDetail === current.plan.detail_url || (row.kind === 'project-save' && row.detail === current.plan.detail_url));
+            const ownConflict = ownRows.find(row => row.conflict);
+            if (ownConflict) {
+                status(ownConflict.conflict, true);
                 window.relPWA?.open();
                 return false;
+            }
+            if (canQueueOffline && window.relOffline.offline) {
+                return await queueOfflineSave(current, token);
+            }
+            if (canQueueOffline && ownRows.length) {
+                await window.relOffline.sync().catch(() => {});
+                const after = await window.relOffline.state().catch(() => null);
+                const remaining = (after?.rows || []).filter(row => row.projectDetail === current.plan.detail_url || (row.kind === 'project-save' && row.detail === current.plan.detail_url));
+                const remainingConflict = remaining.find(row => row.conflict);
+                if (remainingConflict) {
+                    status(remainingConflict.conflict, true);
+                    window.relPWA?.open();
+                    return false;
+                }
+                if (window.relOffline.offline || remaining.length) {
+                    return await queueOfflineSave(current, token);
+                }
             }
             const data = token ? await request(current.plan.save_project_url, {
                 method: 'POST', headers: {'X-Project-Sync-Token': token},
@@ -280,6 +345,7 @@
             applyCloudState(current.plan, data.saved);
             current.plan.project_version = data.saved_at;
             window.planVersions?.remember(current.plan);
+            current.plan._queuedOfflineSave = false;
             current.plan._projectDirty = false;
             if (window.relOffline) {
                 const user = appState.user?.id;
@@ -289,8 +355,8 @@
             if (active === current) status(data.saved.cloud_error || cloudMessages[data.saved.cloud_status] || cloudMessages.local, data.saved.cloud_status === 'error');
             return true;
         } catch (error) {
-            if (firstSave && window.relOffline.projectUnavailable(error)) {
-                try { return await queueFirstSave(current, token); }
+            if (canQueueOffline && window.relOffline.projectUnavailable(error)) {
+                try { return await queueOfflineSave(current, token); }
                 catch (storageError) { error = storageError; }
             }
             current.plan._saveRequestError = error.message;
@@ -300,23 +366,51 @@
         } finally { saving = false; update(); }
     }
 
-    async function queueFirstSave(current, token) {
-        await window.relOffline.queueProjectSave(current.plan, token);
+    async function queueOfflineSave(current, token) {
+        const fallback = await buildPlanFallback(current);
+        await window.relOffline.queueProjectSave(current.plan, token, fallback);
+        current.plan._saveRequestError = '';
+        current.plan._queuedOfflineSave = true;
         if (active === current) status('Solicitud guardada en este dispositivo · Pendiente de sincronizar');
+        if (navigator.onLine) window.relOffline.sync().catch(() => {});
         return true;
     }
 
-    window.addEventListener('offline-project-synced', async ({detail: {row}}) => {
+    window.addEventListener('offline-project-synced', async ({detail: {row, result, recovered}}) => {
         const current = active;
+        listSaved({ quiet: true }).catch(() => {});
         if (row.kind === 'project') {
             byId('pdfStatus').textContent = `Plano «${row.name}» guardado en la base de datos.`;
+            if (result?.plan_id) {
+                request(`/api/pdf/plans/${result.plan_id}/`).then(published => keepOnDevice(published)).catch(() => {});
+            }
             return;
         }
-        if (row.kind !== 'project-save' || current?.plan.detail_url !== row.detail) return;
+        if (row.kind !== 'project-save') return;
+        if (result?.plan_id) {
+            const publishedUrl = `/api/${result.kind === 'pdf' ? 'pdf/' : ''}plans/${result.plan_id}/`;
+            if (recovered && current?.plan.detail_url === row.detail) {
+                try {
+                    const published = await request(publishedUrl);
+                    keepOnDevice(published);
+                    if (active === current) {
+                        await openPlan(result.kind, published, { versionChecked: true });
+                        status('Plano guardado en la base de datos.');
+                    }
+                } catch (_) {
+                    if (active === current) status('Plano guardado en la base de datos. Vuelve a abrirlo para cargarlo.');
+                }
+                return;
+            }
+            request(publishedUrl).then(published => keepOnDevice(published)).catch(() => {});
+        }
+        if (current?.plan.detail_url !== row.detail) return;
         try {
             const plan = await request(row.detail);
             if (active !== current) return;
             Object.assign(current.plan, plan);
+            current.plan._queuedOfflineSave = false;
+            current.plan._saveRequestError = '';
             current.plan._projectDirty = Boolean(plan.has_pending_changes);
             current.refresh?.();
             status('Plano guardado en la base de datos.');
@@ -506,16 +600,24 @@
 
     async function preparePlan(plan) {
         if (!plan) return plan;
+        const localSource = plan._localSourceFile;
         // Reopening the current session to refresh an assignment keeps its edits.
         // Every other opening (including reload/local restoration) starts from
         // the published object. Never revive an old server-side working copy.
         const current = plan.kind === 'pdf' ? window.pdfWorkflow?.currentPlan : window.planWorkflow?.currentPlan;
         if (plan.is_draft && current?.id === plan.id) return plan;
         if (plan.is_draft) plan = await request(plan.published_detail_url || `/api/${plan.kind === 'pdf' ? 'pdf/' : ''}plans/${plan.original_plan_id}/`);
-        if (!plan.draft_url || !plan.permissions?.can_assign || window.relOffline?.offline) return plan;
-        const result = (await post(plan.draft_url)).plan;
-        result._projectDirty = Boolean(result.has_pending_changes);
-        return result;
+        if (plan.draft_url && plan.permissions?.can_assign && !window.relOffline?.offline) {
+            try {
+                const result = (await post(plan.draft_url)).plan;
+                result._projectDirty = Boolean(result.has_pending_changes);
+                plan = result;
+            } catch (error) {
+                if (!window.relOffline?.projectUnavailable(error) || !plan.saved_at) throw error;
+            }
+        }
+        if (localSource) plan._localSourceFile = localSource;
+        return plan;
     }
     function selection(configuration) {
         if (selectedActions?.buttonId !== configuration?.buttonId) resetOutsideClicks();
@@ -621,13 +723,20 @@
         try {
             const data = await request(`/api/projects/?${parameters}`);
             if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
-            for (const [kind, state] of Object.entries(data.availability || {})) {
-                if (state.exists !== false || isBusy()) continue;
-                const workflow = kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow;
-                if ((workflow?.currentPlan?.original_plan_id || workflow?.currentPlan?.id) !== state.id) continue;
-                workflow.removeDeleted(state.id);
-                window.planExcel?.reset();
-                status('Este plano fue eliminado de la aplicación.', false, kind);
+            const missing = Object.entries(data.availability || {}).filter(([, state]) => state.exists === false);
+            if (missing.length && !isBusy() && !window.relOffline?.syncing) {
+                const pendingRows = (await window.relOffline?.state().catch(() => null))?.rows || [];
+                if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
+                for (const [kind, state] of missing) {
+                    const workflow = kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow;
+                    const currentPlan = workflow?.currentPlan;
+                    if (!currentPlan || (currentPlan.original_plan_id || currentPlan.id) !== state.id) continue;
+                    if ((!currentPlan.saved_at && !currentPlan.cloud_origin) || currentPlan._queuedOfflineSave || currentPlan._projectDirty ||
+                        pendingRows.some(row => row.detail === currentPlan.detail_url || row.projectDetail === currentPlan.detail_url)) continue;
+                    workflow.removeDeleted(state.id);
+                    window.planExcel?.reset();
+                    status('Este plano fue eliminado de la aplicación.', false, kind);
+                }
             }
             if (!statusOnly) byId('savedCountBadge').textContent = data.plans.length;
             const currentSaved = data.plans.find(saved => saved.kind === active?.kind && saved.plan_id === (active?.plan.original_plan_id || active?.plan.id));

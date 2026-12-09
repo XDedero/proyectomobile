@@ -192,7 +192,9 @@
         const result = await response.json().catch(() => ({}));
         if (!response.ok) {
             if (response.status === 401) window.appAuth?.expire();
-            throw new Error(result.error || 'No se pudo actualizar el Excel del plano.');
+            const error = new Error(result.error || 'No se pudo actualizar el Excel del plano.');
+            error.status = response.status;
+            throw error;
         }
         return result;
     }
@@ -261,8 +263,13 @@
         busy(newButtonModal, true);
         try {
             const [data, assignment] = await Promise.all([
-                copySource ? null : load(context),
-                appState.user?.permissions?.can_administer ? request('/api/buttons/maintenance-assignment/') : null,
+                copySource ? null : load(context).catch(error => {
+                    if (window.relOffline?.projectUnavailable(error)) {
+                        return { button_categories: context.plan.button_categories || [], sheet_options: context.plan.sheet_options || [] };
+                    }
+                    throw error;
+                }),
+                appState.user?.permissions?.can_administer ? request('/api/buttons/maintenance-assignment/').catch(() => null) : null,
             ]);
             if (newButton?.context === context) {
                 newButtonAssignment.set(assignment);

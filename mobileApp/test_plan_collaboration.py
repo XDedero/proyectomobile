@@ -2,14 +2,17 @@
 from io import BytesIO
 import json
 import tempfile
+from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from openpyxl import load_workbook
 
-from .models import PdfPlan, Plan, ProjectSyncReceipt, SavedProject, UserProfile
+from .cloud_projects import CloudUnavailable
+from .models import ButtonCategory, PdfPlan, Plan, ProjectSyncReceipt, SavedProject, UserProfile
 from .test_pdf import excel_upload, pdf_upload
 from .tests import dxf_file, plan_fixture
 
@@ -338,3 +341,57 @@ class PlanCollaborationTests(TestCase):
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
         published = self.other.get(original['detail_url']).json()['markers'][0]
         self.assertEqual((published['id'], published['x']), (marker['id'], .8))
+
+    def test_offline_sync_new_restores_button_details_maintenance_and_retries_after_storage_error(self):
+        category = ButtonCategory.objects.create(name='Bomba offline', maintenance_required=True)
+        url = reverse('sync_new_project')
+        token = str(uuid4())
+        today = timezone.localdate().isoformat()
+        draft = {
+            'name': 'Plano recuperado',
+            'display_settings': {'opacity': 1, 'legend': False, 'hover': True},
+            'markers': [{
+                'page': 1, 'x': .35, 'y': .45, 'label': 'Bomba 1',
+                'category_id': str(category.pk),
+                'button_color': '#248852', 'button_scale': 1.25,
+                'show_description': True,
+                'descriptions': [{'key': 'Marca', 'value': 'Siemens'}],
+                'has_area': True, 'area_shape': 'rectangle', 'area_radius_x': .12, 'area_radius_y': .08,
+                'maintenance': {'last_date': today, 'interval': 30, 'unit': 'days'},
+            }],
+            'sectors': [],
+        }
+        for exc in (OSError('Almacenamiento temporalmente no disponible'), CloudUnavailable('Drive no disponible')):
+            with patch('mobileApp.project_views.persist_project', side_effect=exc):
+                failed = self.client.post(url, {
+                    'format': 'pdf', 'sync_token': token, 'file': pdf_upload(), 'draft': json.dumps(draft),
+                })
+            self.assertEqual(failed.status_code, 503)
+            self.assertFalse(ProjectSyncReceipt.objects.filter(token=token).exists())
+
+        result = self.client.post(url, {
+            'format': 'pdf', 'sync_token': token, 'file': pdf_upload(), 'draft': json.dumps(draft),
+        })
+        self.assertEqual(result.status_code, 200, result.content[:400])
+        plan = PdfPlan.objects.get(pk=result.json()['plan_id'])
+        marker = plan.markers.get()
+        self.assertEqual((marker.label, marker.category_id, marker.button_color, marker.button_scale),
+                         ('Bomba 1', category.pk, '#248852', 1.25))
+        self.assertEqual(marker.descriptions[0]['key'], 'Marca')
+        self.assertEqual((marker.has_area, marker.area_shape, marker.area_radius_x, marker.area_radius_y),
+                         (True, 'rectangle', .12, .08))
+        self.assertIsNotNone(marker.maintenance_key)
+        self.assertTrue(SavedProject.objects.filter(pdf_plan=plan).exists())
+
+    def test_queued_save_returns_503_on_transient_storage_failure_and_allows_subsequent_retry(self):
+        original = self.original('pdf', saved=True)
+        draft = self.draft(original)
+        self.assertEqual(self.post(draft['markers_url'], {'page': 1, 'x': .25, 'y': .35}).status_code, 201)
+        token = str(uuid4())
+        with patch('mobileApp.project_views.persist_project', side_effect=OSError('Fallo temporal')):
+            failed = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
+        self.assertEqual(failed.status_code, 503)
+        self.assertFalse(ProjectSyncReceipt.objects.filter(token=token).exists())
+        recovered = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
+        self.assertEqual(recovered.status_code, 200, recovered.content[:400])
+        self.assertEqual(PdfPlan.objects.get(pk=original['id']).markers.count(), 1)

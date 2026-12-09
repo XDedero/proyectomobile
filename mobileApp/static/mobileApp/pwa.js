@@ -39,9 +39,10 @@
         if(row.format==='pdf'&&(row.editing||row.conflict)) {
             actions.append(projectAction('Abrir borrador',()=>window.offlineProjectEditor.open(row)));
         }
-        if(row.file) actions.append(projectAction('Descargar archivo original',()=>{
-            const url=URL.createObjectURL(row.file), link=document.createElement('a');
-            link.href=url;link.download=row.file.name;link.click();
+        const file=row.file||row.fallback?.file;
+        if(file) actions.append(projectAction('Descargar archivo original',()=>{
+            const url=URL.createObjectURL(file), link=document.createElement('a');
+            link.href=url;link.download=file.name||`${row.name}.pdf`;link.click();
             setTimeout(()=>URL.revokeObjectURL(url),30000);
         }));
         const discard=projectAction('Descartar plano',async()=>{
@@ -73,7 +74,8 @@
         $('pwaUpdate').disabled=checkingUpdate||acceptingUpdate;
         $('pwaConflicts').replaceChildren();
         for(const row of changes.filter(row=>row.conflict)) {
-            const item=document.createElement('li');item.textContent=`${row.kind==='sector'?'Sector':'Excel'}: ${row.conflict} Exporta el borrador para revisarlo antes de descartarlo.`;$('pwaConflicts').append(item);
+            const label=row.kind==='sector'?'Sector':row.kind==='plan-mutation'?'Plano':'Excel';
+            const item=document.createElement('li');item.textContent=`${label}: ${row.conflict} Exporta el borrador para revisarlo antes de descartarlo.`;$('pwaConflicts').append(item);
         }
     }
     function open(){panel.showModal();refresh();}

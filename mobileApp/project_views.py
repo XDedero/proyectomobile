@@ -389,9 +389,9 @@ def save_project(request, kind, plan_id):
                 working.save(update_fields=['workbook', 'listing', 'name', 'sectors', 'display_settings', 'draft_markers', 'draft_version', 'draft_dirty'])
             if sync_token is not None:
                 record_project_sync(receipt, kind, plan)
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503 if request.headers.get('X-Project-Sync-Token') else 400)
-    except (ValidationError, OSError) as exc:
+    except ValidationError as exc:
         return error_response(exc, status=409 if getattr(exc, 'code', '') == 'draft_conflict' else 400)
     saved.refresh_from_db(fields=['cloud_status', 'cloud_error', 'cloud_stage', 'cloud_progress'])
     result = {'saved': saved_data(saved, request.user), 'saved_at': saved.saved_at.isoformat()}
@@ -469,9 +469,13 @@ def sync_new_project(request):
             else:
                 kind, plan = import_project(upload, request.user)
             persist_project(kind, plan, request.user)
+            if kind == 'pdf':
+                from .maintenance_reports import refresh_button_inboxes
+                for marker in plan.markers.exclude(maintenance_key__isnull=True):
+                    refresh_button_inboxes(marker)
             record_project_sync(receipt, kind, plan)
             return sync_response(receipt)
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
     except ValidationError as exc:
         return error_response(exc)

@@ -54,7 +54,7 @@ class TransferTests(SimpleTestCase):
     def test_production_shell_and_worker_reuse_version_but_development_detects_edits(self):
         pwa._production_asset_version.cache_clear()
         self.addCleanup(pwa._production_asset_version.cache_clear)
-        with override_settings(DEBUG=False), patch.object(pwa, '_calculate_asset_version', return_value='123') as calculate:
+        with override_settings(DEBUG=False), patch('mobileApp.app_updates.code_fingerprint', return_value=f'{123:016x}' + '0' * 48) as calculate:
             self.assertEqual(pwa.asset_version(), '123')
             self.assertEqual(pwa.asset_version(), '123')
             self.assertEqual(calculate.call_count, 1)
