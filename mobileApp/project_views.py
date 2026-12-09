@@ -600,13 +600,14 @@ def project_version(request, kind, plan_id):
     if plan.draft_of_id:
         plan = plan.draft_of
     target = {'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan.pk}
-    saved_at = SavedProject.objects.filter(**target).values_list('saved_at', flat=True).first()
-    current = saved_at.isoformat() if saved_at else ''
+    saved = SavedProject.objects.filter(**target).values('saved_at', 'cloud_status').first()
+    current = saved['saved_at'].isoformat() if saved and saved['saved_at'] else ''
     known = request.GET.get('version', current)
     stale = bool(known and current and known != current)
     result = {'stale': stale, 'remote': False, 'latest_version': current,
               'refresh_url': reverse('refresh_project', args=[kind, plan.pk]), 'verified': True}
-    if kind == 'pdf' and plan.cloud_origin and plan.cloud_workbook_version:
+    pending_upload = bool(saved and saved['cloud_status'] in ('pending', 'uploaded'))
+    if kind == 'pdf' and plan.cloud_origin and plan.cloud_workbook_version and not pending_upload:
         try:
             remote = cloud_project_reference(plan.cloud_origin)
             if remote and remote.get('excelId'):
@@ -625,7 +626,8 @@ def project_version(request, kind, plan_id):
 @require_POST
 @api_permissions()
 def refresh_project(request, kind, plan_id):
-    from .cloud_projects import CloudUnavailable, open_cloud_project as restore
+    from .cloud_projects import (CloudUnavailable, cloud_project_reference,
+                                 drive_pair_version, open_cloud_project as restore, workbook_version)
     from .views import plan_data
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
@@ -633,6 +635,18 @@ def refresh_project(request, kind, plan_id):
     try:
         warning = ''
         if kind == 'pdf' and plan.cloud_origin:
+            saved = SavedProject.objects.filter(pdf_plan_id=plan.pk).values('cloud_status').first()
+            if saved and saved['cloud_status'] in ('pending', 'uploaded'):
+                return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
+            if plan.cloud_workbook_version:
+                remote = cloud_project_reference(plan.cloud_origin)
+                if remote and remote.get('excelId'):
+                    previous = (plan.cloud_base_state or {}).get('drive_pair')
+                    latest = drive_pair_version(remote)
+                    unchanged = (latest == previous if previous and latest else
+                                 workbook_version(remote) == plan.cloud_workbook_version)
+                    if unchanged:
+                        return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             plan, warning = restore(plan.cloud_origin, request.user, replace_plan=plan)
         return JsonResponse({'plan': pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True), 'warning': warning})
     except CloudUnavailable as exc:

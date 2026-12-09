@@ -387,7 +387,8 @@
             try {return await send();} catch(error) {if(!transportFailure(error)) throw error;}
         }
         await enqueue('project-save',path,{},{detail:new URL(plan.detail_url,location.href).pathname,
-            draft,planName:plan.name,planKind:plan.kind});
+            draft,planName:plan.name,planKind:plan.kind,planId:plan.original_plan_id||plan.id,
+            cloudKey:plan.cloud_key||'',cloudOrigin:plan.cloud_origin||''});
         if(!navigator.onLine) disconnected=true;
         emit();
         return {offline_pending:true,saved:{cloud_status:'pending',cloud_stage:'local',cloud_progress:0,cloud_error:''}};
@@ -532,8 +533,18 @@
                             }
                         }
                     }
-                    await invalidatePlanCache({kind:row.planKind||row.draft?.kind,id:row.draft?.publishedId||row.draft?.id,
-                        original_plan_id:row.draft?.publishedId,detail_url:row.detail}).catch(()=>{});
+                    const rememberedPlan=result.published_plan||result.plan||{};
+                    const syncedId=rememberedPlan.id||row.draft?.publishedId||row.planId||row.draft?.id;
+                    const syncedKind=rememberedPlan.kind||row.planKind||row.draft?.kind||'pdf';
+                    const syncedKey=rememberedPlan.cloud_key||row.cloudKey||'';
+                    const syncedOrigin=rememberedPlan.cloud_origin||row.cloudOrigin||'';
+                    await invalidatePlanCache({kind:syncedKind,id:syncedId,
+                        original_plan_id:row.draft?.publishedId||row.planId,
+                        cloud_key:syncedKey,cloud_origin:syncedOrigin,detail_url:row.detail}).catch(()=>{});
+                    window.planVersions?.remember?.({
+                        id:syncedId,kind:syncedKind,cloud_key:syncedKey,
+                        project_version:result.saved_at||rememberedPlan.project_version||'',
+                    });
                     window.dispatchEvent(new CustomEvent('pwa-project-synced',{detail:{row,result}}));
                 } else {
                     if(!row.draft) await applyResult(row,result).catch(()=>{unavailable=true;});

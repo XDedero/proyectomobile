@@ -789,8 +789,13 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     display = json.dumps(manifest.get('display_settings', {})).replace("'", "''")
                     sql += f"UPDATE public.pdf_plans SET display_settings='{display}'::jsonb WHERE drive_file_id='{pdf['drive_file_id']}';"
                 sql = f'BEGIN; {sql} COMMIT; SELECT true AS saved;'
+                wb_version = workbook_version(remote) if kind == 'pdf' else ''
+                pair = drive_pair_version(remote) if kind == 'pdf' else None
+                receipt = {'sql': sql}
+                if kind == 'pdf' and pair:
+                    receipt.update(pdf_pk=plan_pk, workbook_version=wb_version, drive_pair=pair, base_state=base_state)
                 # Receipt survives restarts: retry database registration without uploading files again.
-                SavedProject.objects.filter(**target).update(cloud_receipt={'sql': sql}, cloud_status='uploaded', cloud_error='', cloud_stage='database', cloud_progress=100)
+                SavedProject.objects.filter(**target).update(cloud_receipt=receipt, cloud_status='uploaded', cloud_error='', cloud_stage='database', cloud_progress=100)
                 next_stage('database')
                 completed = 100
                 database_ok = run_supabase_sql_sync('Proyecto completo registrado en una transacción', sql, attempts=1)
@@ -799,8 +804,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                         pdf['drive_file_id'] if pdf else '', book['drive_file_id'], key, workbook_args[1], f'{basename}.xlsx')
                 state = 'synced' if database_ok else 'uploaded'
                 error = ''
-                if database_ok and kind == 'pdf' and (pair := drive_pair_version(remote)):
-                    local.filter(cloud_workbook_version=workbook_version(remote), saved_project__saved_at=saved_at).update(
+                if database_ok and kind == 'pdf' and pair:
+                    local.filter(cloud_workbook_version=wb_version, saved_project__saved_at=saved_at).update(
                         cloud_base_state={**base_state, 'drive_pair': pair})
         except CloudUnavailable as exc:
             error = str(exc)
@@ -840,10 +845,16 @@ def retry_cloud_registrations(project_ids=None):
             if time.monotonic() - _REGISTRATION_RETRIES.get(key, -1000) < 60:
                 continue
             _REGISTRATION_RETRIES[key] = time.monotonic()
-        def resume(pk=saved.pk, stamp=saved.saved_at, sql=sql):
+        def resume(pk=saved.pk, stamp=saved.saved_at, sql=sql, receipt=saved.cloud_receipt):
             query = SavedProject.objects.filter(pk=pk, saved_at=stamp, cloud_status='uploaded')
             if query.exists() and run_supabase_sql_sync('Confirmación automática del guardado', sql, attempts=1):
                 query.update(cloud_status='synced', cloud_stage='done', cloud_progress=100, cloud_error='')
+                if receipt.get('drive_pair') and receipt.get('pdf_pk'):
+                    PdfPlan.objects.filter(
+                        pk=receipt['pdf_pk'],
+                        cloud_workbook_version=receipt.get('workbook_version', ''),
+                        saved_project__saved_at=stamp,
+                    ).update(cloud_base_state={**(receipt.get('base_state') or {}), 'drive_pair': receipt['drive_pair']})
         enqueue_sync_task(resume)
 
     cutoff = timezone.now() - timedelta(seconds=90)

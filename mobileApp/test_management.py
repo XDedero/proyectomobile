@@ -217,3 +217,66 @@ class ManagementAndVersionTests(TestCase):
             downloaded, _ = open_cloud_project('remote-pdf', self.other)
         self.assertEqual(downloaded.owner_username, self.owner.username)
         self.assertFalse(can_edit_plan(self.other, downloaded)); self.assertTrue(can_edit_plan(self.owner, downloaded))
+
+    def test_project_version_and_refresh_avoid_false_stale_for_pending_or_unchanged_cloud(self):
+        from .terminal_monitor import retry_cloud_registrations
+        plan = self.create_plan()
+        obj = PdfPlan.objects.get(pk=plan['id'])
+        saved_at = self.post(plan['save_project_url']).json()['saved_at']
+        obj.cloud_origin = 'remote-pdf'
+        obj.cloud_workbook_version = 'remote-excel:rev-2'
+        obj.cloud_base_state = {'drive_pair': [obj.cloud_key, 'remote-pdf', '1', 'remote-excel', '2']}
+        obj.save()
+        remote_match = {
+            'id': 'remote-pdf', 'name': 'Plano.pdf', 'date': '2026-12-09T12:00:00Z',
+            'excelId': 'remote-excel', 'excelName': 'Equipos.xlsx', 'projectKey': obj.cloud_key,
+            'pdfRevision': '1', 'excelRevision': '2',
+        }
+        SavedProject.objects.filter(pdf_plan=obj).update(cloud_status='pending')
+        result = self.client.get(plan['version_url'], {'version': saved_at}).json()
+        self.assertFalse(result['remote'])
+        self.assertFalse(result['stale'])
+        with patch('mobileApp.cloud_projects.open_cloud_project') as mock_restore:
+            refreshed = self.post(result['refresh_url'])
+        self.assertEqual(refreshed.status_code, 200)
+        mock_restore.assert_not_called()
+
+        SavedProject.objects.filter(pdf_plan=obj).update(cloud_status='synced')
+        with patch('mobileApp.cloud_projects.cloud_project_reference', return_value=remote_match):
+            result = self.client.get(plan['version_url'], {'version': saved_at}).json()
+            self.assertFalse(result['remote'])
+            self.assertFalse(result['stale'])
+            with patch('mobileApp.cloud_projects.open_cloud_project') as mock_restore:
+                refreshed = self.post(result['refresh_url'])
+            self.assertEqual(refreshed.status_code, 200)
+            mock_restore.assert_not_called()
+
+        remote_changed = {**remote_match, 'excelRevision': '3'}
+        with patch('mobileApp.cloud_projects.cloud_project_reference', return_value=remote_changed), \
+                patch('mobileApp.cloud_projects.open_cloud_project', return_value=(obj, '')) as mock_restore:
+            result = self.client.get(plan['version_url'], {'version': saved_at}).json()
+            self.assertTrue(result['remote'])
+            self.assertTrue(result['stale'])
+            refreshed = self.post(result['refresh_url'])
+            self.assertEqual(refreshed.status_code, 200)
+            mock_restore.assert_called_once()
+
+        new_pair = [obj.cloud_key, 'remote-pdf', '1', 'remote-excel', '4']
+        saved = SavedProject.objects.get(pdf_plan=obj)
+        saved.cloud_status = 'uploaded'
+        saved.cloud_receipt = {
+            'sql': 'SELECT 1;',
+            'pdf_pk': obj.pk,
+            'workbook_version': 'remote-excel:rev-2',
+            'drive_pair': new_pair,
+            'base_state': {'buttons': {}},
+        }
+        saved.save()
+        with patch('mobileApp.terminal_monitor.is_monitor_enabled', return_value=True), \
+                patch('mobileApp.terminal_monitor.enqueue_sync_task', side_effect=lambda fn: fn()), \
+                patch('mobileApp.terminal_monitor.run_supabase_sql_sync', return_value=True):
+            retry_cloud_registrations([saved.pk])
+        saved.refresh_from_db()
+        obj.refresh_from_db()
+        self.assertEqual(saved.cloud_status, 'synced')
+        self.assertEqual(obj.cloud_base_state.get('drive_pair'), new_pair)

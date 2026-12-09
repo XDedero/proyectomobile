@@ -393,7 +393,11 @@
             if (window.relOffline) {
                 const user = appState.user?.id;
                 (data.published_plan ? Promise.resolve(data.published_plan) : request(current.plan.published_detail_url || current.plan.detail_url))
-                    .then(plan => { if (appState.user?.id === user) keepOnDevice(plan); }).catch(() => {});
+                    .then(plan => {
+                        if (appState.user?.id !== user) return;
+                        window.planVersions?.remember?.(plan);
+                        return keepOnDevice(plan);
+                    }).catch(() => {});
             }
             if (active === current) status(data.saved.cloud_error || cloudMessages[data.saved.cloud_status] || cloudMessages.local, data.saved.cloud_status === 'error');
             menuNoticeServerRows = menuNoticeServerRows.filter(item => !(item.kind === current.kind && item.plan_id === (current.plan.original_plan_id || current.plan.id)));
