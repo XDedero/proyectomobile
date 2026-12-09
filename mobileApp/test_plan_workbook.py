@@ -707,3 +707,75 @@ class SharedPlanWorkbookTests(TestCase):
         self.assertIn(merged_name, [item['name'] for item in merged_meta])
         merged_grid = workbook_service.read_cells(merged, merged_name, 1, 1, 10, 5)
         self.assertEqual(next((c['display'] for c in merged_grid['cells'] if c['row'] == 4 and c['col'] == 2), None), 'TAG')
+
+    def test_button_modal_details_and_viewer_load_sheetjs_col_level_workbook(self):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        from openpyxl import Workbook
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = 'Hoja1'
+        sheet['B4'] = 'TAG'
+        sheet['D6'] = 'BOMBA RECIRCULACION ASTILLADORA'
+        raw = BytesIO()
+        book.save(raw)
+        book.close()
+
+        injected = BytesIO()
+        with ZipFile(BytesIO(raw.getvalue())) as src, ZipFile(injected, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == 'xl/worksheets/sheet1.xml':
+                    if b'<cols>' in data:
+                        data = data.replace(b'<col ', b'<col level="0" ')
+                    else:
+                        data = data.replace(
+                            b'<sheetData>',
+                            b'<cols><col min="1" max="2" width="12" customWidth="1" level="0" outlineLevel="0"/></cols><sheetData>',
+                        )
+                dst.writestr(name, data)
+        dirty_bytes = injected.getvalue()
+
+        plan = self.plan()
+        marker = self.marker(plan)
+
+        preview = self.client.post(
+            marker['assign_url'],
+            {'action': 'preview_file', 'file': SimpleUploadedFile('MOTORES VTI ver 97.xlsx', dirty_bytes)},
+        )
+        self.assertEqual(preview.status_code, 200, preview.content[:300])
+
+        assigned = self.client.post(
+            marker['assign_url'],
+            {'action': 'import_file', 'source_sheet': 'Hoja1', 'file': SimpleUploadedFile('MOTORES VTI ver 97.xlsx', dirty_bytes)},
+        )
+        self.assertEqual(assigned.status_code, 200, assigned.content[:300])
+        updated_marker = assigned.json()['marker']
+        wb_info = updated_marker['workbook']
+
+        details = self.client.get(updated_marker['details_url'])
+        self.assertEqual(details.status_code, 200, details.content[:300])
+
+        meta = self.client.get(wb_info['metadata_url'], {'sheet': updated_marker['sheet_name'], 'context': 'motor'})
+        self.assertEqual(meta.status_code, 200, meta.content[:300])
+        cells = self.client.get(
+            wb_info['cells_url'],
+            {'sheet': updated_marker['sheet_name'], 'row': 1, 'col': 1, 'rows': 50, 'cols': 20},
+        )
+        self.assertEqual(cells.status_code, 200, cells.content[:300])
+        self.assertEqual(next((c['display'] for c in cells.json()['cells'] if c['row'] == 4 and c['col'] == 2), None), 'TAG')
+
+        saved = self.post(plan['save_project_url'])
+        self.assertEqual(saved.status_code, 200, saved.content[:300])
+
+        meta_after = self.client.get(wb_info['metadata_url'], {'sheet': updated_marker['sheet_name'], 'context': 'motor'})
+        self.assertEqual(meta_after.status_code, 200, meta_after.content[:300])
+        cells_after = self.client.get(
+            wb_info['cells_url'],
+            {'sheet': updated_marker['sheet_name'], 'row': 1, 'col': 1, 'rows': 50, 'cols': 20},
+        )
+        self.assertEqual(cells_after.status_code, 200, cells_after.content[:300])
+        self.assertEqual(
+            next((c['display'] for c in cells_after.json()['cells'] if c['row'] == 6 and c['col'] == 4), None),
+            'BOMBA RECIRCULACION ASTILLADORA',
+        )
