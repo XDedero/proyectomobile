@@ -28,6 +28,16 @@ no permite validar la instalación offline desde otro dispositivo: usar HTTPS ta
 esa prueba. Las pruebas automatizadas usan Chromium con pantalla y controles táctiles
 móviles; no sustituyen una validación en Safari/iPhone físico.
 
+## Avisos de actualización
+
+Cada despliegue compara el código publicado y las migraciones aplicadas con las versiones
+ya anunciadas. Cuando hay una nueva versión, los usuarios activos reciben un aviso en el
+buzón. Los dispositivos con notificaciones activadas también reciben un aviso push.
+**Actualizar** abre la app y comprueba la versión disponible. Si el sistema omite los
+botones del aviso push, basta con tocar la notificación. El botón **Actualizar app** del
+panel de instalación sigue disponible y la app pide resolver los cambios pendientes
+antes de activar la nueva versión. Reiniciar con la misma versión no duplica los avisos.
+
 ## Uso sin conexión y límites
 
 - Iniciar sesión con conexión y abrir el plano guardado. La app conserva automáticamente

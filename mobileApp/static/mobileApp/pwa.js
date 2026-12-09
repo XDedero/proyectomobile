@@ -2,7 +2,8 @@
 (() => {
     const installed=()=>window.matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
     const ios=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
-    let installPrompt=null,registration=null,acceptingUpdate=false;
+    let installPrompt=null,registration=null,acceptingUpdate=false,checkingUpdate=false;
+    const updateFromNotice=new URL(location.href).searchParams.get('actualizar')==='1';
     const launch=document.createElement('button');
     launch.id='pwaOpen';launch.type='button';launch.className='pwa-launch';launch.textContent='Instalar app';
     launch.setAttribute('aria-label','Instalación y conexión de planimetry cl');
@@ -68,7 +69,8 @@
         $('pwaInstallHelp').hidden=installed()||Boolean(installPrompt);
         if(!ios&&!installed()&&!installPrompt) $('pwaInstallHelp').innerHTML='<p>Usa la opción «Instalar app» o «Agregar a pantalla de inicio» del menú de tu navegador.</p>';
         $('pwaInstall').hidden=!installPrompt||installed();
-        $('pwaUpdateArea').hidden=!registration?.waiting;
+        $('pwaUpdateArea').hidden=!registration?.waiting&&!updateFromNotice;
+        $('pwaUpdate').disabled=checkingUpdate||acceptingUpdate;
         $('pwaConflicts').replaceChildren();
         for(const row of changes.filter(row=>row.conflict)) {
             const item=document.createElement('li');item.textContent=`${row.kind==='sector'?'Sector':'Excel'}: ${row.conflict} Exporta el borrador para revisarlo antes de descartarlo.`;$('pwaConflicts').append(item);
@@ -77,6 +79,7 @@
     function open(){panel.showModal();refresh();}
     launch.onclick=open;panel.querySelector('.pwa-close').onclick=()=>panel.close();
     window.relPWA={open,message};
+    if(updateFromNotice) open();
     $('pwaInstall').onclick=async()=>{
         if(!installPrompt) return;
         await installPrompt.prompt();await installPrompt.userChoice;installPrompt=null;refresh();
@@ -98,11 +101,61 @@
     $('pwaDiscard').onclick=async()=>{
         if(confirm('¿Descartar los borradores locales? Exporta primero los que quieras conservar.')) {await window.relOffline.discard();message('Borradores descartados. Vuelve a abrir el plano para cargar los datos del servidor.');}
     };
-    $('pwaUpdate').onclick=async()=>{
-        const state=await window.relOffline.state();
-        if(state.count||window.workbookEditor?.hasUnsavedChanges||window.planSectors?.editing||window.projectWorkspace?.active?.isBusy?.()||window.projectWorkspace?.active?.plan._projectDirty) {message('Guarda el plano, sincroniza tus cambios y termina la edición antes de actualizar.');return;}
-        if(registration?.waiting) {acceptingUpdate=true;registration.waiting.postMessage({type:'ACTIVATE_UPDATE'});}
-    };
+    function untilInstalled(worker) {
+        const finished=()=>['installed','activating','activated','redundant'].includes(worker.state);
+        if(finished()) return Promise.resolve();
+        return new Promise(resolve=>{
+            function onState() {
+                if(!finished()) return;
+                worker.removeEventListener('statechange',onState);
+                resolve();
+            }
+            worker.addEventListener('statechange',onState);
+            onState();
+        });
+    }
+    function clearUpdateLink() {
+        if(!updateFromNotice) return;
+        const url=new URL(location.href);
+        url.searchParams.delete('actualizar');
+        history.replaceState(null,'',url);
+    }
+    async function applyUpdate() {
+        if(checkingUpdate||acceptingUpdate) return;
+        checkingUpdate=true;
+        refresh();
+        try {
+            if(!navigator.onLine) {message('Conéctate a internet para actualizar la app.');return;}
+            if(registration&&!registration.waiting) {
+                message('Buscando la nueva versión…');
+                await registration.update();
+                const worker=registration.installing;
+                if(worker) {
+                    await untilInstalled(worker);
+                    if(worker.state==='redundant'&&!registration.waiting) throw new Error('Service worker installation failed');
+                }
+            }
+            const state=await window.relOffline.state();
+            if(state.count||window.workbookEditor?.hasUnsavedChanges||window.planSectors?.editing||window.projectWorkspace?.active?.isBusy?.()||window.projectWorkspace?.active?.plan._projectDirty) {
+                message('Guarda el plano, sincroniza tus cambios y termina la edición antes de actualizar.');
+                return;
+            }
+            if(registration?.waiting) {
+                acceptingUpdate=true;
+                message('Aplicando la actualización…');
+                registration.waiting.postMessage({type:'ACTIVATE_UPDATE'});
+            } else {
+                clearUpdateLink();
+                message('La app está al día.');
+            }
+        } catch(error) {
+            message('No se pudo comprobar la actualización. Vuelve a intentarlo cuando el servidor esté disponible.');
+        } finally {
+            checkingUpdate=false;
+            refresh();
+        }
+    }
+    $('pwaUpdate').onclick=applyUpdate;
     if('serviceWorker' in navigator && window.isSecureContext) {
         window.addEventListener('load',async()=>{
             try {
@@ -111,11 +164,19 @@
                     registration.installing?.addEventListener('statechange',()=>refresh());
                 });
                 await navigator.serviceWorker.ready;refresh();
+                if(updateFromNotice) await applyUpdate();
             } catch(error) {message('No se pudo preparar la instalación sin conexión. Revisa la conexión y vuelve a abrir la app.');console.warn('PWA:',error);}
         });
-        navigator.serviceWorker.addEventListener('controllerchange',()=>{if(acceptingUpdate) location.reload();});
+        navigator.serviceWorker.addEventListener('controllerchange',()=>{
+            if(!acceptingUpdate) return;
+            clearUpdateLink();
+            location.reload();
+        });
     } else if(!window.isSecureContext) {
         message('Para instalar y habilitar la apertura sin conexión, abre la app desde una dirección HTTPS.');
+    }
+    if(updateFromNotice&&(!('serviceWorker' in navigator)||!window.isSecureContext)) {
+        window.addEventListener('load',applyUpdate,{once:true});
     }
     window.addEventListener('pwa-state-changed',()=>refresh());refresh();
     window.addEventListener('offline-project-synced',({detail:{row}})=>message(`Plano «${row.name}» guardado en la base de datos.`));

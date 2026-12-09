@@ -403,6 +403,7 @@ class MaintenanceNotification(models.Model):
         DEFECT = 'defect', 'Desperfecto de mantención'
         REPAIR = 'repair', 'Arreglo asignado'
         INSPECT = 'inspect', 'Arreglo por validar'
+        UPDATE = 'update', 'Nueva actualización disponible'
 
     class PushState(models.TextChoices):
         PENDING = 'pending'
@@ -472,6 +473,10 @@ class MaintenanceNotification(models.Model):
                 condition=models.Q(kind='review'), name='unique_maintenance_review_notice',
             ),
         ]
+
+
+class AppUpdateRelease(models.Model):
+    fingerprint = models.CharField(max_length=64, primary_key=True)
 
 
 class DevicePushSubscription(models.Model):

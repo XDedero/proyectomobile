@@ -51,6 +51,8 @@ class PwaResourcesTests(TestCase):
         self.assertIn('application/javascript', response['Content-Type'])
         self.assertNotIn(b'{{', response.content)
         self.assertContains(response, "url.pathname.startsWith('/static/mobileApp/')")
+        self.assertContains(response, "{action: 'update', title: 'Actualizar'}")
+        self.assertContains(response, "HOME + '?actualizar=1'")
 
     def test_installation_icons_are_independent_of_the_company_logo(self):
         manifest = self.client.get('/manifest.webmanifest').json()

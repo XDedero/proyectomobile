@@ -24,7 +24,9 @@ def _calculate_asset_version():
 
 @lru_cache(maxsize=1)
 def _production_asset_version():
-    return _calculate_asset_version()
+    from .app_updates import code_fingerprint
+
+    return str(int(code_fingerprint()[:16], 16))
 
 
 def asset_version():

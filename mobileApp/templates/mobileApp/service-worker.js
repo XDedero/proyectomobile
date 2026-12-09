@@ -3,21 +3,30 @@ const VERSION = '{{ asset_version }}';
 const CACHE = `reloncavi-shell-${VERSION}`;
 const HOME = '/';
 const INBOX = "{% url 'notifications' %}";
+const UPDATE = HOME + '?actualizar=1';
 self.addEventListener('push', event => {
     let alert;
     try { alert = event.data?.json(); } catch { alert = null; }
+    const update = alert?.type === 'app-update';
     event.waitUntil(self.registration.showNotification(alert?.title || 'planimetry cl', {
         body: alert?.body || 'Tienes un aviso nuevo en el buzón.',
         icon: '/static/mobileApp/img/pwa/icon-192.png?v={{ asset_version }}',
         tag: alert?.tag,
+        data: {update},
+        ...(update ? {actions: [{action: 'update', title: 'Actualizar'}]} : {}),
     }));
 });
 self.addEventListener('notificationclick', event => {
     event.notification.close();
     event.waitUntil((async () => {
         const windows = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
-        const inbox = windows.find(client => new URL(client.url).pathname === INBOX);
-        return inbox ? inbox.focus() : self.clients.openWindow(INBOX);
+        const update = event.notification.data?.update === true || event.action === 'update';
+        const target = update ? UPDATE : INBOX;
+        const existing = windows.find(client => {
+            const url = new URL(client.url);
+            return update ? url.pathname + url.search === target : url.pathname === target;
+        });
+        return existing ? existing.focus() : self.clients.openWindow(target);
     })());
 });
 self.addEventListener('install', event => {
