@@ -48,7 +48,7 @@
     });
     const upload = async (url, file) => {
         const body = new FormData();
-        body.append('file', await window.workbookFields.normalizeUpload(file));
+        body.append('file', file);
         return request(url, { method: 'POST', body });
     };
     const editor = window.workbookEditor = new WorkbookEditor({
@@ -627,19 +627,15 @@
         if (!id) { byId('pdfMarkerDialogStatus').textContent = 'Seleccione un Excel de la biblioteca.'; return; }
         markerAction((marker) => post(marker.assign_url, { saved_motor_id: Number(id) }), 'Copia del motor guardado asignada.', true);
     });
-    byId('btnPdfAssignDevice').addEventListener('click', () => {
-        byId('pdfExcelFileInput').value = '';
-        byId('pdfExcelFileInput').click();
-    });
-    byId('pdfExcelFileInput').addEventListener('change', (event) => {
+    const pdfExcelFileInput = byId('pdfExcelFileInput');
+    pdfExcelFileInput.accept = window.workbookFields.buttonUploadAccept;
+    byId('btnPdfAssignDevice').addEventListener('click', () => pdfExcelFileInput.click());
+    pdfExcelFileInput.addEventListener('change', (event) => {
         const file = event.target.files[0];
         event.target.value = '';
         if (!file) return;
-        if (!file.name.toLowerCase().endsWith('.xlsx') || !file.size || file.size > 20 * 1024 * 1024) {
-            byId('pdfMarkerDialogStatus').textContent = 'Seleccione un Excel .xlsx válido de hasta 20 MB.';
-            return;
-        }
-        markerAction((marker) => upload(marker.assign_url, file), 'Ficha asignada. Se incluye al guardar el plano.', true);
+        markerAction(async (marker) => upload(marker.assign_url, await window.workbookFields.normalizeButtonUpload(file)),
+            'Ficha asignada. Se incluye al guardar el plano.', true);
     });
     byId('btnPdfUnlinkWorkbook').addEventListener('click', () => markerAction(
         (marker) => post(marker.update_url, { workbook_id: null }), 'Nueva ficha vacía asignada al botón.', true,

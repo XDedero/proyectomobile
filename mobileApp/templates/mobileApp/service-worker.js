@@ -36,7 +36,7 @@ self.addEventListener('install', event => {
         if (!response.ok) throw new Error('No se pudo preparar la app sin conexión.');
         const html = await response.clone().text();
         // Do not activate with a half-downloaded interface.
-        const assets = [...html.matchAll(/(?:src|href|data-zip-url)="(\/static\/mobileApp\/[^"<>]+)"/g)]
+        const assets = [...html.matchAll(/(?:src|href|data-zip-url|data-workbook-worker-url|data-sheetjs-url)="(\/static\/mobileApp\/[^"<>]+)"/g)]
             .map(match => match[1].replaceAll('&amp;', '&'));
         assets.push('/static/mobileApp/vendor/pdfjs/pdf-entry.mjs?v={{ asset_version }}',
             '/static/mobileApp/vendor/pdfjs/pdf.worker-entry.mjs?v={{ asset_version }}',

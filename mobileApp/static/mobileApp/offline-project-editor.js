@@ -1,4 +1,5 @@
 (() => {
+    const { buttonUploadAccept, normalizeButtonUpload } = window.workbookFields;
     const dialog = document.createElement('dialog');
     dialog.className = 'pwa-panel offline-project-editor';
     dialog.setAttribute('aria-labelledby', 'offlineProjectTitle');
@@ -18,7 +19,7 @@
             <div class="offline-project-tools">
                 <label>Botón <select name="marker"></select></label>
                 <label>Nombre del botón <input type="text" name="label" maxlength="120"></label>
-                <label>Ficha Excel <input type="file" name="sheet" accept=".xlsx"></label>
+                <label>Ficha Excel <input type="file" name="sheet" accept="${buttonUploadAccept}"></label>
                 <span data-file="sheet"></span>
                 <button type="button" name="removeMarker">Eliminar botón</button>
             </div>
@@ -169,8 +170,8 @@
         }
     }
 
-    function changeMarker(fields, fromText = false) {
-        return write({markers: row.markers.map(marker => marker.id === selected ? {...marker, ...fields} : marker)}, false, fromText);
+    function changeMarker(fields, fromText = false, markerId = selected) {
+        return write({markers: row.markers.map(marker => marker.id === markerId ? {...marker, ...fields} : marker)}, false, fromText);
     }
     function excel(input, save) {
         const file = input.files[0];
@@ -193,7 +194,26 @@
     control('listing').onchange = event => excel(event.target, listing => write({listing}));
     control('marker').onchange = event => { selected = Number(event.target.value); render(); };
     control('label').onchange = event => { textWrite = changeMarker({label: event.target.value}, true); };
-    control('sheet').onchange = event => excel(event.target, sheet => changeMarker({sheet}));
+    control('sheet').onchange = async ({target: input}) => {
+        const file = input.files[0];
+        input.value = '';
+        if (!file) return;
+        const markerId = selected;
+        const token = row.token;
+        await textWrite;
+        if (!dialog.open || row?.token !== token || busy) return;
+        const current = row;
+        setBusy(true);
+        status('Preparando el archivo…');
+        try {
+            const sheet = await normalizeButtonUpload(file);
+            if (dialog.open && row === current) await changeMarker({sheet}, false, markerId);
+        } catch (error) {
+            if (row === current) status(error.message);
+        } finally {
+            if (row === current) setBusy(false);
+        }
+    };
     control('removeMarker').onclick = () => write({markers: row.markers.filter(marker => marker.id !== selected)});
     control('selectedSector').onchange = event => { selectedSector = event.target.value; render(); };
     control('sectorName').onchange = event => {

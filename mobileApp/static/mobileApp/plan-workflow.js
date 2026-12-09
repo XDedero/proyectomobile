@@ -4,6 +4,8 @@
     const viewerSection = document.getElementById('dxfViewerSection');
     const motorList = document.getElementById('motorList');
     const motorCard = document.getElementById('selectedMotorCard');
+    const excelFileInput = document.getElementById('excelFileInput');
+    excelFileInput.accept = window.workbookFields.buttonUploadAccept;
     let busy = false;
     let revision = 0;
     let pendingAssignment = null;
@@ -46,7 +48,7 @@
         if (file) {
             const token = document.cookie.split('; ').find((entry) => entry.startsWith('csrftoken='))?.slice(10);
             const body = new FormData();
-            body.append('file', await window.workbookFields.normalizeUpload(file));
+            body.append('file', await window.workbookFields.normalizeButtonUpload(file));
             options.method = 'POST';
             options.body = body;
             options.headers = { 'X-CSRFToken': decodeURIComponent(token || '') };
@@ -65,11 +67,6 @@
             throw new Error(data.error || 'No se pudo completar la operación.');
         }
         return data;
-    }
-
-    function validateFile(file, extension) {
-        if (!file.name.toLowerCase().endsWith(extension)) throw new Error(`Solo se admiten archivos ${extension}.`);
-        if (!file.size || file.size > 20 * 1024 * 1024) throw new Error('Seleccione un archivo con contenido y de hasta 20 MB.');
     }
 
     function selectedMotor() {
@@ -230,7 +227,6 @@
         if (!file || !assignment || busy || !permissions().can_assign) return;
         const currentRevision = revision;
         try {
-            validateFile(file, '.xlsx');
             setBusy(true, 'Validando y guardando el Excel del motor…');
             const { motor } = await request(assignment.url, file);
             if (currentRevision !== revision || appState.currentPlan?.id !== assignment.planId) return;

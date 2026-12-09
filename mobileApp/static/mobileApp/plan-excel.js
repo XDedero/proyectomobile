@@ -2,6 +2,7 @@
 (() => {
     const byId = (id) => document.getElementById(id);
     const maintenanceFields = window.buttonMaintenanceForm;
+    const { buttonUploadAccept, normalizeButtonUpload } = window.workbookFields;
     let epoch = 0, bookTarget = null, assignment = null, listingTarget = null;
     const active = () => window.projectWorkspace?.active;
     function modal(id, title, body) {
@@ -61,9 +62,9 @@
         <div class="excel-choice-actions">
           <button type="button" id="btnAssignBlankSheet" class="btn btn-outline-success">Ficha vacía</button>
           <button type="button" id="btnAssignSavedMotorSheet" class="btn btn-outline-success">Pieza guardada</button>
-          <button type="button" id="btnAssignmentImportWorkbook" class="btn btn-outline-secondary">Importar Excel o CSV</button>
+          <button type="button" id="btnAssignmentImportWorkbook" class="btn btn-outline-secondary">Importar archivo</button>
         </div>
-        <input type="file" id="buttonWorkbookInput" accept=".xlsx,.csv" hidden>
+        <input type="file" id="buttonWorkbookInput" accept="${buttonUploadAccept}" hidden>
         <div id="buttonWorkbookImport" class="border rounded-2 p-2 mt-3" hidden>
           <p id="buttonWorkbookFilename" class="small fw-semibold text-break mb-2"></p>
           <label class="form-label small" for="buttonWorkbookSheet">Hoja del archivo importado</label>
@@ -134,8 +135,8 @@
           <option value="piece">Pieza guardada</option>
         </select>
         <div id="newButtonUploadOptions" class="mb-3" hidden>
-          <label for="newButtonFile" class="form-label">Archivo Excel o CSV</label>
-          <input type="file" id="newButtonFile" class="form-control" accept=".xlsx,.csv">
+          <label for="newButtonFile" class="form-label">Archivo Excel, OpenDocument o CSV</label>
+          <input type="file" id="newButtonFile" class="form-control" accept="${buttonUploadAccept}">
         </div>
         <div id="newButtonSheetOptions" class="mb-3" hidden>
           <label for="newButtonSheet" class="form-label">Hoja del plano</label>
@@ -307,14 +308,15 @@
         const origin = byId('newButtonOrigin').value;
         const file = origin === 'upload' ? byId('newButtonFile').files[0] : undefined;
         if (!byId('newButtonCategory').value) return message(newButtonModal, 'Seleccione una categoría.', true);
-        if (origin === 'upload' && !file) return message(newButtonModal, 'Seleccione un archivo Excel o CSV.', true);
+        if (origin === 'upload' && !file) return message(newButtonModal, 'Seleccione un archivo Excel, OpenDocument o CSV.', true);
         if (origin === 'piece' && !byId('newButtonPiece').value) return message(newButtonModal, 'Seleccione una pieza.', true);
         if (origin === 'sheet' && !byId('newButtonSheet').value) return message(newButtonModal, 'Seleccione una hoja.', true);
         const descriptions = [...byId('newButtonDescriptions').children].map(row => ({key: row.querySelector('input').value.trim(), value: row.querySelector('textarea').value}));
         if (descriptions.some(row => !row.key) || new Set(descriptions.map(row => row.key.toLocaleLowerCase())).size !== descriptions.length) return message(newButtonModal, 'Cada descripción necesita una clave distinta.', true);
         busy(newButtonModal, true);
+        if (file) message(newButtonModal, 'Preparando el archivo…');
         try {
-            const upload = file ? await window.workbookFields.normalizeUpload(file) : undefined;
+            const upload = file ? await normalizeButtonUpload(file) : undefined;
             if (newButton !== draft || !valid(draft.context)) return;
             draft.result = { origin, saved_piece_id:origin === 'piece' ? Number(byId('newButtonPiece').value) : undefined,
                 sheet: origin === 'sheet' ? byId('newButtonSheet').value : undefined,
@@ -438,7 +440,7 @@
         message(sheetModal, 'Leyendo hojas del archivo…');
         byId('buttonWorkbookImport').hidden = true;
         try {
-            const upload = sourceSheet ? file : await window.workbookFields.normalizeUpload(file);
+            const upload = sourceSheet ? file : await normalizeButtonUpload(file);
             if (context !== assignment || !valid(context)) return;
             const data = await request(context.marker.assign_url, { action: 'inspect', source_sheet: sourceSheet }, upload);
             if (context !== assignment || !valid(context)) return;
@@ -446,7 +448,7 @@
             const select = byId('buttonWorkbookSheet');
             select.replaceChildren(...data.sheets.map(name => new Option(name, name)));
             select.value = data.source_sheet;
-            byId('buttonWorkbookFilename').textContent = file.name;
+            if (!sourceSheet) byId('buttonWorkbookFilename').textContent = file.name;
             const preview = byId('buttonWorkbookPreview');
             preview.replaceChildren(...data.rows.map(row => {
                 const line = document.createElement('tr');
