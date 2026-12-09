@@ -42,9 +42,19 @@ móviles; no sustituyen una validación en Safari/iPhone físico.
 - La consulta offline usa la última copia descargada. El visor avisa que no hay conexión.
   Los recursos auxiliares de PDFs (por ejemplo fuentes especiales) se conservan al usarlos;
   comprobar el plano que se va a llevar a terreno antes de desconectarse.
-- Guardar sectores y cambios de celdas sin señal conserva un borrador local en IndexedDB.
-  Se pueden reabrir tras recargar. Las operaciones de estructura de Excel, importaciones,
-  mover/crear botones y guardado en la nube requieren conexión y no se simulan como éxitos.
+- Si el servidor no responde al importar un PDF nuevo, la app conserva el original en
+  IndexedDB y abre el editor local. Puedes poner, mover y nombrar botones, dibujar sectores
+  rectangulares y asociar fichas o un listado Excel desde el dispositivo. Los borradores
+  quedan en «Trabajo sin conexión» y se pueden retomar tras recargar con la misma cuenta.
+  «Guardar plano» lo deja pendiente de publicación. También se puede encolar un archivo
+  .planproj completo al importarlo durante la caída.
+- Si la caída empieza después de abrir un plano nuevo con el servidor disponible,
+  «Guardar plano» pone en cola su primera publicación. Se reintenta el guardado de la
+  sesión de trabajo del servidor junto con sus cambios pendientes de sectores y celdas.
+  Las demás operaciones del editor en línea requieren que el servidor responda.
+- La app abierta revisa periódicamente los proyectos pendientes aunque el navegador
+  mantenga conexión a internet durante la caída de la base de datos. Un proyecto sale
+  de la cola cuando el servidor confirma que lo guardó. Un conflicto conserva el borrador.
 - Al reconectar, reabrir o volver a la app, se intenta enviar los borradores con la app
   abierta. También existe «Sincronizar pendientes». iOS no garantiza ejecución en segundo
   plano: no se depende de Background Sync ni de procesos cuando la app está cerrada.

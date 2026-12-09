@@ -108,8 +108,82 @@
     });
     const key=url=>`${account.id}|${new URL(url,location.href).href}`;
     const eligible=path=>/^\/api\/(?:plans\/(?:\d+\/(?:drawing\.svg)?)?|pdf\/plans\/(?:\d+\/(?:source\.pdf)?)?|pdf\/workbooks\/(?:\d+\/(?:metadata\/|cells\/|download\/))?|projects\/|projects\/(?:pdf|dxf)\/\d+\/(?:sectors\/|version\/)|buttons\/(?:pdf|dxf)\/\d+\/details\/)$/u.test(path);
-    const proxyUnavailable=response=>[502,503,504].includes(response.status)&&!response.headers.has('X-Reloncavi-User');
+    const proxyUnavailable=response=>[500,502,503,504].includes(response.status)&&!response.headers.has('X-Reloncavi-User');
     const pending=async()=>account?(await all('outbox')).filter(row=>row.user===account.id):[];
+    const isProject=row=>row.kind==='project'||row.kind==='project-save';
+    const projectUnavailable=error=>transportFailure(error)||[500,502,503,504].includes(error.status);
+    function newToken() {
+        const bytes=crypto.getRandomValues(new Uint8Array(16));
+        bytes[6]=(bytes[6]&15)|64;
+        bytes[8]=(bytes[8]&63)|128;
+        const hex=Array.from(bytes,value=>value.toString(16).padStart(2,'0')).join('');
+        return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
+    }
+
+    function projectOwner() {
+        if(!account||account.id!==appState.user?.id) throw new Error('Inicia sesión con la cuenta del borrador para guardarlo en este dispositivo.');
+        return account.id;
+    }
+
+    async function createProjectDraft(file, format) {
+        await ready;
+        const user=projectOwner(), token=newToken();
+        const row={
+            key:`${user}|project|${token}`,user,token,time:Date.now(),revision:0,kind:'project',
+            url:'/api/projects/sync-new/',format,file,name:file.name,markers:[],sectors:[],
+            editing:format==='pdf',
+        };
+        await put('outbox',row);
+        emit();
+        return row;
+    }
+
+    async function updateProjectDraft(row, fields) {
+        const owner=projectOwner();
+        const next={...row,...fields,revision:row.revision+1};
+        await updateStores(['outbox'],(tx,abort)=>{
+            const store=tx.objectStore('outbox'), request=store.get(row.key);
+            request.onsuccess=()=>{
+                const latest=request.result;
+                if(latest?.user!==owner||latest.revision!==row.revision||(!latest.editing&&!latest.conflict)) {
+                    abort('El borrador cambió en otra pestaña. Vuelve a abrirlo desde los pendientes.');
+                    return;
+                }
+                store.put(next);
+            };
+        });
+        emit();
+        return next;
+    }
+
+    async function queueProjectSave(plan, token) {
+        await ready;
+        const user=projectOwner(), key=`${user}|project-save|${plan.save_project_url}`;
+        const row={key,user,token,time:Date.now(),kind:'project-save',url:plan.save_project_url,name:plan.name,detail:plan.detail_url};
+        await updateStores(['outbox'],tx=>{
+            const store=tx.objectStore('outbox'), request=store.get(key);
+            request.onsuccess=()=>{if(!request.result) store.add(row);};
+        });
+        emit();
+    }
+
+    function syncProject(row, headers) {
+        headers.set('X-Project-Sync-Token',row.token);
+        let body;
+        if(row.kind==='project') {
+            body=new FormData();
+            body.append('file',row.file);
+            body.append('format',row.format);
+            body.append('sync_token',row.token);
+            body.append('draft',JSON.stringify({name:row.name,sectors:row.sectors,
+                markers:row.markers.map(({sheet,...marker},index)=>{
+                    if(sheet) body.append(`marker_${index}`,sheet);
+                    return marker;
+                })}));
+            if(row.listing) body.append('listing',row.listing);
+        }
+        return nativeFetch(row.url,{method:'POST',credentials:'same-origin',headers,body});
+    }
     const downloadedFile=(owner,url)=>storage('downloadFiles','readonly',
         store=>store.index('accountUrl').get(owner+'|'+new URL(url,location.href).href));
     async function downloadedPlans() {
@@ -362,7 +436,8 @@
     function transportFailure(error) {return error instanceof TypeError||error.name==='NetworkError'||!navigator.onLine||(disconnected&&!error.status);}
     const enqueue=(...args)=>navigator.locks?navigator.locks.request('reloncavi-outbox',()=>queue(...args)):queue(...args);
     async function sectorRequest(context,body,send) {
-        if(context.plan.is_draft) {
+        const newDraft=context.plan.is_draft&&!context.plan.saved_at;
+        if(context.plan.is_draft&&!newDraft) {
             try {return await send();} catch(error) {
                 if(!transportFailure(error)) throw error;
                 throw new Error('Se requiere conexión para editar el plano. No se guardó ninguna copia local de estos cambios.');
@@ -371,17 +446,20 @@
         const rows=await pending();
         const alreadyQueued=rows.some(row=>row.url===context.plan.sectors_url && row.kind==='sector');
         if(!alreadyQueued) {
-            try {return await send();} catch(error) {if(!transportFailure(error)) throw error;}
+            try {return await send();} catch(error) {if(!(newDraft?projectUnavailable(error):transportFailure(error))) throw error;}
         }
         const path=new URL(context.plan.sectors_url,location.href).pathname;
-        await enqueue('sector',path,body,{detail:new URL(context.plan.detail_url,location.href).pathname});
+        await enqueue('sector',path,body,{detail:new URL(context.plan.detail_url,location.href).pathname,
+            projectDetail:newDraft?context.plan.detail_url:null});
         const sectors=(context.plan.sectors||[]).filter(sector=>sector.id!==(body.sector?.id||body.id));
         if(body.action==='save') sectors.push(body.sector);
         disconnected=true;emit();
         return {sectors,offline_pending:true};
     }
     async function workbookRequest(metadata,body,send) {
-        if(metadata.is_draft) {
+        const plan=window.projectWorkspace?.active?.plan;
+        const newDraft=metadata.is_draft&&plan?.is_draft&&!plan.saved_at;
+        if(metadata.is_draft&&!newDraft) {
             try {return await send();} catch(error) {
                 if(!transportFailure(error)) throw error;
                 throw new Error('Se requiere conexión para editar este Excel. Sus cambios siguen abiertos; el plano se confirma con Guardar plano.');
@@ -390,9 +468,10 @@
         const url=metadata.save_url||`/api/pdf/workbooks/${metadata.id}/save/`;
         const rows=await pending();
         if(!rows.some(row=>row.url===url)) {
-            try {return await send();} catch(error) {if(!transportFailure(error)) throw error;}
+            try {return await send();} catch(error) {if(!(newDraft?projectUnavailable(error):transportFailure(error))) throw error;}
         }
-        await enqueue('workbook',url,body,{metadataUrl:metadata.metadata_url||`/api/pdf/workbooks/${metadata.id}/metadata/`});
+        await enqueue('workbook',url,body,{metadataUrl:metadata.metadata_url||`/api/pdf/workbooks/${metadata.id}/metadata/`,
+            projectDetail:newDraft?plan.detail_url:null});
         disconnected=true;emit();
         return {...metadata,offline_pending:true};
     }
@@ -445,7 +524,7 @@
     async function sync() {
         if(syncing||!navigator.onLine) return;
         await ready;
-        if(!account||!(await pending()).length) return;
+        if(!account||!(await pending()).some(row=>!row.editing&&!row.conflict)) return;
         const owner=account.id;
         syncing=true;emit();
         try {
@@ -453,10 +532,15 @@
             if(!session.ok) return;
             const data=await session.json();
             if(!account||data.user?.id!==account.id) throw new Error('Inicia sesión con la misma cuenta para sincronizar los borradores.');
-            for(const row of (await pending()).sort((a,b)=>a.time-b.time)) {
-                if(row.conflict) continue;
+            const rows=(await pending()).sort((a,b)=>Number(isProject(a))-Number(isProject(b))||a.time-b.time);
+            for(const row of rows) {
+                if(row.conflict||row.editing) continue;
                 if(account?.id!==owner) break;
-                const response=await nativeFetch(row.url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner)},body:JSON.stringify(row.body)});
+                if(row.kind==='project-save'&&(await pending()).some(change=>change.kind!==row.kind&&change.projectDetail===row.detail)) continue;
+                const headers=new Headers({'X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner)});
+                if(!isProject(row)) headers.set('Content-Type','application/json');
+                const response=await (isProject(row)?syncProject(row,headers):
+                    nativeFetch(row.url,{method:'POST',credentials:'same-origin',headers,body:JSON.stringify(row.body)}));
                 if(!response.ok) {
                     const result=await response.json().catch(()=>({}));
                     if([400,403,404,409].includes(response.status)) {
@@ -466,6 +550,12 @@
                     throw new Error(result.error||'La sincronización no se completó. El borrador se conserva.');
                 }
                 const result=await response.json();
+                if(isProject(row)) {
+                    if(!result.plan_id||!['pdf','dxf'].includes(result.kind)) throw new Error('No se pudo confirmar el plano en el servidor. El borrador se conserva.');
+                    await remove('outbox',row.key);
+                    window.dispatchEvent(new CustomEvent('offline-project-synced',{detail:{row,result}}));
+                    continue;
+                }
                 await applyResult(row,result).catch(()=>{unavailable=true;});
                 // Remove only the sent revision, never a newer edit from another tab.
                 const latest=await get('outbox',row.key);
@@ -612,6 +702,12 @@
     }
     window.relOffline={
         nativeFetch,sectorRequest,workbookRequest,draftsFor,planSource,keepPlan,downloadedPlans,clearDownloadedPlan,
+        createProjectDraft,updateProjectDraft,queueProjectSave,projectUnavailable,isProject,newToken,
+        async discardProject(row) {
+            if(projectOwner()!==row.user||syncing) return;
+            await remove('outbox',row.key);
+            emit();
+        },
         get offline(){return disconnected||!navigator.onLine;},
         get unavailable(){return unavailable;},get syncing(){return syncing;},
         async state(){
@@ -620,10 +716,10 @@
             return {user:account,count:rows.length,rows,syncing,unavailable};
         },
         sync:async()=>navigator.locks?navigator.locks.request('reloncavi-outbox',sync):sync(),
-        async exportDrafts(){return JSON.stringify({app:'Reloncaví',exported:new Date().toISOString(),changes:await pending()},null,2);},
-        async discard(){for(const row of await pending()) await remove('outbox',row.key);emit();},
+        async exportDrafts(){return JSON.stringify({app:'Reloncaví',exported:new Date().toISOString(),changes:(await pending()).filter(row=>!isProject(row))},null,2);},
+        async discard(){for(const row of (await pending()).filter(row=>!isProject(row))) await remove('outbox',row.key);emit();},
         async canLogout(){
-            if((await pending()).length){window.relPWA?.open();window.relPWA?.message('Hay cambios pendientes. Sincronízalos o exporta y descarta los borradores antes de cerrar sesión.');return false;}
+            if((await pending()).some(row=>!isProject(row))){window.relPWA?.open();window.relPWA?.message('Hay cambios pendientes. Sincronízalos o exporta y descarta los borradores antes de cerrar sesión.');return false;}
             return true;
         },
     };
@@ -631,4 +727,6 @@
     window.addEventListener('offline',()=>{disconnected=true;emit();});
     document.addEventListener('visibilitychange',()=>{if(!document.hidden && navigator.onLine) window.relOffline.sync().catch(()=>{});});
     window.addEventListener('load',()=>window.relOffline.sync().catch(()=>{}));
+    // PostgreSQL can come back while the browser remains connected to the network.
+    setInterval(()=>{if(navigator.onLine) window.relOffline.sync().catch(()=>{});},15000);
 })();

@@ -14,14 +14,42 @@
       <div id="pwaInstallHelp"><p>Instala la app para abrir tus planos desde la pantalla de inicio.</p><ol><li>Abre esta dirección en Safari.</li><li>Toca Compartir y luego <strong>Agregar a pantalla de inicio</strong>.</li><li>Activa <strong>Abrir como app</strong> si aparece y toca Agregar.</li></ol></div>
       <button type="button" id="pwaInstall" class="btn btn-primary" hidden>Instalar planimetry cl</button>
       <hr><h3>Trabajo sin conexión</h3><p>Al abrir un plano guardado, la app conserva una copia en este dispositivo. Puedes quitarla en «Planos guardados». Abre las hojas de Excel que vayas a consultar antes de perder la conexión.</p>
-      <p>Sin señal puedes consultar las copias y guardar cambios de sectores y celdas de Excel como pendientes. La sincronización se realiza al recuperar conexión con la app abierta. Importar, mover botones, cambiar la estructura del Excel y guardar en la nube requieren conexión.</p>
+      <p>Si el servidor no responde al importar un PDF, puedes preparar el plano en este dispositivo. Pulsa «Guardar plano» para que se publique automáticamente cuando el servidor vuelva a responder y la app esté abierta.</p>
       <p id="pwaPending"></p><div class="pwa-actions"><button type="button" id="pwaSync" class="btn btn-primary">Sincronizar pendientes</button><button type="button" id="pwaExport" class="btn btn-outline-secondary">Exportar borradores</button><button type="button" id="pwaDiscard" class="btn btn-outline-danger">Descartar borradores</button></div>
-      <ul id="pwaConflicts"></ul><hr><div id="pwaUpdateArea" hidden><p>Hay una nueva versión disponible.</p><button type="button" id="pwaUpdate" class="btn btn-primary">Actualizar app</button></div>
+      <ul id="pwaProjects"></ul><ul id="pwaConflicts"></ul><hr><div id="pwaUpdateArea" hidden><p>Hay una nueva versión disponible.</p><button type="button" id="pwaUpdate" class="btn btn-primary">Actualizar app</button></div>
       <p id="pwaMessage" role="status"></p>`;
     panel.querySelector('img').src=document.querySelector('link[rel="apple-touch-icon"]').href;
     document.body.append(panel);
     const $=id=>document.getElementById(id);
     const message=text=>{$('pwaMessage').textContent=text;};
+    function projectAction(label, action) {
+        const button=document.createElement('button');
+        button.type='button';
+        button.className='btn btn-sm btn-outline-secondary';
+        button.textContent=label;
+        button.onclick=()=>Promise.resolve().then(action).catch(error=>message(error.message));
+        return button;
+    }
+    function renderProject(row, syncing) {
+        const item=document.createElement('li'), actions=document.createElement('div');
+        actions.className='pwa-actions';
+        const state=row.conflict|| (row.editing?'Borrador en este dispositivo':'Pendiente de sincronizar');
+        item.textContent=`${row.name} · ${state}`;
+        if(row.format==='pdf'&&(row.editing||row.conflict)) {
+            actions.append(projectAction('Abrir borrador',()=>window.offlineProjectEditor.open(row)));
+        }
+        if(row.file) actions.append(projectAction('Descargar archivo original',()=>{
+            const url=URL.createObjectURL(row.file), link=document.createElement('a');
+            link.href=url;link.download=row.file.name;link.click();
+            setTimeout(()=>URL.revokeObjectURL(url),30000);
+        }));
+        const discard=projectAction('Descartar plano',async()=>{
+            if(confirm(`¿Descartar el borrador local de «${row.name}»?`)) await window.relOffline.discardProject(row);
+        });
+        discard.disabled=syncing;
+        actions.append(discard);item.append(actions);
+        return item;
+    }
     let stateEpoch=0;
     async function refresh() {
         const epoch=++stateEpoch;
@@ -31,15 +59,18 @@
         launch.textContent=offline?'Sin conexión':state.count?`${state.count} pendientes`:registration?.waiting?'Actualizar app':installed()?'App y conexión':'Instalar app';
         launch.classList.toggle('is-offline',offline);launch.classList.toggle('has-pending',Boolean(state.count));
         $('pwaConnection').textContent=state.unavailable?'El almacenamiento local no está disponible. Los cambios necesitan conexión.':offline?'Sin conexión. Se muestra la última copia disponible.':'Con conexión';
-        $('pwaPending').textContent=state.count?`${state.count} cambios guardados en este dispositivo, pendientes del servidor.`:'No hay cambios pendientes de sincronizar.';
-        $('pwaSync').disabled=!state.count||offline||state.syncing;
-        $('pwaExport').disabled=$('pwaDiscard').disabled=!state.count||state.syncing;
+        const changes=state.rows.filter(row=>!window.relOffline.isProject(row));
+        const projects=state.rows.filter(window.relOffline.isProject);
+        $('pwaPending').textContent=state.count?`${state.count} elementos guardados en este dispositivo.`:'No hay cambios pendientes de sincronizar.';
+        $('pwaSync').disabled=!state.rows.some(row=>!row.editing&&!row.conflict)||!navigator.onLine||state.syncing;
+        $('pwaExport').disabled=$('pwaDiscard').disabled=!changes.length||state.syncing;
+        $('pwaProjects').replaceChildren(...projects.map(row=>renderProject(row,state.syncing)));
         $('pwaInstallHelp').hidden=installed()||Boolean(installPrompt);
         if(!ios&&!installed()&&!installPrompt) $('pwaInstallHelp').innerHTML='<p>Usa la opción «Instalar app» o «Agregar a pantalla de inicio» del menú de tu navegador.</p>';
         $('pwaInstall').hidden=!installPrompt||installed();
         $('pwaUpdateArea').hidden=!registration?.waiting;
         $('pwaConflicts').replaceChildren();
-        for(const row of state.rows.filter(row=>row.conflict)) {
+        for(const row of changes.filter(row=>row.conflict)) {
             const item=document.createElement('li');item.textContent=`${row.kind==='sector'?'Sector':'Excel'}: ${row.conflict} Exporta el borrador para revisarlo antes de descartarlo.`;$('pwaConflicts').append(item);
         }
     }
@@ -87,4 +118,5 @@
         message('Para instalar y habilitar la apertura sin conexión, abre la app desde una dirección HTTPS.');
     }
     window.addEventListener('pwa-state-changed',()=>refresh());refresh();
+    window.addEventListener('offline-project-synced',({detail:{row}})=>message(`Plano «${row.name}» guardado en la base de datos.`));
 })();

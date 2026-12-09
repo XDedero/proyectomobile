@@ -98,6 +98,7 @@ urlpatterns = [
     path('api/projects/cloud/<slug:pdf_id>/delete/', project_views.delete_cloud_project, name='delete_cloud_project'),
     path('api/projects/<str:kind>/<int:plan_id>/clear-local/', project_views.clear_local_project, name='clear_local_project'),
     path('api/projects/import/', project_views.upload_project, name='upload_project'),
+    path('api/projects/sync-new/', project_views.sync_new_project, name='sync_new_project'),
     path('api/projects/saved/<int:saved_id>/download/', project_views.download_saved_project, name='download_saved_project'),
     path('api/projects/<str:kind>/<int:plan_id>/save/', project_views.save_project, name='save_project'),
     path('api/projects/<str:kind>/<int:plan_id>/version/', project_views.project_version, name='project_version'),

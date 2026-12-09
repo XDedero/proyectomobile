@@ -1,5 +1,6 @@
 """Manual publication, private working copies and creator-managed editing."""
 from io import BytesIO
+import json
 import tempfile
 from uuid import uuid4
 
@@ -8,8 +9,8 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from openpyxl import load_workbook
 
-from .models import PdfPlan, Plan, SavedProject, UserProfile
-from .test_pdf import pdf_upload
+from .models import PdfPlan, Plan, ProjectSyncReceipt, SavedProject, UserProfile
+from .test_pdf import excel_upload, pdf_upload
 from .tests import dxf_file, plan_fixture
 
 
@@ -163,6 +164,47 @@ class PlanCollaborationTests(TestCase):
         self.assertEqual(snapshot.saved_at, stamp)
         self.assertEqual(PdfPlan.objects.get(pk=original['id']).markers.count(), 0)
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+
+    def test_new_offline_project_publishes_one_copy_with_its_changes_after_retry(self):
+        url = reverse('sync_new_project')
+        token = str(uuid4())
+        sector_id = str(uuid4())
+        draft = {
+            'name': 'Plano desde dispositivo',
+            'markers': [{'label': 'Equipo en terreno', 'page': 2, 'x': .5, 'y': .5, 'sector_id': sector_id}],
+            'sectors': [{'id': sector_id, 'name': 'Zona', 'shape': 'rectangle', 'color': '#2563eb',
+                         'page': 2, 'x': 500, 'y': 285, 'width': 100, 'height': 100, 'rotation': 0}],
+        }
+        invalid = self.client.post(url, {'format': 'pdf', 'sync_token': token})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertFalse(ProjectSyncReceipt.objects.filter(token=token).exists())
+        payload = {
+            'format': 'pdf', 'sync_token': token, 'file': pdf_upload(), 'draft': json.dumps(draft),
+            'listing': excel_upload('listado.xlsx'), 'marker_0': excel_upload('ficha.xlsx'),
+        }
+        result = self.client.post(url, payload)
+        self.assertEqual(result.status_code, 200, result.content[:400])
+        retry = self.client.post(url, {'sync_token': token})
+        self.assertEqual(retry.json(), result.json())
+        self.assertEqual(PdfPlan.objects.count(), 1)
+        saved = SavedProject.objects.get(pdf_plan_id=result.json()['plan_id'])
+        plan = saved.pdf_plan
+        self.assertEqual(plan.name, draft['name'])
+        self.assertEqual(plan.sectors, draft['sectors'])
+        self.assertEqual(plan.markers.get().label, draft['markers'][0]['label'])
+        self.assertTrue(plan.markers.get().sheet_name)
+        self.assertTrue(plan.workbook.plan_sheets.filter(is_listing=True).exists())
+
+    def test_retrying_queued_first_save_preserves_the_published_version(self):
+        original = self.original('pdf', saved=False)
+        draft = self.draft(original)
+        token = str(uuid4())
+        result = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
+        self.assertEqual(result.status_code, 200, result.content[:400])
+        retry = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
+        self.assertEqual(retry.json(), {'kind': 'pdf', 'plan_id': original['id']})
+        saved = SavedProject.objects.get(pdf_plan_id=original['id'])
+        self.assertEqual(saved.saved_at.isoformat(), result.json()['saved_at'])
 
     def test_only_owner_and_primary_admin_can_delegate_and_revoke_access(self):
         for kind in ('pdf', 'dxf'):

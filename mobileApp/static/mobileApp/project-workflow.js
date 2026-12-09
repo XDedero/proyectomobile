@@ -159,7 +159,7 @@
     function canMove() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_change_pdf_plan' : 'can_change_plan']); }
     function canSave(kind = active?.kind) {
         const permissions = rights(kind);
-        return active?.kind === kind && active.plan.is_draft === true && permissions.can_assign === true && permissions[kind === 'pdf' ? 'can_save_pdf_plan' : 'can_save_plan'] === true && !window.relOffline?.offline;
+        return active?.kind === kind && active.plan.is_draft === true && permissions.can_assign === true && permissions[kind === 'pdf' ? 'can_save_pdf_plan' : 'can_save_plan'] === true && (!active.plan.saved_at || !window.relOffline?.offline);
     }
     function canDelete(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan)[kind === 'pdf' ? 'can_delete_pdf_plan' : 'can_delete_plan'] || appState.user?.permissions?.can_administer); }
     function canDeleteMarker() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_delete_pdf_marker' : 'can_delete_cad_marker']); }
@@ -238,6 +238,8 @@
     async function saveActive() {
         if (!active || isBusy() || !canSave()) return false;
         const current = active;
+        const firstSave = !current.plan.saved_at && Boolean(window.relOffline);
+        const token = firstSave ? window.relOffline.newToken() : null;
         current.plan._saveRequestError = '';
         saving = true;
         update();
@@ -256,12 +258,19 @@
                 }
             }
             if (window.planDisplay && !(await window.planDisplay.flush())) return false;
-            if(window.relOffline && (await window.relOffline.state()).count) {
-                status('Sincroniza los borradores pendientes antes de guardar el plano en la nube.',true);
-                window.relPWA?.open();return false;
-            }
             if (current.applyArea && !(await current.applyArea())) return false;
-            const data = await post(current.plan.save_project_url);
+            const local = await window.relOffline?.state().catch(() => null);
+            if (firstSave && (window.relOffline.offline || local?.rows.some(row => row.projectDetail === current.plan.detail_url || row.kind === 'project-save' && row.detail === current.plan.detail_url))) {
+                return await queueFirstSave(current, token);
+            }
+            if (local?.rows.some(row => !window.relOffline.isProject(row))) {
+                status('Sincroniza los borradores pendientes antes de guardar el plano en la nube.', true);
+                window.relPWA?.open();
+                return false;
+            }
+            const data = token ? await request(current.plan.save_project_url, {
+                method: 'POST', headers: {'X-Project-Sync-Token': token},
+            }) : await post(current.plan.save_project_url);
             if (data.plan && active === current) {
                 if (editor?.visible) editor.close(true);
                 Object.assign(current.plan, data.plan);
@@ -280,12 +289,42 @@
             if (active === current) status(data.saved.cloud_error || cloudMessages[data.saved.cloud_status] || cloudMessages.local, data.saved.cloud_status === 'error');
             return true;
         } catch (error) {
+            if (firstSave && window.relOffline.projectUnavailable(error)) {
+                try { return await queueFirstSave(current, token); }
+                catch (storageError) { error = storageError; }
+            }
             current.plan._saveRequestError = error.message;
             status(error.message, true);
             if (window.workbookEditor?.visible) window.workbookEditor.setStatus(error.message, 'error');
             return false;
         } finally { saving = false; update(); }
     }
+
+    async function queueFirstSave(current, token) {
+        await window.relOffline.queueProjectSave(current.plan, token);
+        if (active === current) status('Solicitud guardada en este dispositivo · Pendiente de sincronizar');
+        return true;
+    }
+
+    window.addEventListener('offline-project-synced', async ({detail: {row}}) => {
+        const current = active;
+        if (row.kind === 'project') {
+            byId('pdfStatus').textContent = `Plano «${row.name}» guardado en la base de datos.`;
+            return;
+        }
+        if (row.kind !== 'project-save' || current?.plan.detail_url !== row.detail) return;
+        try {
+            const plan = await request(row.detail);
+            if (active !== current) return;
+            Object.assign(current.plan, plan);
+            current.plan._projectDirty = Boolean(plan.has_pending_changes);
+            current.refresh?.();
+            status('Plano guardado en la base de datos.');
+            update();
+        } catch (_) {
+            if (active === current) status('Plano guardado en la base de datos. Vuelve a abrirlo para cargarlo.');
+        }
+    });
     function download(url) {
         const link = document.createElement('a');
         link.href = url;
@@ -969,12 +1008,26 @@
         const file = event.target.files[0];
         event.target.value = '';
         if (!file) return;
+        if (!/\.planproj$/i.test(file.name) || !file.size || file.size > 100 * 1024 * 1024) {
+            byId('pdfError').textContent = 'Selecciona un proyecto .planproj con contenido y de hasta 100 MB.';
+            byId('pdfError').hidden = false;
+            return;
+        }
         byId('btnImportProject').disabled = true;
         byId('pdfStatus').textContent = 'Importando proyecto, botones y Excel…';
         try {
             const body = new FormData();
             body.append('file', file);
-            const data = await request('/api/projects/import/', { method: 'POST', body });
+            let data;
+            try {
+                data = await request('/api/projects/import/', { method: 'POST', body });
+            } catch (error) {
+                if (!appState.user?.permissions?.can_save_pdf_plan || !window.relOffline?.projectUnavailable(error)) throw error;
+                await window.relOffline.createProjectDraft(file, 'planproj');
+                byId('pdfError').hidden = true;
+                byId('pdfStatus').textContent = 'Guardado en este dispositivo · Pendiente de sincronizar';
+                return;
+            }
             await openPlan(data.kind, data.plan);
             status('Proyecto importado con sus botones y archivos. Pulse Guardar plano.');
         } catch (error) { byId('pdfError').textContent = error.message; byId('pdfError').hidden = false; }

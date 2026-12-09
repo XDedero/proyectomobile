@@ -77,7 +77,7 @@ self.addEventListener('fetch', event => {
     if (request.mode === 'navigate' && url.pathname === HOME) {
         event.respondWith((async () => {
             const response = await fetch(request).catch(() => null);
-            if (response && ![502, 503, 504].includes(response.status)) return response;
+            if (response && ![500, 502, 503, 504].includes(response.status)) return response;
             return (await (await caches.open(CACHE)).match(HOME)) || response || Response.error();
         })());
     } else if (url.pathname.startsWith('/static/mobileApp/')) {

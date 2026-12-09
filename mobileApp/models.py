@@ -595,6 +595,16 @@ class SavedProject(models.Model):
         constraints = [models.CheckConstraint(condition=(models.Q(cad_plan__isnull=False, pdf_plan__isnull=True) | models.Q(cad_plan__isnull=True, pdf_plan__isnull=False)), name='saved_project_exactly_one_plan')]
 
 
+class ProjectSyncReceipt(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    token = models.UUIDField()
+    kind = models.CharField(max_length=3, blank=True)
+    plan_id = models.PositiveBigIntegerField(null=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['user', 'token'], name='unique_project_sync_token')]
+
+
 class PlanWorkbookSheet(models.Model):
     workbook = models.ForeignKey(WorkbookDocument, on_delete=models.CASCADE, related_name='plan_sheets')
     name = models.CharField(max_length=31)

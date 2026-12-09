@@ -454,7 +454,19 @@
         setBusy(true);
         status('Importando y dibujando el PDF…');
         clearError();
-        try { await openPlan(await upload('/api/pdf/plans/import/', file), currentRevision); }
+        try {
+            let imported;
+            try {
+                imported = await upload('/api/pdf/plans/import/', file);
+            } catch (error) {
+                if (!appState.user?.permissions?.can_save_pdf_plan || !window.relOffline?.projectUnavailable(error)) throw error;
+                const draft = await window.relOffline.createProjectDraft(file, 'pdf');
+                status('Borrador guardado en este dispositivo.');
+                await window.offlineProjectEditor.open(draft);
+                return;
+            }
+            await openPlan(imported, currentRevision);
+        }
         catch (error) { if (currentRevision === revision) { showError(error); status(''); } }
         finally { setBusy(false); }
     });
