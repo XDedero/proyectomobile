@@ -71,9 +71,10 @@ def store(document, content, user):
 
 def sheet_identity(content, name):
     """Compare actual motor values, independently of a sheet's display name."""
+    from .workbook_service import load_document
     selected = single_sheet(content, name)
     _, filled = inspect_motor(selected)
-    workbook = load_workbook(BytesIO(selected), read_only=False, data_only=False)
+    workbook = load_document(selected, read_only=False, data_only=False)
     try:
         cells = [[row, col, cell.value] for (row, col), cell in sorted(workbook.active._cells.items()) if cell.value is not None]
         key = hashlib.sha256(json.dumps(cells, ensure_ascii=False, default=str, separators=(',', ':')).encode()).hexdigest()

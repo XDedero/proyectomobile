@@ -638,11 +638,14 @@ def plan_workbook(request, kind, plan_id):
 @require_GET
 @api_permissions()
 def workbook_csv(request, workbook_id):
+    from .workbook_service import load_document
     document = get_object_or_404(WorkbookDocument, pk=workbook_id)
     try:
-        workbook = load_workbook(BytesIO(bytes(document.content)), data_only=True)
+        workbook = load_document(document.content, read_only=False, data_only=True)
     except OSError:
         return unavailable_workbook()
+    except ValidationError as exc:
+        return error_response(exc)
     try:
         name = request.GET.get('sheet') or workbook.sheetnames[0]
         if name not in workbook.sheetnames:
