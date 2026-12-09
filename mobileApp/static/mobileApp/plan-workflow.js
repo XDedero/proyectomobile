@@ -166,10 +166,10 @@
         activateProject();
     }
 
-    async function openPlan(plan, currentRevision) {
-        plan = await window.planVersions.beforeOpen(plan);
+    async function openPlan(plan, currentRevision, { resumeDraft = false } = {}) {
+        if (!resumeDraft) plan = await window.planVersions.beforeOpen(plan);
         if (!plan || currentRevision !== revision) return false;
-        plan = await window.projectWorkspace.preparePlan(plan);
+        plan = await window.projectWorkspace.preparePlan(plan, { resumeDraft });
         const source = await window.relOffline?.planSource(plan).catch(() => null);
         const response = source || await fetch(plan.svg_url, { credentials: 'same-origin' });
         if (!source && !response.ok) throw new Error('No se pudo cargar la vista del plano. Puede volver a abrirlo desde Planos guardados.');
@@ -189,7 +189,9 @@
         remember(plan.original_plan_id || plan.id);
         setMode('explore');
         activateProject();
-        status.textContent = plan.motors.length ? 'Pulse un motor para seleccionarlo y vuelva a pulsarlo para abrir su ficha.' : 'Plano listo. Puede desplazarse y ampliar el dibujo.';
+        status.textContent = plan.workbook_error || (plan.motors.length
+            ? 'Pulse un motor para seleccionarlo y vuelva a pulsarlo para abrir su ficha.'
+            : 'Plano listo. Puede desplazarse y ampliar el dibujo.');
         errorNoPlanAlert.style.display = 'none';
         return true;
     }
@@ -485,11 +487,11 @@
                 close();
             } else if (remembered === String(id)) remember(null);
         },
-        async open(plan) {
+        async open(plan, options) {
             switchView(viewImportAutoCAD);
             const currentRevision = ++revision;
             setBusy(true);
-            try { return await openPlan(plan, currentRevision); }
+            try { return await openPlan(plan, currentRevision, options); }
             finally { if (currentRevision === revision) setBusy(false); }
         },
     };

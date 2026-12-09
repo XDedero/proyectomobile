@@ -43,8 +43,8 @@ def check_browser(url, directory):
                 }
                 throw new Error('El plano guardado no se conservó automáticamente en el dispositivo.');
             }""")
-            page.evaluate("""async () => {
-                const detail = projectWorkspace.active.plan;
+            page.evaluate("""async url => {
+                const detail = await (await fetch(url)).json();
                 const source = await relOffline.planSource(detail);
                 const sourceRevision = 'verified-pdf-fixture';
                 await relOffline.keepPlan({...detail, project_version:'first', source_revision:sourceRevision}, source);
@@ -54,7 +54,7 @@ def check_browser(url, directory):
                     source_revision:sourceRevision, source_url:detail.source_url.replace('/'+detail.id+'/', '/2147483647/')});
                 if (!reused || reused.size !== source.size) throw new Error('El cambio de XLSX volvió a descargar el PDF.');
                 await relOffline.keepPlan({...detail, source_revision:sourceRevision}, source);
-            }""")
+            }""", plan['detail_url'])
             expect(page.locator('.plan-sector-legend')).to_be_hidden()
             sector = {'id': str(uuid4()), 'name': 'Sala offline', 'shape': 'rectangle', 'color': '#ef4444',
                       'page': 1, 'x': 450, 'y': 300, 'width': 200, 'height': 100, 'rotation': 0}
@@ -63,6 +63,8 @@ def check_browser(url, directory):
             page.wait_for_function('workbookEditor.tiles.size > 0 && !workbookEditor.busy')
             workbook = page.evaluate('workbookEditor.metadata')
             sheet = page.evaluate('workbookEditor.sheet')
+            draft = page.evaluate('projectWorkspace.active.plan')
+            assert draft['is_draft']
             # Wi-Fi can stay "online" while the server is unreachable.
             context.set_offline(True)
             page.evaluate("Object.defineProperty(navigator,'onLine',{configurable:true,get:()=>true})")
@@ -81,50 +83,53 @@ def check_browser(url, directory):
             expect(page.locator('.plan-sector-legend')).to_contain_text('Sala offline')
             page.screenshot(path=str(ROOT / '.test-artifacts/pwa-offline-plan-mobile.png'))
             assert page.evaluate('(async()=> (await relOffline.state()).count)()') == 2
-            # Worker shell, cached identity, complete PDF, and local edits survive reload.
+            # Published PDF and private pending edits survive reload separately.
             page.reload(wait_until='domcontentloaded')
             page.wait_for_function('appState.authReady && appState.user !== null')
-            page.evaluate('async url => pdfWorkflow.open(await (await fetch(url)).json())', plan['detail_url'])
+            assert page.evaluate('''async url => {
+                const response = await fetch(url);
+                return response.headers.get('X-Reloncavi-Offline') === '1' && await pdfWorkflow.open(await response.json());
+            }''', plan['detail_url'])
             expect(page.locator('#pdfViewport canvas').first).to_be_visible()
-            expect(page.locator('.plan-sector-legend')).to_contain_text('Sala offline')
-            page.evaluate('metadata => workbookEditor.open(metadata)', workbook)
-            page.wait_for_function('!workbookEditor.busy && workbookEditor.tiles.size > 0')
-            assert page.evaluate('workbookEditor.cellValue(1,1).value') == 'Cambio sin señal'
-            page.locator('#workbookEditorClose').click()
-            print('PASS: offline launch, PDF rendering, sector legend and durable Excel/sector drafts', flush=True)
+            expect(page.locator('.plan-sector-legend')).to_be_hidden()
+            assert page.evaluate('(async()=> (await relOffline.state()).count)()') == 2
+            assert 'Cambio sin señal' in page.evaluate('relOffline.exportDrafts()')
+            print('PASS: offline launch, published PDF and durable private edits after reload', flush=True)
             context.set_offline(False)
             page.evaluate('relOffline.sync()')
             page.wait_for_function('(async()=> (await relOffline.state()).count === 0)()')
-            remote = page.request.get(url.rstrip('/') + plan['sectors_url']).json()
+            assert page.request.get(url.rstrip('/') + plan['sectors_url']).json()['sectors'] == []
+            remote = page.request.get(url.rstrip('/') + draft['sectors_url']).json()
             assert remote['sectors'][0]['name'] == 'Sala offline'
             cells = page.request.get(url + f"api/pdf/workbooks/{workbook['id']}/cells/", params={'sheet': sheet, 'row': 1, 'col': 1, 'rows': 1, 'cols': 1}).json()
             assert cells['cells'][0]['value'] == 'Cambio sin señal', cells
-            print('PASS: version-checked reconnection writes actual sectors and workbook cells', flush=True)
+            assert not page.evaluate('projectWorkspace.active.plan.is_draft')
+            page.locator('#pwaOpen').click()
+            page.get_by_role('button', name='Continuar edición de', exact=False).click()
+            page.wait_for_function('id => projectWorkspace.active?.plan.id === id', arg=draft['id'])
+            expect(page.locator('.plan-sector-legend')).to_contain_text('Sala offline')
+            page.wait_for_function('!projectWorkspace.active.isBusy()')
+            with page.expect_response(lambda response: response.url.endswith(draft['save_project_url']) and
+                                      response.request.method == 'POST') as published:
+                page.locator('#btnPdfSavePlan').click()
+            assert published.value.ok, published.value.text()
+            page.wait_for_function("(async()=> (await relOffline.state()).rows.length === 0)()")
+            assert page.request.get(url.rstrip('/') + plan['sectors_url']).json()['sectors'][0]['name'] == 'Sala offline'
+            page.wait_for_function("async version => (await relOffline.downloadedPlans())[0]?.version === version",
+                                   arg=published.value.json()['saved_at'])
+            print('PASS: reconnect updates the same draft, recovery opens it, and publication is explicit', flush=True)
             context.set_offline(True)
             page.reload(wait_until='domcontentloaded')
             page.wait_for_function('appState.authReady && appState.user !== null')
             page.evaluate('async url => pdfWorkflow.open(await (await fetch(url)).json())', plan['detail_url'])
-            page.evaluate('metadata => workbookEditor.open(metadata)', workbook)
-            page.wait_for_function('!workbookEditor.busy && workbookEditor.tiles.size > 0')
-            assert page.evaluate('workbookEditor.cellValue(1,1).value') == 'Cambio sin señal'
-            page.locator('#workbookEditorClose').click()
-            print('PASS: acknowledged changes remain available on the next offline launch', flush=True)
-            # Two devices edit the same sector: the local draft must remain recoverable.
-            original = remote['sectors'][0]
-            edited = {**original, 'name': 'Mi borrador'}
-            context.set_offline(True)
-            page.evaluate("""async ({sector,previous}) => {
-                const ctx=projectWorkspace.active;
-                await relOffline.sectorRequest(ctx,{action:'save',sector,previous},()=>fetch(ctx.plan.sectors_url,{method:'POST'}));
-            }""", {'sector': edited, 'previous': original})
+            expect(page.locator('.plan-sector-legend')).to_contain_text('Sala offline')
+            print('PASS: published changes remain available on the next offline launch', flush=True)
             context.set_offline(False)
-            # Abort automatic synchronization while simulating another client.
-            page.wait_for_function('!relOffline.syncing')
-            # Queue again with an intentionally old previous value to verify 409 handling.
+            # Queue an obsolete sector version and confirm that synchronization preserves it for recovery.
             page.evaluate("""async ({sector,previous}) => {
                 const ctx=projectWorkspace.active;
                 await relOffline.sectorRequest(ctx,{action:'save',sector,previous},()=>{throw new TypeError('offline');});
-            }""", {'sector': {**edited, 'name': 'Borrador en conflicto'}, 'previous': original})
+            }""", {'sector': {**remote['sectors'][0], 'name': 'Borrador en conflicto'}, 'previous': None})
             page.evaluate('relOffline.sync()')
             assert page.evaluate('(async()=> (await relOffline.state()).rows.some(row=>Boolean(row.conflict)))()')
             assert 'Borrador en conflicto' in page.evaluate('relOffline.exportDrafts()')
@@ -135,11 +140,12 @@ def check_browser(url, directory):
             row = page.locator('.saved-plan-row').filter(
                 has=page.get_by_role('button', name='Quitar copia de este dispositivo'))
             expect(row).to_be_visible()
+            workbook_url = page.request.get(url.rstrip('/') + plan['detail_url']).json()['workbook']['download_url']
             assert page.evaluate("""async url => {
                 const response = await fetch(url);
                 const bytes = new Uint8Array(await response.arrayBuffer());
                 return response.headers.get('X-Reloncavi-Offline') === '1' && bytes[0] === 80 && bytes[1] === 75;
-            }""", plan['workbook']['download_url'])
+            }""", workbook_url)
             row.get_by_role('button', name='Quitar copia de este dispositivo').click()
             page.get_by_role('button', name='Quitar copia', exact=True).click()
             expect(row).to_have_count(0)
@@ -148,6 +154,8 @@ def check_browser(url, directory):
             assert page.request.get(url.rstrip('/') + plan['detail_url']).ok
             page.locator('#modalSavedPlans .btn-close').click()
             print('PASS: offline PDF and XLSX are discoverable and removing them preserves the server plan', flush=True)
+            page.goto(url)
+            page.wait_for_function('appState.authReady && appState.user !== null')
             page.locator('#userMenuBtn').click()
             page.locator('#menuItemLogout').click()
             expect(page.locator('#loginForm')).to_be_visible()

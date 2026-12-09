@@ -1039,17 +1039,18 @@
                 if (epoch !== this.epoch || !this.visible) return false;
                 this.metadata = result;
                 this.applyPermissions();
-                this.prepareLayout();
                 this.pending.clear();
                 this.offlineDraft.clear();
                 if(result.offline_pending) {
                     const draft=await window.relOffline.draftsFor(result);
                     for(const edit of draft?.body.edits||[]) this.offlineDraft.set(this.cellKey(edit.sheet,edit.row,edit.col),edit);
+                } else {
+                    this.prepareLayout();
+                    this.tiles.clear();
+                    this.inflight.clear();
+                    this.populateSheets();
+                    this.sheetSelect.value = this.sheet;
                 }
-                this.tiles.clear();
-                this.inflight.clear();
-                this.populateSheets();
-                this.sheetSelect.value = this.sheet;
                 const plan = window.projectWorkspace?.active?.plan;
                 const savedForPlan = this.metadata.id === plan?.workbook?.id || this.context === 'button-source';
                 this.setStatus(savedForPlan ? 'Cambios de Excel guardados. Usa «Guardar plano» para almacenarlos en la nube.' : 'Cambios de Excel guardados.', 'success');

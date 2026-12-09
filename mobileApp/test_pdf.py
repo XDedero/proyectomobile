@@ -362,3 +362,41 @@ class PdfModuleTests(TestCase):
         token = client.cookies['csrftoken'].value
         response = client.post(reverse('import_pdf'), {'file': pdf_upload()}, HTTP_X_CSRFTOKEN=token)
         self.assertEqual(response.status_code, 201)
+
+    def test_missing_workbook_leaves_the_plan_readable(self):
+        from django.core.files.storage import default_storage
+
+        data = self.import_plan()
+        plan = PdfPlan.objects.get(pk=data['id'])
+        reference = plan.workbook.__dict__['content']
+        default_storage.delete(reference)
+
+        self.assertEqual(self.client.get(reverse('list_pdf_plans')).status_code, 200)
+        detail = self.client.get(data['detail_url']).json()
+        self.assertIsNone(detail['workbook'])
+        self.assertIn('Excel', detail['workbook_error'])
+        pdf = self.client.get(data['source_url'])
+        self.assertEqual(pdf.status_code, 200)
+        pdf.close()
+        for url in (data['workbook_url'], data['workbook']['metadata_url'], data['workbook']['download_url']):
+            self.assertEqual(self.client.get(url).status_code, 503)
+        plan.refresh_from_db()
+        self.assertEqual(plan.workbook.__dict__['content'], reference)
+
+    def test_offline_excel_replay_checks_the_private_draft_and_version(self):
+        plan = self.import_plan()
+        draft = self.client.post(plan['draft_url'], {}, content_type='application/json').json()['plan']
+        book = draft['workbook']
+        payload = {
+            'revision': book['revision'],
+            'edits': [{'sheet': 'Sin fichas', 'row': 1, 'col': 1, 'value': 'Cambio privado'}],
+            'offline_draft': {'kind': 'pdf', 'id': draft['id'], 'version': draft['draft_version']},
+        }
+        reply = self.client.post(plan['workbook']['save_url'], payload, content_type='application/json')
+        self.assertEqual(reply.status_code, 409)
+        reply = self.client.post(book['save_url'], payload, content_type='application/json')
+        self.assertEqual(reply.status_code, 200, reply.content)
+        payload['revision'] = reply.json()['revision']
+        payload['offline_draft']['version'] = 'anterior'
+        reply = self.client.post(book['save_url'], payload, content_type='application/json')
+        self.assertEqual(reply.status_code, 409)

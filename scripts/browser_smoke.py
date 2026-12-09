@@ -102,7 +102,45 @@ def serve():
     for user, role in ((editor, UserProfile.Role.WORKER), (reader, UserProfile.Role.VIEWER),
                        (admin, UserProfile.Role.ADMINISTRATOR)):
         UserProfile.objects.update_or_create(user=user, defaults={'rut': TEST_RUTS[user.username], 'role': role})
+    seed_legacy_dxf(directory, admin)
     call_command('runserver', f"127.0.0.1:{os.environ['DXF_BROWSER_TEST_PORT']}", use_reloader=False)
+
+
+def seed_legacy_dxf(directory, user):
+    count = int(os.getenv('BROWSER_LEGACY_DXF_COUNT', '0'))
+    if not count:
+        return
+    from django.test import Client
+    from mobileApp.tests import dxf_file, plan_fixture
+
+    client = Client()
+    client.force_login(user)
+    urls = []
+    for index in range(count):
+        response = plan_fixture(client, 'dxf', dxf_file(name=f'Plano anterior {index + 1}.dxf'))
+        assert response.status_code == 200, response.content
+        urls.append(response.json()['detail_url'])
+    (directory / 'legacy-dxf-urls.txt').write_text('\n'.join(urls), encoding='utf-8')
+
+
+def open_test_plan(page, directory, kind, *, fixture_index=0):
+    if kind == 'dxf':
+        # The visible app opens existing CAD plans. Direct DXF upload was removed.
+        page.wait_for_function('appState.user !== null')
+        assert page.locator('#btnGoToImportSection').count() == 0
+        urls = (directory / 'legacy-dxf-urls.txt').read_text(encoding='utf-8').splitlines()
+        return page.evaluate('''async url => {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(await response.text());
+            const plan = await response.json();
+            await planWorkflow.open(plan);
+            return plan;
+        }''', urls[fixture_index])
+    page.locator('#btnGoToPdfSection').click()
+    with page.expect_response('**/api/pdf/plans/import/') as imported:
+        page.locator('#pdfFileInput').set_input_files(directory / 'plano_pdf_configurable.pdf')
+    assert imported.value.ok, imported.value.text()
+    return imported.value.json()
 
 
 def login(page, username='empleado', open_import=True):
@@ -379,10 +417,10 @@ def check_browser(url, directory):
             browser.close()
 
 
-def main():
+def main(*, legacy_dxf_count=0):
     artifacts = ROOT / '.test-artifacts'
     artifacts.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=artifacts, prefix='browser-') as temporary:
+    with tempfile.TemporaryDirectory(dir=artifacts, prefix='browser-', ignore_cleanup_errors=os.name == 'nt') as temporary:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -390,6 +428,7 @@ def main():
         environment.update({
             'DXF_BROWSER_TEST_DIR': temporary, 'DXF_BROWSER_TEST_PORT': str(port),
             'XDG_CACHE_HOME': str(artifacts / 'cache'), 'PYTHONUNBUFFERED': '1',
+            'BROWSER_LEGACY_DXF_COUNT': str(legacy_dxf_count),
         })
         with (artifacts / 'browser-server.log').open('w', encoding='utf-8') as output:
             server = subprocess.Popen(

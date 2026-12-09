@@ -200,24 +200,40 @@ def can_delete_listing(record, user, plan=None):
     return capabilities(user, plan)[permission]
 
 
-def workspace_data(plan, user=None, *, document=None):
+WORKBOOK_UNAVAILABLE = 'El Excel de este plano no está disponible. El dibujo y sus sectores se conservan.'
+
+
+def workspace_data(plan, user=None, *, document=None, summary=False, allow_unavailable=False):
     from .pdf_views import workbook_data
-    if document is None:
-        document = ensure_workbook(plan, user)
-    by_name = {row.name: row for row in document.plan_sheets.all()}
-    rows = [by_name[name] for name in sheet_names(document.content) if name in by_name]
+
+    counts = {item['sheet_name']: item['count']
+              for item in markers(plan).values('sheet_name').annotate(count=Count('pk'))}
+    categories = list(ButtonCategory.objects.values('id', 'name', 'maintenance_required'))
+    try:
+        if document is None and not summary:
+            document = ensure_workbook(plan, user)
+        rows = list(document.plan_sheets.all()) if document else []
+        if document and not summary:
+            by_name = {row.name: row for row in rows}
+            rows = [by_name[name] for name in sheet_names(document.content) if name in by_name]
+    except OSError:
+        if not allow_unavailable:
+            raise
+        return {'workbook': None, 'workbook_mode': '', 'sheet_options': [], 'listings': [], 'listing': None,
+                'button_categories': categories, 'binding_counts': counts, 'workbook_error': WORKBOOK_UNAVAILABLE}
     listing_rows = sorted((row for row in rows if row.is_listing), key=lambda row: (not row.is_primary, row.listing_order, row.pk))
     listings = [{
         'id': row.pk, 'name': row.name, 'sheet': row.name,
         'is_primary': row.is_primary, 'is_protected': row.is_protected, 'can_delete': can_delete_listing(row, user, plan),
     } for row in listing_rows]
     listing = workbook_data(document, sheets=False, sheet_name=listings[0]['name'], context='listing') if listings else None
-    return {'workbook': workbook_data(document, sheets=False), 'workbook_mode': document.plan_mode,
+    return {'workbook': workbook_data(document, sheets=False) if document else None,
+            'workbook_mode': document.plan_mode if document else '',
         'sheet_options': [{'name': row.name, 'is_listing': row.is_listing} for row in rows
                           if not (row.name == EMPTY_SHEET and not row.is_listing and document.plan_mode == 'template')],
-        'button_categories': list(ButtonCategory.objects.values('id', 'name', 'maintenance_required')),
+        'button_categories': categories,
         'listings': listings, 'listing': listing,
-        'binding_counts': {item['sheet_name']: item['count'] for item in markers(plan).values('sheet_name').annotate(count=Count('pk'))}}
+        'binding_counts': counts}
 
 
 def bind(marker, document, name):

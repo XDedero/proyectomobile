@@ -245,11 +245,15 @@
             }
             if (window.planDisplay && !(await window.planDisplay.flush())) return false;
             if(window.relOffline && (await window.relOffline.state()).count) {
-                status('Sincroniza los borradores pendientes antes de guardar el plano en la nube.',true);
-                window.relPWA?.open();return false;
+                await window.relOffline.sync();
+                if ((await window.relOffline.state()).count) {
+                    status('Revisa los borradores pendientes antes de guardar el plano en la nube.',true);
+                    window.relPWA?.open();return false;
+                }
             }
             if (current.applyArea && !(await current.applyArea())) return false;
             const data = await post(current.plan.save_project_url);
+            await window.relOffline?.publishedDraft(current.plan).catch(() => {});
             if (data.plan && active === current) {
                 if (editor?.visible) editor.close(true);
                 Object.assign(current.plan, data.plan);
@@ -453,8 +457,14 @@
     document.addEventListener('pointerdown', showAbsoluteBack, {passive: true});
     document.addEventListener('keydown', showAbsoluteBack);
 
-    async function preparePlan(plan) {
+    async function preparePlan(plan, { resumeDraft = false } = {}) {
         if (!plan) return plan;
+        if (plan.workbook_error) {
+            const permissions = Object.fromEntries(Object.entries(plan.permissions || {}).map(
+                ([action, allowed]) => [action, action === 'can_view' && allowed]));
+            return { ...plan, permissions };
+        }
+        if (resumeDraft && plan.is_draft) return plan;
         // Reopening the current session to refresh an assignment keeps its edits.
         // Every other opening (including reload/local restoration) starts from
         // the published object. Never revive an old server-side working copy.
@@ -583,7 +593,7 @@
             if (currentSaved && !saving && (!active.plan.saved_at || Date.parse(currentSaved.date) >= Date.parse(active.plan.saved_at))) {
                 const current = active;
                 const granted = !current.plan.permissions?.can_assign && currentSaved.permissions?.can_assign;
-                if (currentSaved.permissions) {
+                if (currentSaved.permissions && !current.plan.workbook_error) {
                     current.plan.permissions = {...currentSaved.permissions};
                     if (granted && !current.plan.is_draft) {
                         for (const key of ['can_assign', 'can_save_plan', 'can_save_pdf_plan', 'can_change_plan', 'can_change_pdf_plan']) current.plan.permissions[key] = false;
@@ -594,8 +604,13 @@
                 if (!active.plan._projectDirty && !active.plan._saveRequestError) status(currentSaved.cloud_error || cloudMessages[currentSaved.cloud_status] || cloudMessages.local, currentSaved.cloud_status === 'error');
                 update();
                 if (granted && !current.plan.is_draft && !isBusy() && !window.workbookEditor?.visible) {
-                    const published = await request(current.plan.published_detail_url || current.plan.detail_url);
-                    if (active === current) await openPlan(current.kind, published);
+                    const recovery = await window.relOffline?.state();
+                    const recoveringDraft = recovery?.rows.some(row =>
+                        row.draft?.kind === current.kind && row.draft.publishedId === current.plan.id);
+                    if (!recoveringDraft) {
+                        const published = await request(current.plan.published_detail_url || current.plan.detail_url);
+                        if (active === current && !isBusy()) await openPlan(current.kind, published);
+                    }
                 }
             }
             if (statusOnly || (quiet && !byId('modalSavedPlans').classList.contains('show'))) return;
@@ -871,7 +886,24 @@
     }, 1000);
     async function openPlan(kind, plan, options) {
         if (kind === 'pdf') return window.pdfWorkflow.open(plan, options);
-        return window.planWorkflow.open(plan);
+        return window.planWorkflow.open(plan, options);
+    }
+
+    async function resumeOfflineDraft(draft) {
+        if (isBusy()) throw new Error('Espera a que termine la operación del plano y vuelve a intentar.');
+        if (window.planSectors?.editing) throw new Error('Termina la edición del sector abierto antes de continuar.');
+        if (!(await window.workbookEditor.requestClose())) return false;
+        if (active?.plan.detail_url !== draft.detail && active?.plan._projectDirty &&
+            !(await window.confirmAppAction('Cambiar de plano',
+                'El plano abierto tiene cambios sin publicar. Guarda esos cambios antes de cambiar si quieres publicarlos.',
+                'Continuar edición'))) return false;
+        await window.relOffline.sync();
+        const plan = await request(draft.detail);
+        if (!plan.is_draft || plan.draft_version !== draft.version || !plan.permissions?.can_assign) {
+            throw new Error('El borrador cambió o ya no está disponible. Puedes exportar los cambios desde este dispositivo.');
+        }
+        plan._projectDirty = true;
+        return openPlan(plan.kind, plan, { resumeDraft: true });
     }
 
     byId('btnPlanFullscreenMenu').addEventListener('click', () => setMenu(fullMenu.hidden));
@@ -964,7 +996,7 @@
     document.addEventListener('workbook:saved', dirty);
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan,
+        preparePlan, resumeOfflineDraft,
         activate, deactivate, selection, dirty, update, saveActive, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         reportStatus(message) { status(message); },
         reportError(message) { status(message, true); },

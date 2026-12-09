@@ -1,5 +1,6 @@
 """SQL contains references; lazy files preserve exact bytes and revision checks."""
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -174,6 +175,7 @@ class DriveCacheTests(TestCase):
             source = Path(directory) / 'content'
             source.write_bytes(b'x' * 20)
             storage._cache('gdrive/one/a.pdf', source)
+            os.utime(storage._cache_path('gdrive/one/a.pdf'), (1_700_000_000, 1_700_000_000))
             storage._cache('gdrive/two/b.pdf', source)
             self.assertFalse(storage._cache_path('gdrive/one/a.pdf').exists())
             self.assertTrue(storage._cache_path('gdrive/two/b.pdf').exists())

@@ -8,10 +8,9 @@ sys.path.insert(0,str(ROOT))
 
 def check(url,directory):
     from playwright.sync_api import sync_playwright,expect
-    from scripts.browser_smoke import login
-    from scripts.generate_demo import generate
+    from scripts.browser_smoke import login, open_test_plan
     from scripts.generate_pdf_demo import generate as generate_pdf
-    generate(directory);generate_pdf(directory)
+    generate_pdf(directory)
     with sync_playwright() as playwright:
         browser=playwright.chromium.launch(channel='chrome',headless=True)
         try:
@@ -21,10 +20,7 @@ def check(url,directory):
                     page=context.new_page();errors=[]
                     page.on('pageerror',lambda error:errors.append(str(error)))
                     page.goto(url);expect(page.locator('#loginForm')).to_be_visible();login(page,'admin',open_import=False)
-                    page.locator('#btnGoToPdfSection' if kind=='pdf' else '#btnGoToImportSection').click()
-                    with page.expect_response('**/api/pdf/plans/import/' if kind=='pdf' else '**/api/plans/import/') as imported:
-                        page.locator('#pdfFileInput' if kind=='pdf' else '#autocadFileInput').set_input_files(directory/('plano_pdf_configurable.pdf' if kind=='pdf' else 'motores_demo.dxf'))
-                    original=imported.value.json()
+                    original=open_test_plan(page,directory,kind,fixture_index=int(mobile))
                     page.wait_for_function('projectWorkspace.active?.plan.is_draft && !projectWorkspace.active.isBusy()')
                     sources=page.evaluate('''async () => {
                         const p=projectWorkspace.active.plan, sources=[];

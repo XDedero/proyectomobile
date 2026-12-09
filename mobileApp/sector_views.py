@@ -22,6 +22,9 @@ def plan_sectors(request, kind, plan_id):
         plan = type(plan).objects.select_for_update().get(pk=plan.pk)
         try:
             data = json_body(request)
+            if 'offline_draft' in data:
+                from .plan_drafts import offline_draft_for
+                offline_draft_for(request.user, data['offline_draft'], plan=plan)
             rows = list(plan.sectors)
             action = data.get('action')
             if action == 'save':
@@ -42,5 +45,5 @@ def plan_sectors(request, kind, plan_id):
             plan.sectors = clean_sectors(rows, pages=len(plan.pages) if kind == 'pdf' else 1)
             plan.save(update_fields=['sectors'])
         except (ValidationError, ValueError, TypeError, AttributeError) as exc:
-            return error_response(exc)
+            return error_response(exc, status=409 if getattr(exc, 'code', '') == 'draft_conflict' else 400)
     return JsonResponse({'sectors': plan.sectors, 'can_edit': can_edit_plan(request.user, plan)})

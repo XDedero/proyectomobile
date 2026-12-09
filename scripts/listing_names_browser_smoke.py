@@ -8,11 +8,9 @@ sys.path.insert(0, str(ROOT))
 
 def check_browser(url, directory):
     from playwright.sync_api import expect, sync_playwright
-    from scripts.browser_smoke import login
-    from scripts.generate_demo import generate
+    from scripts.browser_smoke import login, open_test_plan
     from scripts.generate_pdf_demo import generate as generate_pdf
 
-    generate(directory)
     generate_pdf(directory)
     errors = []
     with sync_playwright() as playwright:
@@ -28,11 +26,7 @@ def check_browser(url, directory):
                 page.goto(url)
                 login(page, 'admin', open_import=False)
                 prefix = 'Pdf' if kind == 'pdf' else 'Cad'
-                page.locator('#btnGoToPdfSection' if kind == 'pdf' else '#btnGoToImportSection').click()
-                with page.expect_response('**/api/pdf/plans/import/' if kind == 'pdf' else '**/api/plans/import/') as imported:
-                    page.locator('#pdfFileInput' if kind == 'pdf' else '#autocadFileInput').set_input_files(
-                        directory / ('plano_pdf_configurable.pdf' if kind == 'pdf' else 'motores_demo.dxf'))
-                original = imported.value.json()
+                original = open_test_plan(page, directory, kind)
                 page.wait_for_function('projectWorkspace.active?.plan.is_draft && !projectWorkspace.active.isBusy()')
                 expect(page.get_by_role('button', name='Excel del plano', exact=True)).to_have_count(0)
                 expect(page.locator('#btnCadWorkbook, #btnPdfWorkbook, #fullscreenManageWorkbook')).to_have_count(0)
@@ -130,4 +124,4 @@ def check_browser(url, directory):
 if __name__ == '__main__':
     from scripts import browser_smoke
     browser_smoke.check_browser = check_browser
-    browser_smoke.main()
+    browser_smoke.main(legacy_dxf_count=1)

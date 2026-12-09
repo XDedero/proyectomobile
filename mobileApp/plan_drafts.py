@@ -4,13 +4,37 @@ from copy import copy, deepcopy
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
-from .models import LatestMaintenance, Motor, PdfMarker, Plan, PlanWorkbookSheet, SavedProject, WorkbookDocument
+from .models import LatestMaintenance, Motor, PdfMarker, PdfPlan, Plan, PlanWorkbookSheet, SavedProject, WorkbookDocument
 
 
 def saved_version(plan):
     target = {'cad_plan_id' if isinstance(plan, Plan) else 'pdf_plan_id': plan.pk}
     stamp = SavedProject.objects.filter(**target).values_list('saved_at', flat=True).first()
     return stamp.isoformat() if stamp else ''
+
+
+def offline_draft_for(user, data, *, plan=None, document=None):
+    """Recheck the private target before replaying a persisted device change."""
+    from .authorization import can_edit_plan
+    from .project_service import plan_model
+
+    def conflict():
+        return ValidationError('El borrador cambió o ya no está disponible. El cambio se conserva en el dispositivo.',
+                               code='draft_conflict')
+
+    if not isinstance(data, dict) or type(data.get('id')) is not int or not isinstance(data.get('version'), str):
+        raise conflict()
+    model = plan_model(data.get('kind'))
+    if plan is None:
+        plan = model.objects.select_for_update().filter(pk=data['id']).first()
+    if (not isinstance(plan, model) or plan.pk != data['id'] or not plan.draft_of_id or
+            plan.draft_user_id != user.pk or plan.draft_version != data['version'] or not can_edit_plan(user, plan)):
+        raise conflict()
+    if document is not None and document.pk not in (plan.workbook_id, plan.listing_id):
+        buttons = plan.markers if isinstance(plan, PdfPlan) else plan.motors
+        if not (buttons.filter(workbook=document).exists() or buttons.filter(source_workbook=document).exists()):
+            raise conflict()
+    return plan
 
 
 def copy_document(document, memo):

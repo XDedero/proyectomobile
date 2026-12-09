@@ -350,11 +350,13 @@
         finally { if (currentRevision === revision) updateMarkers(); setBusy(false); }
     }
 
-    async function openPlan(nextPlan, currentRevision, {versionChecked = false} = {}) {
-        if (versionChecked) window.planVersions.remember(nextPlan);
-        else nextPlan = await window.planVersions.beforeOpen(nextPlan);
+    async function openPlan(nextPlan, currentRevision, {versionChecked = false, resumeDraft = false} = {}) {
+        if (!resumeDraft) {
+            if (versionChecked) window.planVersions.remember(nextPlan);
+            else nextPlan = await window.planVersions.beforeOpen(nextPlan);
+        }
         if (!nextPlan) return false;
-        nextPlan = await window.projectWorkspace.preparePlan(nextPlan);
+        nextPlan = await window.projectWorkspace.preparePlan(nextPlan, { resumeDraft });
         if (currentRevision !== revision || !appState.user) return;
         closeAreaControls();
         hideDialog();
@@ -379,7 +381,7 @@
             if (currentRevision !== revision || !loaded) return;
             updateMarkers();
             activateProject();
-            status('Plano listo. Puede recorrer sus páginas y añadir botones.');
+            status(plan.workbook_error || 'Plano listo. Puede recorrer sus páginas y añadir botones.');
             clearError();
             return true;
         } finally { if (currentRevision === revision) setBusy(false); }

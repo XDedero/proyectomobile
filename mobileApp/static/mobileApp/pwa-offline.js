@@ -109,7 +109,11 @@
     const key=url=>`${account.id}|${new URL(url,location.href).href}`;
     const eligible=path=>/^\/api\/(?:plans\/(?:\d+\/(?:drawing\.svg)?)?|pdf\/plans\/(?:\d+\/(?:source\.pdf)?)?|pdf\/workbooks\/(?:\d+\/(?:metadata\/|cells\/|download\/))?|projects\/|projects\/(?:pdf|dxf)\/\d+\/(?:sectors\/|version\/)|buttons\/(?:pdf|dxf)\/\d+\/details\/)$/u.test(path);
     const proxyUnavailable=response=>[502,503,504].includes(response.status)&&!response.headers.has('X-Reloncavi-User');
-    const pending=async()=>account?(await all('outbox')).filter(row=>row.user===account.id):[];
+    async function pending() {
+        if(!account) return [];
+        const rows=await all('outbox');
+        return account ? rows.filter(row=>row.user===account.id) : [];
+    }
     const downloadedFile=(owner,url)=>storage('downloadFiles','readonly',
         store=>store.index('accountUrl').get(owner+'|'+new URL(url,location.href).href));
     async function downloadedPlans() {
@@ -255,8 +259,8 @@
     async function overlay(url,response) {
         if(!account||!response.headers.get('Content-Type')?.includes('json')) return response;
         const rows=await pending();
-        const sectorRows=rows.filter(row=>row.kind==='sector' && (url.pathname===row.url || url.pathname===row.detail));
-        const workbook=rows.find(row=>row.kind==='workbook' && url.pathname===row.metadataUrl);
+        const sectorRows=rows.filter(row=>!row.synced && row.kind==='sector' && (url.pathname===row.url || url.pathname===row.detail));
+        const workbook=rows.find(row=>!row.synced && row.kind==='workbook' && url.pathname===row.metadataUrl);
         if(!sectorRows.length&&!workbook) return response;
         const data=await response.json();
         if(Array.isArray(data.sectors)) {
@@ -297,6 +301,7 @@
             try {
                 const response=await send();
                 if(url.pathname.startsWith('/api/')) {disconnected=proxyUnavailable(response);emit();}
+                if(proxyUnavailable(response)) throw new TypeError('La aplicación está temporalmente sin conexión.');
                 return response;
             } catch(error) {
                 if(error.name!=='AbortError' && !error.status && url.pathname.startsWith('/api/')) {disconnected=true;emit();}
@@ -341,53 +346,65 @@
     async function queue(kind,url,body,extra={}) {
         await ready;
         if(!account) throw new Error('Inicia sesión con conexión antes de guardar cambios sin señal.');
+        const owner=account.id;
+        if(owner!==appState.user?.id) throw new Error('La sesión cambió. Vuelve a abrir el plano con tu cuenta.');
         const identifier=kind==='sector'?(body.sector?.id||body.id):'cells';
-        const entryKey=`${account.id}|${url}|${identifier}`;
-        const old=await get('outbox',entryKey);
-        if(old?.conflict) throw new Error('Hay un conflicto pendiente. Exporta el borrador antes de continuar.');
-        if(old && kind==='sector') body={...body,previous:old.body.previous};
-        if(old && kind==='workbook') {
-            if(old.body.revision!==body.revision) throw new Error('La versión del Excel cambió. Revisa los cambios pendientes.');
-            const cells=new Map([...old.body.edits,...body.edits].map(edit=>[`${edit.sheet}:${edit.row}:${edit.col}`,edit]));
-            body={...body,edits:[...cells.values()]};
-        }
-        await put('outbox',{key:entryKey,user:account.id,kind,url,body,time:old?.time||Date.now(),...extra});
+        const entryKey=`${owner}|${url}|${identifier}`;
+        await updateStores(['meta','outbox'],(tx,abort)=>{
+            const session=tx.objectStore('meta').get('session');
+            session.onsuccess=()=>{
+                if(session.result?.user?.id!==owner) return abort('La sesión cambió antes de guardar el cambio.');
+                const outbox=tx.objectStore('outbox');
+                const previous=outbox.get(entryKey);
+                previous.onsuccess=()=>{
+                    const prior=previous.result;
+                    const old=prior?.synced ? null : prior;
+                    if(old?.conflict) return abort('Hay un conflicto pendiente. Exporta el borrador antes de continuar.');
+                    if(old && kind==='sector') body={...body,previous:old.body.previous};
+                    if(old && kind==='workbook') {
+                        if(old.body.revision!==body.revision) return abort('La versión del Excel cambió. Revisa los cambios pendientes.');
+                        const cells=new Map([...old.body.edits,...body.edits].map(edit=>[`${edit.sheet}:${edit.row}:${edit.col}`,edit]));
+                        body={...body,edits:[...cells.values()]};
+                    }
+                    outbox.put({key:entryKey,user:owner,kind,url,body,time:prior?.time||Date.now(),...extra});
+                };
+            };
+        });
         emit();return body;
     }
     function transportFailure(error) {return error instanceof TypeError||error.name==='NetworkError'||!navigator.onLine||(disconnected&&!error.status);}
     const enqueue=(...args)=>navigator.locks?navigator.locks.request('reloncavi-outbox',()=>queue(...args)):queue(...args);
+    function draftInfo(plan) {
+        return plan?.is_draft ? { id: plan.id, kind: plan.kind, detail: plan.detail_url, publishedId: plan.original_plan_id,
+            name: plan.name, version: plan.draft_version } : null;
+    }
     async function sectorRequest(context,body,send) {
-        if(context.plan.is_draft) {
-            try {return await send();} catch(error) {
-                if(!transportFailure(error)) throw error;
-                throw new Error('Se requiere conexión para editar el plano. No se guardó ninguna copia local de estos cambios.');
-            }
-        }
+        const path=new URL(context.plan.sectors_url,location.href).pathname;
         const rows=await pending();
-        const alreadyQueued=rows.some(row=>row.url===context.plan.sectors_url && row.kind==='sector');
+        const alreadyQueued=rows.some(row=>row.url===path && row.kind==='sector' && !row.synced);
         if(!alreadyQueued) {
             try {return await send();} catch(error) {if(!transportFailure(error)) throw error;}
         }
-        const path=new URL(context.plan.sectors_url,location.href).pathname;
-        await enqueue('sector',path,body,{detail:new URL(context.plan.detail_url,location.href).pathname});
+        await enqueue('sector',path,body,{detail:new URL(context.plan.detail_url,location.href).pathname,
+            draft:draftInfo(context.plan)});
         const sectors=(context.plan.sectors||[]).filter(sector=>sector.id!==(body.sector?.id||body.id));
         if(body.action==='save') sectors.push(body.sector);
         disconnected=true;emit();
         return {sectors,offline_pending:true};
     }
     async function workbookRequest(metadata,body,send) {
-        if(metadata.is_draft) {
-            try {return await send();} catch(error) {
-                if(!transportFailure(error)) throw error;
-                throw new Error('Se requiere conexión para editar este Excel. Sus cambios siguen abiertos; el plano se confirma con Guardar plano.');
-            }
-        }
         const url=metadata.save_url||`/api/pdf/workbooks/${metadata.id}/save/`;
         const rows=await pending();
-        if(!rows.some(row=>row.url===url)) {
+        const related=rows.find(row=>row.url===url);
+        if(!related || related.synced) {
             try {return await send();} catch(error) {if(!transportFailure(error)) throw error;}
         }
-        await enqueue('workbook',url,body,{metadataUrl:metadata.metadata_url||`/api/pdf/workbooks/${metadata.id}/metadata/`});
+        const draft=metadata.is_draft ? draftInfo(window.projectWorkspace?.active?.plan) : null;
+        if(metadata.is_draft && !draft) throw new Error('Abre el plano de este Excel para guardar sus cambios sin conexión.');
+        if(related?.synced && related.resultRevision !== body.revision) {
+            throw new Error('Vuelve a abrir el Excel para continuar desde la versión sincronizada.');
+        }
+        await enqueue('workbook',url,body,{draft,metadataUrl:`/api/pdf/workbooks/${metadata.id}/metadata/`});
         disconnected=true;emit();
         return {...metadata,offline_pending:true};
     }
@@ -438,7 +455,8 @@
     async function sync() {
         if(syncing||!navigator.onLine) return;
         await ready;
-        if(!account||!(await pending()).length) return;
+        const rows=await pending();
+        if(syncing||!account||!rows.some(row=>!row.synced)) return;
         const owner=account.id;
         syncing=true;emit();
         try {
@@ -446,30 +464,41 @@
             if(!session.ok) return;
             const data=await session.json();
             if(!account||data.user?.id!==account.id) throw new Error('Inicia sesión con la misma cuenta para sincronizar los borradores.');
-            for(const row of (await pending()).sort((a,b)=>a.time-b.time)) {
-                if(row.conflict) continue;
+            for(const row of rows.sort((a,b)=>a.time-b.time)) {
+                if(row.conflict||row.synced||row.user!==owner) continue;
                 if(account?.id!==owner) break;
-                const response=await nativeFetch(row.url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner)},body:JSON.stringify(row.body)});
+                const body=row.draft ? {...row.body, offline_draft:row.draft} : row.body;
+                const response=await nativeFetch(row.url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner)},body:JSON.stringify(body)});
                 if(!response.ok) {
                     const result=await response.json().catch(()=>({}));
                     if([400,403,404,409].includes(response.status)) {
-                        row.conflict=result.error||'El contenido cambió o ya no tienes permiso. Conservamos tu borrador.';
-                        await put('outbox',row);continue;
+                        const conflict=result.error||'El contenido cambió o ya no tienes permiso. Conservamos tu borrador.';
+                        await settleOutboxRow(row,{...row,conflict});continue;
                     }
                     throw new Error(result.error||'La sincronización no se completó. El borrador se conserva.');
                 }
                 const result=await response.json();
-                await applyResult(row,result).catch(()=>{unavailable=true;});
+                if(!row.draft) await applyResult(row,result).catch(()=>{unavailable=true;});
                 // Remove only the sent revision, never a newer edit from another tab.
-                const latest=await get('outbox',row.key);
-                if(JSON.stringify(latest?.body)===JSON.stringify(row.body)) await remove('outbox',row.key);
+                await settleOutboxRow(row,row.draft?{...row,synced:true,resultRevision:result.revision}:null);
             }
             disconnected=false;
         } finally {syncing=false;emit();}
     }
+    function settleOutboxRow(sent,replacement) {
+        return updateStores(['outbox'],tx=>{
+            const outbox=tx.objectStore('outbox');
+            const current=outbox.get(sent.key);
+            current.onsuccess=()=>{
+                if(JSON.stringify(current.result?.body)!==JSON.stringify(sent.body)) return;
+                if(replacement) outbox.put(replacement);
+                else outbox.delete(sent.key);
+            };
+        });
+    }
     async function draftsFor(metadata) {
         const url=metadata.save_url||`/api/pdf/workbooks/${metadata.id}/save/`;
-        return (await pending()).find(row=>row.url===url);
+        return (await pending()).find(row=>row.url===url && !row.synced);
     }
     async function checkedDownload(url,owner,{optionalExport=false}={}) {
         const target=new URL(url,location.href);
@@ -517,7 +546,8 @@
         if(!copy || copy.user!==owner) return null;
         // A new workbook revision need not invalidate the immutable PDF bytes.
         const samePdf=plan.kind==='pdf'&&plan.source_revision&&copy.source_revision===plan.source_revision;
-        if(copy.revision!==copyRevision(plan)&&!samePdf) return null;
+        const draftPdf=plan.kind==='pdf'&&plan.is_draft&&copy.plan_id===plan.original_plan_id&&copy.version===plan.draft_version;
+        if(copy.revision!==copyRevision(plan)&&!samePdf&&!draftPdf) return null;
         const file=await get('downloadFiles',copy.key+'|'+new URL(copy.source_url,location.href).href);
         return account?.id===owner ? file?.body : null;
     }
@@ -610,13 +640,20 @@
         async state(){
             await ready;
             const rows=await pending();
-            return {user:account,count:rows.length,rows,syncing,unavailable};
+            return {user:account,count:rows.filter(row=>!row.synced).length,rows,syncing,unavailable};
+        },
+        async publishedDraft(plan) {
+            for(const row of await pending()) {
+                if(row.synced && row.draft?.id===plan.id && row.draft.kind===plan.kind &&
+                    row.draft.version===plan.draft_version) await remove('outbox',row.key);
+            }
+            emit();
         },
         sync:async()=>navigator.locks?navigator.locks.request('reloncavi-outbox',sync):sync(),
         async exportDrafts(){return JSON.stringify({app:'Reloncaví',exported:new Date().toISOString(),changes:await pending()},null,2);},
         async discard(){for(const row of await pending()) await remove('outbox',row.key);emit();},
         async canLogout(){
-            if((await pending()).length){window.relPWA?.open();window.relPWA?.message('Hay cambios pendientes. Sincronízalos o exporta y descarta los borradores antes de cerrar sesión.');return false;}
+            if((await pending()).length){window.relPWA?.open();window.relPWA?.message('Continúa la edición y guarda el plano, o exporta y descarta los borradores antes de cerrar sesión.');return false;}
             return true;
         },
     };

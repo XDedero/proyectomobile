@@ -28,6 +28,12 @@ def error_response(error, status=400):
     return JsonResponse({'error': ' '.join(error.messages) if isinstance(error, ValidationError) else str(error)}, status=status)
 
 
+def unavailable_workbook():
+    from .plan_workbook import WORKBOOK_UNAVAILABLE
+
+    return error_response(WORKBOOK_UNAVAILABLE, status=503)
+
+
 def json_body(request):
     try:
         data = json.loads(request.body)
@@ -127,8 +133,7 @@ def marker_data(marker):
 
 
 def pdf_data(plan, *, detail=True):
-    from .plan_workbook import ensure_workbook
-    document = plan.workbook if plan.workbook_id else ensure_workbook(plan)
+    document = plan.workbook if plan.workbook_id else None
     result = {
         'id': plan.pk, 'name': plan.name, 'size': plan.size, 'date': plan.imported_at.isoformat(),
         'pages': plan.pages, 'page_count': len(plan.pages),
@@ -139,10 +144,10 @@ def pdf_data(plan, *, detail=True):
         'update_url': reverse('update_pdf_plan', args=[plan.pk]),
         'delete_url': reverse('delete_pdf_plan', args=[plan.pk]),
     }
+    from .project_views import project_plan_data
+    result.update(project_plan_data('pdf', plan, document, detail=detail))
     if detail:
         result['markers'] = [marker_data(marker) for marker in plan.markers.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')]
-    from .project_views import project_plan_data
-    result.update(project_plan_data('pdf', plan, document))
     return result
 
 
@@ -377,6 +382,8 @@ def workbook_metadata(request, workbook_id):
     document = get_object_or_404(WorkbookDocument, pk=workbook_id)
     try:
         return JsonResponse(workbook_data(document, user=request.user, sheet_name=request.GET.get('sheet'), context=request.GET.get('context')))
+    except OSError:
+        return unavailable_workbook()
     except ValidationError as exc:
         return error_response(exc)
 
@@ -394,6 +401,8 @@ def workbook_cells(request, workbook_id):
             except (ValueError, TypeError):
                 raise ValidationError('El rango de celdas no es válido.')
         result = read_cells(document.content, request.GET.get('sheet', ''), **numbers)
+    except OSError:
+        return unavailable_workbook()
     except ValidationError as exc:
         return error_response(exc)
     result['revision'] = document.revision
@@ -429,6 +438,9 @@ def workbook_save(request, workbook_id):
         if len(content) > limit:
             return error_response('El Excel modificado supera el tamaño máximo permitido.')
         with transaction.atomic():
+            if 'offline_draft' in data:
+                from .plan_drafts import offline_draft_for
+                offline_draft_for(request.user, data['offline_draft'], document=document)
             changed = WorkbookDocument.objects.filter(pk=workbook_id, revision=revision).update(
                 content=content, revision=revision + 1, updated_by=request.user, updated_at=timezone.now(),
             )
@@ -445,8 +457,10 @@ def workbook_save(request, workbook_id):
             pass
         result = workbook_data(document, user=request.user, sheet_name=data.get('sheet'), context=data.get('context'))
         return JsonResponse(result)
+    except OSError:
+        return unavailable_workbook()
     except ValidationError as exc:
-        return error_response(exc)
+        return error_response(exc, status=409 if getattr(exc, 'code', '') == 'draft_conflict' else 400)
 
 
 @require_GET
@@ -454,8 +468,12 @@ def workbook_save(request, workbook_id):
 def workbook_download(request, workbook_id):
     from .file_content import open_content
     document = get_object_or_404(WorkbookDocument, pk=workbook_id)
+    try:
+        stream = open_content(document.__dict__['content'])
+    except OSError:
+        return unavailable_workbook()
     response = FileResponse(
-        open_content(document.__dict__['content']), as_attachment=True, filename=document.name,
+        stream, as_attachment=True, filename=document.name,
         content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     )
     response['X-Reloncavi-Workbook-Revision'] = str(document.revision)

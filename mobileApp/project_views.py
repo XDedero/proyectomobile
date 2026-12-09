@@ -16,7 +16,7 @@ from openpyxl import load_workbook
 
 from .access import api_permissions, capabilities, can_access_plan, can_edit_plan, can_delete_plan, is_administrator
 from .models import Motor, PdfPlan, Plan, SavedProject, WorkbookDocument
-from .pdf_views import error_response, json_body, pdf_data, uploaded_document, workbook_data
+from .pdf_views import error_response, json_body, pdf_data, unavailable_workbook, uploaded_document, workbook_data
 from .project_service import export_project, import_project, plan_model
 from .workbook_service import positive_integer, formatted_value
 
@@ -31,11 +31,11 @@ def get_plan(kind, plan_id):
 
 def plan_listing(queryset):
     return queryset.select_related('workbook', 'saved_project').defer(
-        'saved_project__content', 'saved_project__cloud_receipt',
+        'saved_project__content', 'saved_project__cloud_receipt', 'workbook__content',
     ).prefetch_related('workbook__plan_sheets')
 
 
-def project_plan_data(kind, plan, document):
+def project_plan_data(kind, plan, document, *, detail=True):
     from .display_settings import clean_display
     from .plan_workbook import workspace_data
     original = plan.draft_of if plan.draft_of_id else plan
@@ -50,6 +50,7 @@ def project_plan_data(kind, plan, document):
         'display_url': reverse('project_display', args=[kind, plan.pk]),
         'kind': kind, 'saved_at': saved.saved_at.isoformat() if saved else None,
         'is_draft': bool(plan.draft_of_id),
+        'draft_version': plan.draft_version if plan.draft_of_id else None,
         'has_pending_changes': plan.draft_dirty,
         'draft_stale': bool(plan.draft_of_id and plan.draft_version != (saved.saved_at.isoformat() if saved else '')),
         'original_plan_id': original.pk,
@@ -70,7 +71,7 @@ def project_plan_data(kind, plan, document):
         'export_project_url': reverse('download_project', args=[kind, plan.pk]),
         'assign_listing_url': reverse('assign_plan_listing', args=[kind, plan.pk]),
         'workbook_url': reverse('plan_workbook', args=[kind, plan.pk]),
-        **workspace_data(plan, document=document),
+        **workspace_data(plan, document=document, summary=not detail, allow_unavailable=True),
     }
 
 
@@ -359,6 +360,7 @@ def save_project(request, kind, plan_id):
     try:
         with transaction.atomic():
             if working:
+                working = get_object_or_404(type(working).objects.select_for_update(), pk=working.pk)
                 from .plan_drafts import publish_draft
                 plan = publish_draft(working, request.user)
             layout_changed = materialize_button_sources(plan, request.user)
@@ -539,13 +541,18 @@ def plan_workbook(request, kind, plan_id):
         return JsonResponse(result)
     except ValidationError as exc:
         return error_response(exc, status=409 if isinstance(exc, WorkbookConflict) else 400)
+    except OSError:
+        return unavailable_workbook()
 
 
 @require_GET
 @api_permissions()
 def workbook_csv(request, workbook_id):
     document = get_object_or_404(WorkbookDocument, pk=workbook_id)
-    workbook = load_workbook(BytesIO(bytes(document.content)), data_only=True)
+    try:
+        workbook = load_workbook(BytesIO(bytes(document.content)), data_only=True)
+    except OSError:
+        return unavailable_workbook()
     try:
         name = request.GET.get('sheet') or workbook.sheetnames[0]
         if name not in workbook.sheetnames:
