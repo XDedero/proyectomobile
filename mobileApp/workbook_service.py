@@ -35,7 +35,7 @@ def positive_integer(value, name, maximum=None):
     return value
 
 
-_COL_TAG_RE = re.compile(rb'<col\b[^>]*>')
+_COL_TAG_RE = re.compile(rb'<(?:[A-Za-z_][\w.-]*:)?col\b[^>]*>')
 _COL_LEVEL_ATTR_RE = re.compile(rb'\s+level=(?:"[^"]*"|\'[^\']*\')')
 
 

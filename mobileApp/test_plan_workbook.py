@@ -699,3 +699,11 @@ class SharedPlanWorkbookTests(TestCase):
             self.assertEqual(reloaded['Hoja1']['B4'].value, 'TAG')
         finally:
             reloaded.close()
+
+        from .plan_workbook import empty_workbook
+        from .xlsx_package import append_sheet
+        merged, merged_name = append_sheet(empty_workbook(), dirty_bytes, 'Hoja1', 'Turbina')
+        merged_meta = workbook_service.document_sheets(merged)
+        self.assertIn(merged_name, [item['name'] for item in merged_meta])
+        merged_grid = workbook_service.read_cells(merged, merged_name, 1, 1, 10, 5)
+        self.assertEqual(next((c['display'] for c in merged_grid['cells'] if c['row'] == 4 and c['col'] == 2), None), 'TAG')
