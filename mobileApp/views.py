@@ -158,11 +158,14 @@ def motor_data(motor):
         'button_color': motor.button_color, 'show_description': motor.show_description,
         'maintenance': schedule_data(motor),
         'maintenance_required': motor.maintenance_required,
+        'has_maintenance_defects': bool(motor.maintenance_defects),
+        'has_unscheduled_maintenance_result': motor.has_unscheduled_maintenance_result,
         'has_area': motor.has_area, 'area_shape': motor.area_shape,
         'button_scale': motor.button_scale,
+        'sector_id': motor.sector_id,
         'area_radius_x': motor.area_radius_x, 'area_radius_y': motor.area_radius_y,
         'details_url': reverse('button_details', args=['dxf', motor.pk]),
-        '_button_creator': motor.button_creator,
+        '_plan_button': True,
         'source_sheet': motor.source_sheet,
         'category_id': motor.category_id,
         'category_name': motor.category.name if motor.category_id else '',
@@ -386,13 +389,18 @@ def delete_cad_marker(request, motor_id):
     return JsonResponse({'deleted': True})
 
 
-def cad_world_position(plan, sx, sy):
+def cad_world_position(plan, sx, sy, *, sector_id=None, current=None):
+    from .sectors import validate_button_sector
+
     if any(type(value) not in (float, int) or not math.isfinite(value) for value in (sx, sy)):
         raise ValidationError('Seleccione coordenadas dentro del plano.')
     root = ElementTree.fromstring(plan.svg)
     vx, vy, vw, vh = map(float, root.attrib['viewBox'].split())
     if not (vx <= sx <= vx + vw and vy <= sy <= vy + vh):
         raise ValidationError('El botón debe estar dentro del plano.')
+    sector_id = validate_button_sector(plan, sector_id, 1, (sx, sy), view_box=(vx, vy, vw, vh))
+    if current is not None and (sx, sy) == (current.svg_x, current.svg_y):
+        return current.x, current.y, sector_id
     transform = root.get('data-wcs-transform')
     if not transform and plan.source:
         # Recover the transform from an older saved DXF. Re-rendering does
@@ -420,33 +428,31 @@ def cad_world_position(plan, sx, sy):
         y = (-b * (sx - e) + a * (sy - f)) / determinant
     else:
         raise ValidationError('El plano archivado no contiene coordenadas CAD compatibles.')
-    return x, y
+    return x, y, sector_id
 
 
 @require_POST
-@api_permissions()
+@api_permissions(allow_add=True)
 def create_cad_marker(request, plan_id):
     from .pdf_views import error_response
     from .dxf_service import MAX_MOTORS
     from .plan_workbook import initialize_button, new_button_options, WorkbookConflict
     from .maintenance import new_schedule
-    plan = get_object_or_404(Plan, pk=plan_id)
     try:
-        data, category, origin, upload = new_button_options(request, plan)
-        sx, sy = data.get('svg_x'), data.get('svg_y')
-        if any(type(value) not in (float, int) or not math.isfinite(value) for value in (sx, sy)):
-            raise ValidationError('Seleccione una ubicación válida dentro del plano.')
-        name = data.get('name', 'Motor')
-        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 255:
-            raise ValidationError('Ingrese un nombre de hasta 255 caracteres.')
-        x, y = cad_world_position(plan, sx, sy)
-        if plan.motors.count() >= MAX_MOTORS:
-            raise ValidationError('El plano supera el límite de 5.000 botones.')
         with transaction.atomic():
+            plan = get_object_or_404(Plan.objects.select_for_update(), pk=plan_id)
+            data, category, origin, upload = new_button_options(request, plan)
+            sx, sy = data.get('svg_x'), data.get('svg_y')
+            name = data.get('name', 'Motor')
+            if not isinstance(name, str) or not name.strip() or len(name.strip()) > 255:
+                raise ValidationError('Ingrese un nombre de hasta 255 caracteres.')
+            x, y, sector_id = cad_world_position(plan, sx, sy, sector_id=data.get('sector_id'))
+            if plan.motors.count() >= MAX_MOTORS:
+                raise ValidationError('El plano supera el límite de 5.000 botones.')
             motor = Motor.objects.create(
                 plan=plan, entity_key=f'manual/{uuid4().hex}', name=name.strip(), category=category,
                 show_description=data.get('show_description', False),
-                button_color=data['button_color'], descriptions=data.get('descriptions'),
+                button_color=data['button_color'], descriptions=data.get('descriptions'), sector_id=sector_id,
                 x=x, y=y, z=0, svg_x=sx, svg_y=sy, svg_bounds=[sx, sy, 0, 0],
                 **new_schedule(data, request.user, category),
             )
@@ -461,18 +467,27 @@ def create_cad_marker(request, plan_id):
 
 @require_POST
 @api_permissions('mobileApp.change_plan')
+@transaction.atomic
 def move_cad_marker(request, motor_id):
     from .pdf_views import json_body, error_response
-    motor = get_object_or_404(Motor.objects.select_related('plan'), pk=motor_id)
+    motor = get_object_or_404(Motor, pk=motor_id)
     try:
         data = json_body(request)
-        sx, sy = data.get('svg_x'), data.get('svg_y')
-        x, y = cad_world_position(motor.plan, sx, sy)
+        plan = Plan.objects.select_for_update().get(pk=motor.plan_id)
+        motor.refresh_from_db(from_queryset=Motor.objects.select_for_update())
+        if 'sector_id' in data:
+            sector_id = data['sector_id'] if data['sector_id'] is not None else ''
+            sx, sy = data.get('svg_x', motor.svg_x), data.get('svg_y', motor.svg_y)
+        else:
+            sector_id = motor.sector_id
+            sx, sy = data.get('svg_x'), data.get('svg_y')
+        x, y, sector_id = cad_world_position(plan, sx, sy, sector_id=sector_id, current=motor)
         dx, dy = sx - motor.svg_x, sy - motor.svg_y
         bounds = motor.svg_bounds or [motor.svg_x, motor.svg_y, 0, 0]
         motor.svg_bounds = [bounds[0] + dx, bounds[1] + dy, bounds[2], bounds[3]]
         motor.x, motor.y, motor.svg_x, motor.svg_y = x, y, sx, sy
-        motor.save(update_fields=['x', 'y', 'svg_x', 'svg_y', 'svg_bounds'])
+        motor.sector_id = sector_id
+        motor.save(update_fields=['x', 'y', 'svg_x', 'svg_y', 'svg_bounds', 'sector_id'])
     except (ValidationError, ValueError, KeyError, ZeroDivisionError, OSError, ElementTree.ParseError) as exc:
         return error_response(exc)
     return JsonResponse({'motor': motor_data(motor)})

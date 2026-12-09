@@ -8,6 +8,7 @@ from . import piece_views
 from . import button_views
 from . import management_views
 from . import maintenance_views
+from . import repair_views
 from . import notification_views
 from . import sector_views
 from . import accounts_views
@@ -34,6 +35,12 @@ urlpatterns = [
     path('administracion/', management_views.management_panel, name='management_panel'),
     path('administracion/notificaciones/', notification_views.compose_announcement, name='compose_announcement'),
     path('notificaciones/', maintenance_views.notifications, name='notifications'),
+    path('notificaciones/arreglos/<uuid:repair_id>/informar/', repair_views.submit_repair, name='submit_repair'),
+    path('notificaciones/arreglos/<uuid:repair_id>/revisar/', repair_views.review_repair, name='review_repair'),
+    path('notificaciones/arreglos/<uuid:repair_id>/declinar/', repair_views.decline_repair, name='decline_repair'),
+    path('notificaciones/arreglos/imagen/<int:photo_id>/', repair_views.repair_image, name='repair_image'),
+    path('desperfectos/historial/', repair_views.repair_history, name='repair_history'),
+    path('desperfectos/historial/<uuid:repair_id>/eliminar/', repair_views.delete_repair_history, name='delete_repair_history'),
     path('notificaciones/<int:notification_id>/eliminar/', notification_views.dismiss_notification, name='dismiss_notification'),
     path('api/notificaciones/dispositivo/', notification_views.push_subscription, name='push_subscription'),
     path('notificaciones/cambios/', maintenance_views.notification_changes, name='notification_changes'),
@@ -91,6 +98,7 @@ urlpatterns = [
     path('api/projects/cloud/<slug:pdf_id>/delete/', project_views.delete_cloud_project, name='delete_cloud_project'),
     path('api/projects/<str:kind>/<int:plan_id>/clear-local/', project_views.clear_local_project, name='clear_local_project'),
     path('api/projects/import/', project_views.upload_project, name='upload_project'),
+    path('api/projects/sync-new/', project_views.sync_new_project, name='sync_new_project'),
     path('api/projects/saved/<int:saved_id>/download/', project_views.download_saved_project, name='download_saved_project'),
     path('api/projects/<str:kind>/<int:plan_id>/save/', project_views.save_project, name='save_project'),
     path('api/projects/<str:kind>/<int:plan_id>/version/', project_views.project_version, name='project_version'),

@@ -1,6 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {coverage,contains,resize,transform}=require('../mobileApp/static/mobileApp/sector-geometry.js');
+const {coverage,contains,containsPoint,sectorAt,simplePolygon,resize,transform}=require('../mobileApp/static/mobileApp/sector-geometry.js');
 const sector={id:'test',name:'Zona',shape:'rectangle',page:1,x:200,y:200,width:200,height:200,rotation:0};
 const button=(x,y=200,radius=20,page=1)=>({x,y,radius,page});
 
@@ -54,4 +54,27 @@ test('side and corner resizing anchor the opposite edge even on rotated shapes',
     assert.equal(locked.width/locked.height,2);
     const crossed=resize(original,'e',{x:-1000,y:-1000});
     assert.ok(crossed.width>=1 && crossed.height>=1);
+});
+test('six-point concave sectors follow their contour, including after rotation',()=>{
+    const points=[[-.5,-.5],[.5,-.5],[.5,0],[0,0],[0,.5],[-.5,.5]];
+    const polygon={...sector,shape:'polygon',points,rotation:37};
+    const at=(u,v,page=1)=>{
+        const [x,y]=transform(polygon,[u,v]);
+        return button(x,y,5,page);
+    };
+    assert.equal(simplePolygon(points),true);
+    assert.equal(simplePolygon([0,2,1,4,3,5].map(index=>points[index])),false);
+    assert.equal(containsPoint(polygon,at(-.25,.25)),true);
+    assert.equal(containsPoint(polygon,at(.25,.25)),false);
+    assert.equal(containsPoint(polygon,at(-.25,.25,2)),false);
+    assert.equal(containsPoint(polygon,at(0,.25)),true);
+    assert.equal(contains(polygon,at(-.25,.25)),true);
+    assert.equal(contains(polygon,at(.25,.25)),false);
+});
+test('an old button inside nested sectors resolves to one sector regardless of drawing order',()=>{
+    const inner={...sector,id:'inner',width:60,height:40};
+    assert.equal(sectorAt([sector,inner],button(200)).id,'inner');
+    assert.equal(sectorAt([inner,sector],button(200)).id,'inner');
+    assert.equal(sectorAt([inner,sector],button(250)).id,sector.id);
+    assert.equal(sectorAt([sector,inner],button(200,200,20,2)),undefined);
 });

@@ -51,10 +51,11 @@
     function card(record, pickerMode = false) {
         const row = document.createElement('article');
         row.className = 'saved-motor-card';
+        row.dataset.pieceId = record.id;
         const title = document.createElement('strong');
         title.textContent = record.name;
         const meta = document.createElement('small');
-        meta.textContent = `${record.category_name || 'Sin categoría'} · ${record.cloud_status === 'synced' ? 'Guardado en la base de datos y almacenado en la nube' : record.cloud_status === 'uploaded' ? 'Almacenado en la nube · Confirmando registro' : 'Guardado en este PC · Subida pendiente'}`;
+        meta.textContent = `${record.category_name || 'Sin categoría'} · ${record.cloud_status === 'synced' ? 'Guardado en la base de datos y almacenado en la nube' : record.cloud_status === 'uploaded' ? 'Almacenado en la nube · Confirmando registro' : 'Guardado en la aplicación · Sincronización pendiente'}`;
         const actions = document.createElement('div');
         actions.className = 'saved-motor-actions';
         const open = document.createElement('button');
@@ -110,29 +111,37 @@
         return row;
     }
 
-    async function refresh(append = false) {
+    async function refresh(append = false, savedPiece = null) {
         const version = ++epoch;
         const list = byId('savedMotorsList');
         const status = byId('savedMotorsStatus');
         const offset = append ? nextOffset || 0 : 0;
-        status.textContent = 'Cargando piezas…';
+        const savedMessage = savedPiece ? `Pieza «${savedPiece.name}» guardada. ` : '';
+        status.textContent = savedMessage + 'Cargando piezas…';
         if (!append) list.replaceChildren();
+        if (savedPiece) list.append(card(savedPiece));
         try {
             const data = await request(`/api/piece-library/?q=${encodeURIComponent(byId('savedMotorsSearch').value)}&offset=${offset}`);
             if (version !== epoch || !appState.user) return;
             canManage = data.can_manage === true;
             byId('btnImportMotorRecord').hidden = !canManage;
-            for (const record of data.pieces) list.append(card(record));
+            if (savedPiece) {
+                list.replaceChildren(card(data.pieces.find(record => record.id === savedPiece.id) || savedPiece));
+            }
+            const visibleIds = new Set([...list.children].map(row => row.dataset.pieceId));
+            for (const record of data.pieces) {
+                if (!visibleIds.has(String(record.id))) list.append(card(record));
+            }
             nextOffset = data.next_offset;
             byId('btnMoreSavedMotors').hidden = nextOffset === null;
-            status.textContent = data.total ? `${data.total} piezas guardadas` : 'Todavía no hay piezas guardadas. Rellene una ficha y use Guardar pieza, o importe una ficha del dispositivo.';
+            status.textContent = savedMessage + (data.total ? `${data.total} piezas guardadas` : 'Todavía no hay piezas guardadas. Rellene una ficha y use Guardar pieza, o importe una ficha del dispositivo.');
             if (data.pending_deletions) status.textContent += ' Eliminando piezas de la nube y la base de datos…';
             if (data.cloud_error) status.textContent += ' '+data.cloud_error;
             clearTimeout(refreshTimer);
             if (data.pending_deletions || data.pieces.some(item=>item.cloud_status !== 'synced')) refreshTimer=setTimeout(()=>{
                 if (view.classList.contains('active') && !window.workbookEditor.visible) refresh();
             },5000);
-        } catch (error) { if (version === epoch) status.textContent = error.message; }
+        } catch (error) { if (version === epoch) status.textContent = savedMessage + error.message; }
     }
 
     async function refreshPicker() {
@@ -172,6 +181,7 @@
 
     async function registerCurrent(editor) {
         if (registerContext || editor.busy || !editor.visible || !editor.canSavePiece) return;
+        if (editor.context === 'piece-import') return saveNewPiece(editor);
         editor.commitAll();
         if (editor.hasUnsavedChanges && !(await editor.save())) return;
         if (!editor.pieceEdit && (editor.pieceRegistration || editor.metadata.motor_registration)?.registered) {
@@ -179,13 +189,46 @@
             return;
         }
         registerContext = { editor, epoch: editor.epoch, id: editor.metadata.id, revision: editor.metadata.revision, sheet: editor.sheet, category:editor.pieceCategoryId, edit:editor.pieceEdit };
-        byId('motorRegisterName').value = editor.pieceDraftName || (editor.context !== 'piece-import' ? target?.name : null) || editor.metadata.name.replace(/\.xlsx$/i, '');
+        byId('motorRegisterName').value = editor.pieceDraftName || target?.name || editor.metadata.name.replace(/\.xlsx$/i, '');
         try { await fillCategories(byId('pieceRegisterCategory'), registerContext.category); }
         catch(error) { registerContext=null; editor.setStatus(error.message,'error'); return; }
         byId('pieceRegisterCategorySection').hidden = !!registerContext.category && !registerContext.edit;
         byId('motorRegisterStatus').textContent = '';
         registerController.show();
         [...document.querySelectorAll('.modal-backdrop')].at(-1)?.classList.add('motor-register-backdrop');
+    }
+
+    async function saveNewPiece(editor) {
+        const name = editor.pieceNameInput.value.trim();
+        if (!name) {
+            editor.setStatus('Indique el nombre de la pieza.', 'error');
+            editor.pieceNameInput.focus();
+            return;
+        }
+        const current = editor.epoch;
+        editor.commitAll();
+        if (editor.hasUnsavedChanges && !(await editor.save())) return;
+        if (editor.epoch !== current || !editor.visible) return;
+        editor.setBusy(true);
+        editor.setStatus('Guardando pieza en el catálogo…');
+        try {
+            const { piece } = await post('/api/piece-library/register/', {
+                workbook_id: editor.metadata.id,
+                revision: editor.metadata.revision,
+                sheet: editor.sheet,
+                name,
+                category_id: editor.pieceCategoryId,
+            });
+            if (editor.epoch === current) {
+                editor.setBusy(false);
+                editor.close(true);
+                showSavedPiece(piece);
+            }
+        } catch (error) {
+            if (editor.epoch === current) editor.setStatus(error.message, 'error');
+        } finally {
+            if (editor.epoch === current) editor.setBusy(false);
+        }
     }
 
     byId('motorRegisterForm').addEventListener('submit', async (event) => {
@@ -232,13 +275,33 @@
     byId('savedMotorsSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => refresh(), 180); });
     byId('savedMotorPickerSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(refreshPicker, 180); });
     byId('btnMoreSavedMotors').addEventListener('click', () => refresh(true));
-    const create = document.createElement('div'); create.className='modal fade'; create.tabIndex=-1;
-    create.innerHTML=`<div class="modal-dialog modal-dialog-centered"><div class="modal-content"><div class="modal-header"><h2 class="modal-title fs-5">Añadir pieza</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button></div><div class="modal-body">
+    const create = document.createElement('div');
+    create.className = 'modal';
+    create.tabIndex = -1;
+    create.setAttribute('aria-labelledby', 'pieceCreateTitle');
+    create.innerHTML = `<div class="modal-dialog modal-dialog-centered"><div class="modal-content"><div class="modal-header"><h2 id="pieceCreateTitle" class="modal-title fs-5">Añadir pieza</h2><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button></div><div class="modal-body">
+      <fieldset id="pieceCreateFields">
       <label class="form-label" for="pieceCreateName">Nombre</label><input id="pieceCreateName" class="form-control mb-2" maxlength="120">
       <label class="form-label" for="pieceCreateCategory">Categoría</label><select id="pieceCreateCategory" class="form-select mb-3"></select>
       <button type="button" id="pieceCreateBlank" class="btn btn-outline-success">Formato predeterminado</button> <button type="button" id="pieceCreateImport" class="btn btn-success">Importar Excel o CSV</button>
+      <p id="pieceCreateFile" class="small text-break mt-3 mb-2" hidden></p>
+      <div id="pieceCreateSheetOptions" class="mb-3" hidden><label class="form-label" for="pieceCreateSheet">Hoja que se guardará</label><select id="pieceCreateSheet" class="form-select"></select></div>
+      <button type="button" id="pieceCreateSave" class="btn btn-success" hidden>Guardar pieza</button>
+      </fieldset>
       <p id="pieceCreateStatus" class="small mt-2" role="status"></p></div></div></div>`;
-    document.body.append(create); const createController = new bootstrap.Modal(create);
+    document.body.append(create);
+    const createController = new bootstrap.Modal(create);
+    const createFields = byId('pieceCreateFields');
+    const createStatus = byId('pieceCreateStatus');
+    const createCategory = byId('pieceCreateCategory');
+    const createSheet = byId('pieceCreateSheet');
+    const createFile = byId('pieceCreateFile');
+    const recordFileInput = byId('motorRecordFileInput');
+    let creation = null;
+    create.addEventListener('hide.bs.modal', event => {
+        if (creation?.busy) event.preventDefault();
+    });
+    create.addEventListener('hidden.bs.modal', () => { creation = null; });
     function categoryControls(select) {
         if (!select) return;
         const box = document.createElement('details');
@@ -280,7 +343,7 @@
             finally { save.disabled = false; }
         };
     }
-    categoryControls(byId('pieceCreateCategory'));
+    categoryControls(createCategory);
     categoryControls(byId('newButtonCategory'));
     async function fillCategories(select, selected) {
         const data = await request('/api/piece-library/categories/');
@@ -288,36 +351,104 @@
         for (const row of data.categories) select.append(new Option(row.name,row.id));
         select.value=selected || '';
     }
-    function draft() {
-        const name=byId('pieceCreateName').value.trim(), category=byId('pieceCreateCategory').value;
+    function pieceDetails() {
+        const name = byId('pieceCreateName').value.trim();
+        const category = createCategory.value;
         if (!name || !category) throw new Error('Indique el nombre y la categoría.');
-        return {name,category};
+        return { name, category };
     }
-    async function openDraft(result, data) {
-        create.addEventListener('hidden.bs.modal', () => window.workbookEditor.open({...result.workbook,context:'piece-import',piece_name:data.name,piece_category_id:data.category}),{once:true});
+
+    async function createTask(message, task, finish) {
+        const current = creation;
+        if (!current || current.busy) return;
+        createFields.disabled = current.busy = true;
+        createStatus.textContent = message;
+        let result;
+        try { result = await task(current); }
+        catch (error) { if (creation === current) createStatus.textContent = error.message; }
+        finally { if (creation === current) createFields.disabled = current.busy = false; }
+        if (result && creation === current) finish?.(result);
+    }
+
+    async function saveImportedPiece(workbook, { name, category }) {
+        if (!createSheet.value) throw new Error('Seleccione la hoja que desea guardar como pieza.');
+        createStatus.textContent = 'Guardando pieza…';
+        return post('/api/piece-library/register/', {
+            workbook_id: workbook.id, revision: workbook.revision,
+            sheet: createSheet.value, name, category_id: category,
+        });
+    }
+
+    function showSavedPiece(piece) {
+        clearTimeout(searchTimer);
+        byId('savedMotorsSearch').value = '';
+        refresh(false, piece);
+        document.dispatchEvent(new CustomEvent('piece-library:changed'));
+    }
+
+    function finishImport({ piece }) {
         createController.hide();
+        showSavedPiece(piece);
     }
-    byId('btnImportMotorRecord').addEventListener('click', async () => {
-        byId('pieceCreateName').value=''; byId('pieceCreateStatus').textContent=''; createController.show();
-        try { await fillCategories(byId('pieceCreateCategory')); } catch(error) {byId('pieceCreateStatus').textContent=error.message;}
+
+    function displayImportedFile(file, sheets = []) {
+        createFile.textContent = file?.name || '';
+        createFile.hidden = !file;
+        byId('pieceCreateSheetOptions').hidden = sheets.length < 2;
+        byId('pieceCreateSave').hidden = !sheets.length;
+        createSheet.replaceChildren(new Option('Seleccione una hoja', ''), ...sheets.map(sheet => new Option(sheet.name, sheet.name)));
+        createSheet.value = sheets.length === 1 ? sheets[0].name : '';
+    }
+
+    byId('btnImportMotorRecord').addEventListener('click', () => {
+        creation = { workbook: null, busy: false };
+        byId('pieceCreateName').value = '';
+        createCategory.replaceChildren();
+        displayImportedFile();
+        createController.show();
+        createTask('Cargando categorías…', async () => {
+            await fillCategories(createCategory);
+            createStatus.textContent = '';
+        });
     });
-    byId('pieceCreateBlank').onclick=async () => {
-        try { const data=draft(); const result=await post('/api/piece-library/import/',{blank:true,category_id:data.category}); await openDraft(result,data); }
-        catch(error) {byId('pieceCreateStatus').textContent=error.message;}
+    byId('pieceCreateBlank').onclick = () => {
+        createTask('Abriendo formato predeterminado…', async () => {
+            const { name, category } = pieceDetails();
+            const { workbook } = await post('/api/piece-library/import/', { blank: true, category_id: category });
+            return { ...workbook, context: 'piece-import', piece_name: name, piece_category_id: category };
+        }, workbook => {
+            createController.hide();
+            window.workbookEditor.open(workbook);
+        });
     };
-    byId('pieceCreateImport').onclick=() => {try {draft();byId('motorRecordFileInput').click();} catch(error) {byId('pieceCreateStatus').textContent=error.message;}};
-    byId('motorRecordFileInput').addEventListener('change', async (event) => {
-        const file = event.target.files[0];
-        event.target.value = '';
+    byId('pieceCreateImport').onclick = () => {
+        try { pieceDetails(); recordFileInput.click(); }
+        catch (error) { createStatus.textContent = error.message; }
+    };
+    byId('pieceCreateSave').onclick = () => {
+        createTask('Guardando pieza…', current => saveImportedPiece(current.workbook, pieceDetails()), finishImport);
+    };
+    recordFileInput.addEventListener('change', () => {
+        const file = recordFileInput.files[0];
+        recordFileInput.value = '';
         if (!file) return;
-        byId('savedMotorsStatus').textContent = 'Abriendo ficha del dispositivo…';
-        try {
+        createTask('Importando ficha…', async current => {
+            const details = pieceDetails();
+            current.workbook = null;
+            displayImportedFile();
             const body = new FormData();
-            const data = draft(); body.append('category_id',data.category);
+            body.append('category_id', details.category);
             body.append('file', await window.workbookFields.normalizeUpload(file));
-            const result = await request('/api/piece-library/import/', { method: 'POST', body });
-            await openDraft(result,data);
-        } catch (error) { byId('savedMotorsStatus').textContent = byId('pieceCreateStatus').textContent = error.message; }
+            if (creation !== current) return;
+            const { workbook } = await request('/api/piece-library/import/', { method: 'POST', body });
+            if (creation !== current) return;
+            const sheets = workbook.sheets.filter(sheet => !['hidden', 'veryHidden'].includes(sheet.state));
+            if (!sheets.length) throw new Error('El archivo debe tener al menos una hoja visible.');
+            current.workbook = workbook;
+            displayImportedFile(file, sheets);
+            if (sheets.length === 1) return saveImportedPiece(workbook, details);
+            createStatus.textContent = '';
+        }, finishImport);
     });
 
     const replacementInput=document.createElement('input'); replacementInput.type='file'; replacementInput.accept='.xlsx,.csv'; replacementInput.hidden=true;
@@ -351,6 +482,10 @@
             replacementInput.click();
         },
         setTarget(value) { target = value; },
-        reset() { epoch++; clearTimeout(refreshTimer); target = null; registerContext = null; replacementContext=null; registerController.hide(); pickerController.hide(); byId('savedMotorsList').replaceChildren(); },
+        reset() {
+            epoch++; clearTimeout(refreshTimer); target = null; registerContext = null; replacementContext = null;
+            creation = null; createFields.disabled = false; createController.hide();
+            registerController.hide(); pickerController.hide(); byId('savedMotorsList').replaceChildren();
+        },
     };
 })();

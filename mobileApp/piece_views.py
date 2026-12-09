@@ -1,6 +1,7 @@
 """Named pieces are selected-sheet snapshots shared through piezas.xlsx."""
 
 from io import BytesIO
+from pathlib import Path
 import re
 from uuid import uuid4
 
@@ -170,6 +171,7 @@ def register_piece(request):
 @require_POST
 @api_permissions()
 def import_piece_document(request):
+    from .button_import import csv_workbook
     from .pdf_views import uploaded_document
     from .motor_service import template_bytes
     from .piece_service import piece_category
@@ -182,7 +184,12 @@ def import_piece_document(request):
         else:
             category = piece_category(data.get('category_id'))
         with transaction.atomic():
-            if upload is not None:
+            if upload is not None and Path(upload.name).suffix.lower() == '.csv':
+                document = WorkbookDocument.objects.create(
+                    name=Path(upload.name).with_suffix('.xlsx').name,
+                    content=csv_workbook(upload), is_motor=True, updated_by=request.user,
+                )
+            elif upload is not None:
                 document = uploaded_document(upload, request.user)
                 document.is_motor = True
                 document.save(update_fields=['is_motor'])
@@ -191,7 +198,7 @@ def import_piece_document(request):
             else:
                 raise ValidationError('Seleccione un Excel o CSV, o un formato predeterminado.')
             result = workbook_data(document, user=request.user)
-            result['piece_category_id'] = str(category.pk)
+            result['piece_category_id'] = str(category.pk) if category else None
     except ValidationError as exc:
         return error_response(exc)
     return JsonResponse({'workbook': result}, status=201)

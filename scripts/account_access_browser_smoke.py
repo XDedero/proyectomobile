@@ -131,6 +131,9 @@ def check_browser(url, directory):
             login(secondary, SECONDARY_RUT)
             secondary.locator('#btnAdminister').click()
             expect(secondary.locator('#newUser')).to_have_count(0)
+            worker_row = secondary.locator('#userRows .management-row', has_text='María Pérez')
+            expect(worker_row).to_be_visible()
+            expect(worker_row.get_by_role('button', name='Editar')).to_have_count(0)
 
             worker = browser.new_page(viewport={'width': 412, 'height': 915}, is_mobile=True, has_touch=True)
             worker.goto(url)

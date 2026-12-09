@@ -654,3 +654,48 @@ class SharedPlanWorkbookTests(TestCase):
             self.assertEqual(workbook['Motor A']['A2'].value, 'Compresor')
         finally:
             workbook.close()
+
+    def test_sheetjs_col_level_attribute_is_sanitized_on_import_and_read(self):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        from openpyxl import Workbook
+        from .button_import import inspect_button_file
+        from . import workbook_service
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = 'Hoja1'
+        sheet['B4'] = 'TAG'
+        raw = BytesIO()
+        book.save(raw)
+        book.close()
+
+        # Inject SheetJS's non-standard `level="0"` attribute onto <col> tags.
+        injected = BytesIO()
+        with ZipFile(BytesIO(raw.getvalue())) as src, ZipFile(injected, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == 'xl/worksheets/sheet1.xml':
+                    if b'<cols>' in data:
+                        data = data.replace(b'<col ', b'<col level="0" ')
+                    else:
+                        data = data.replace(
+                            b'<sheetData>',
+                            b'<cols><col min="1" max="2" width="12" customWidth="1" level="0" outlineLevel="0"/></cols><sheetData>',
+                        )
+                dst.writestr(name, data)
+        dirty_bytes = injected.getvalue()
+
+        meta = workbook_service.document_sheets(dirty_bytes)
+        self.assertEqual([item['name'] for item in meta], ['Hoja1'])
+        grid = workbook_service.read_cells(dirty_bytes, 'Hoja1', 1, 1, 10, 5)
+        self.assertEqual(next((c['display'] for c in grid['cells'] if c['row'] == 4 and c['col'] == 2), None), 'TAG')
+
+        cleaned, selected = inspect_button_file(SimpleUploadedFile('vti.xlsx', dirty_bytes), preview=False)
+        self.assertEqual(selected, 'Hoja1')
+        with ZipFile(BytesIO(cleaned)) as archive:
+            self.assertNotIn(b'level="0"', archive.read('xl/worksheets/sheet1.xml'))
+        reloaded = load_workbook(BytesIO(cleaned))
+        try:
+            self.assertEqual(reloaded['Hoja1']['B4'].value, 'TAG')
+        finally:
+            reloaded.close()

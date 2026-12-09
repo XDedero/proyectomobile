@@ -87,7 +87,7 @@
             const button = (context.plan.markers || context.plan.motors)?.find(item => item.id === selection?.buttonId);
             if (selected !== button && !saving) sizeStatus.textContent = '';
             selected = button;
-            sizeControl.hidden = !button || !context.plan.permissions?.can_assign;
+            sizeControl.hidden = !button?.can_edit || !context.plan.permissions?.can_change_plan;
             sizeSlider.disabled = saving;
             if (button && !saving) {
                 sizeSlider.value = String(Math.round((button.button_scale ?? 1) * 100));

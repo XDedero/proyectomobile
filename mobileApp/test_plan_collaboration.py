@@ -1,14 +1,19 @@
 """Manual publication, private working copies and creator-managed editing."""
 from io import BytesIO
+import json
 import tempfile
+from unittest.mock import patch
+from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from openpyxl import load_workbook
 
-from .models import PdfPlan, Plan, SavedProject, UserProfile
-from .test_pdf import pdf_upload
+from .cloud_projects import CloudUnavailable
+from .models import ButtonCategory, PdfPlan, Plan, ProjectSyncReceipt, SavedProject, UserProfile
+from .test_pdf import excel_upload, pdf_upload
 from .tests import dxf_file, plan_fixture
 
 
@@ -21,9 +26,12 @@ class PlanCollaborationTests(TestCase):
         cls.worker = users.objects.create_user('plan-worker')
         cls.viewer = users.objects.create_user('plan-viewer')
         cls.admin = users.objects.create_superuser('plan-admin')
+        cls.other_admin = users.objects.create_superuser('plan-secondary-admin')
         for user, rut, role in [(cls.owner, '11111111-1', 'worker'), (cls.worker, '22222222-2', 'worker'),
                                 (cls.viewer, '12345678-5', 'viewer'), (cls.admin, '33333333-3', 'administrator')]:
             UserProfile.objects.create(user=user, rut=rut, role=role)
+        UserProfile.objects.filter(user=cls.admin).update(is_primary_administrator=True)
+        UserProfile.objects.create(user=cls.other_admin, rut='44444444-4', role='administrator')
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -160,7 +168,48 @@ class PlanCollaborationTests(TestCase):
         self.assertEqual(PdfPlan.objects.get(pk=original['id']).markers.count(), 0)
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
 
-    def test_only_creator_can_delegate_to_active_workers_and_revoke_access(self):
+    def test_new_offline_project_publishes_one_copy_with_its_changes_after_retry(self):
+        url = reverse('sync_new_project')
+        token = str(uuid4())
+        sector_id = str(uuid4())
+        draft = {
+            'name': 'Plano desde dispositivo',
+            'markers': [{'label': 'Equipo en terreno', 'page': 2, 'x': .5, 'y': .5, 'sector_id': sector_id}],
+            'sectors': [{'id': sector_id, 'name': 'Zona', 'shape': 'rectangle', 'color': '#2563eb',
+                         'page': 2, 'x': 500, 'y': 285, 'width': 100, 'height': 100, 'rotation': 0}],
+        }
+        invalid = self.client.post(url, {'format': 'pdf', 'sync_token': token})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertFalse(ProjectSyncReceipt.objects.filter(token=token).exists())
+        payload = {
+            'format': 'pdf', 'sync_token': token, 'file': pdf_upload(), 'draft': json.dumps(draft),
+            'listing': excel_upload('listado.xlsx'), 'marker_0': excel_upload('ficha.xlsx'),
+        }
+        result = self.client.post(url, payload)
+        self.assertEqual(result.status_code, 200, result.content[:400])
+        retry = self.client.post(url, {'sync_token': token})
+        self.assertEqual(retry.json(), result.json())
+        self.assertEqual(PdfPlan.objects.count(), 1)
+        saved = SavedProject.objects.get(pdf_plan_id=result.json()['plan_id'])
+        plan = saved.pdf_plan
+        self.assertEqual(plan.name, draft['name'])
+        self.assertEqual(plan.sectors, draft['sectors'])
+        self.assertEqual(plan.markers.get().label, draft['markers'][0]['label'])
+        self.assertTrue(plan.markers.get().sheet_name)
+        self.assertTrue(plan.workbook.plan_sheets.filter(is_listing=True).exists())
+
+    def test_retrying_queued_first_save_preserves_the_published_version(self):
+        original = self.original('pdf', saved=False)
+        draft = self.draft(original)
+        token = str(uuid4())
+        result = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
+        self.assertEqual(result.status_code, 200, result.content[:400])
+        retry = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
+        self.assertEqual(retry.json(), {'kind': 'pdf', 'plan_id': original['id']})
+        saved = SavedProject.objects.get(pdf_plan_id=original['id'])
+        self.assertEqual(saved.saved_at.isoformat(), result.json()['saved_at'])
+
+    def test_only_owner_and_primary_admin_can_delegate_and_revoke_access(self):
         for kind in ('pdf', 'dxf'):
             original = self.original(kind)
             self.assertFalse(self.other.get(original['detail_url']).json()['permissions']['can_assign'])
@@ -170,14 +219,104 @@ class PlanCollaborationTests(TestCase):
             self.assertFalse(draft['permissions']['can_manage_plan_permissions'])
             self.assertFalse(draft['permissions']['can_delete_plan'])
             self.assertEqual(self.post(original['permissions_url'], {'user_ids': []}, self.other).status_code, 403)
-            admin = Client(); admin.force_login(self.admin)
+            admin = Client()
+            admin.force_login(self.other_admin)
             self.assertFalse(admin.get(original['detail_url']).json()['permissions']['can_manage_plan_permissions'])
             self.assertEqual(self.post(original['permissions_url'], {'user_ids': []}, admin).status_code, 403)
+            admin.force_login(self.admin)
+            self.assertTrue(admin.get(original['detail_url']).json()['permissions']['can_manage_plan_permissions'])
+            self.assertEqual(self.post(original['permissions_url'], {'grants': [{'user_id': self.worker.pk, 'level': 'full'}]}, admin).status_code, 200)
             for ids in ([self.viewer.pk], [True], [999999]):
                 self.assertEqual(self.grant(original, ids).status_code, 400)
             self.assertEqual(self.grant(original, []).status_code, 200)
             self.assertEqual(self.other.get(draft['detail_url']).status_code, 403)
             self.assertEqual(self.post(draft['save_project_url'], client=self.other).status_code, 403)
+
+    def test_add_only_and_full_permissions_in_both_formats(self):
+        for kind in ('pdf', 'dxf'):
+            with self.subTest(kind=kind):
+                pdf = kind == 'pdf'
+                related, key = ('markers', 'marker') if pdf else ('motors', 'motor')
+                position = {'page': 1, 'x': .3, 'y': .3} if pdf else {'svg_x': 30, 'svg_y': 30}
+                moved = {'x': .5} if pdf else {'svg_x': 40, 'svg_y': 40}
+                original = self.original(kind)
+                first = self.post(original['markers_url'], position).json()[key]
+                sector = {'id': str(uuid4()), 'name': 'Sector original', 'page': 1, 'shape': 'rectangle',
+                          'color': '#22c55e', 'x': 100, 'y': 100, 'width': 50, 'height': 50, 'rotation': 0}
+                self.assertEqual(self.post(original['sectors_url'], {'action': 'save', 'sector': sector}).status_code, 200)
+                self.assertEqual(self.post(original['save_project_url']).status_code, 200)
+                permission_url = original['permissions_url']
+                grants = [{'user_id': self.worker.pk, 'level': 'add'}]
+                self.assertEqual(self.post(permission_url, {'grants': grants}).status_code, 200)
+                draft = self.draft(original, self.other)
+                self.assertTrue(draft['permissions']['can_assign'])
+                self.assertFalse(draft['permissions']['can_edit_sectors'])
+                self.assertFalse(draft['permissions']['can_change_plan'])
+                self.assertFalse(draft['permissions']['can_change_excel'])
+                button = draft[related][-1]
+                self.assertFalse(button['can_edit'])
+                move_url = 'update_url' if pdf else 'move_url'
+                self.assertEqual(self.post(button[move_url], moved, self.other).status_code, 403)
+                self.assertEqual(self.post(button['details_url'], {'name': 'Ajeno'}, self.other).status_code, 403)
+                self.assertEqual(self.post(button['delete_url'], client=self.other).status_code, 403)
+                self.assertEqual(self.post(draft['workbook_url'], {'action': 'template'}, self.other).status_code, 403)
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'save', 'sector': dict(sector, name='Ajeno'),
+                                                                 'previous': sector}, self.other).status_code, 403)
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'delete', 'id': sector['id'],
+                                                                 'previous': sector}, self.other).status_code, 403)
+                added_sector = dict(sector, id=str(uuid4()), name='Sector agregado')
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'save', 'sector': added_sector}, self.other).status_code, 200)
+                self.assertEqual(self.post(draft['markers_url'], position, self.other).status_code, 201)
+                self.assertEqual(self.post(draft['save_project_url'], client=self.other).status_code, 200)
+                published = self.client.get(original['detail_url']).json()
+                self.assertEqual(published['sectors'], [sector, added_sector])
+                self.assertEqual(len(published[related]), len(draft[related]) + 1)
+                owner_button = next(row for row in published[related] if row['id'] == first['id'])
+                self.assertEqual([owner_button[key] for key in position], list(position.values()))
+
+                grants[0]['level'] = 'full'
+                self.assertEqual(self.post(permission_url, {'grants': grants}).status_code, 200)
+                full = self.draft(original, self.other)
+                self.assertTrue(full['permissions']['can_edit_sectors'])
+                self.assertTrue(full['permissions']['can_change_plan'])
+                self.assertFalse(full['permissions']['can_delete_plan'])
+                self.assertTrue(all(row['can_edit'] for row in full[related]))
+                owner_index = next(i for i, row in enumerate(published[related]) if row['id'] == first['id'])
+                owner_copy = full[related][owner_index]
+                self.assertEqual(self.post(owner_copy[move_url], moved, self.other).status_code, 200)
+                self.assertEqual(self.post(owner_copy['details_url'], {'name': 'Editado'}, self.other).status_code, 200)
+                self.assertEqual(self.post(full['sectors_url'], {'action': 'save', 'sector': dict(sector, name='Editado'),
+                                                                'previous': sector}, self.other).status_code, 200)
+                metadata = self.other.get(full['workbook']['metadata_url']).json()
+                self.assertTrue(metadata['can_edit'])
+                sheet = metadata['sheets'][0]['name']
+                self.assertEqual(self.post(metadata['save_url'], {'revision': metadata['revision'],
+                                                                  'edits': [{'sheet': sheet, 'row': 1, 'col': 1,
+                                                                             'value': 'Editado'}]}, self.other).status_code, 200)
+                listing = self.post(full['assign_listing_url'], {'action': 'add'}, self.other)
+                self.assertEqual(listing.status_code, 200)
+                self.assertEqual(self.post(full['assign_listing_url'], {'action': 'delete',
+                                                                       'listing_id': listing.json()['listings'][-1]['id']},
+                                            self.other).status_code, 200)
+                self.assertEqual(self.post(permission_url, {'grants': []}, self.other).status_code, 403)
+                self.assertEqual(self.post(full['save_project_url'], client=self.other).status_code, 200)
+                published = self.client.get(original['detail_url']).json()
+                self.assertIn('Editado', [row['name'] for row in published['sectors']])
+                self.assertEqual(next(row for row in published[related] if row['id'] == first['id'])['label' if pdf else 'name'],
+                                 'Editado')
+
+    def test_reducing_a_grant_prevents_publishing_an_older_full_edit(self):
+        original = self.original('pdf')
+        marker = self.post(original['markers_url'], {'page': 1, 'x': .25, 'y': .5}).json()['marker']
+        self.assertEqual(self.post(original['save_project_url']).status_code, 200)
+        grant = {'user_id': self.worker.pk, 'level': 'full'}
+        self.assertEqual(self.post(original['permissions_url'], {'grants': [grant]}).status_code, 200)
+        draft = self.draft(original, self.other)
+        self.assertEqual(self.post(draft['markers'][0]['update_url'], {'x': .75}, self.other).status_code, 200)
+        grant['level'] = 'add'
+        self.assertEqual(self.post(original['permissions_url'], {'grants': [grant]}).status_code, 200)
+        self.assertEqual(self.post(draft['save_project_url'], client=self.other).status_code, 409)
+        self.assertEqual(PdfPlan.objects.get(pk=original['id']).markers.get(pk=marker['id']).x, .25)
 
     def test_concurrent_private_drafts_cannot_overwrite_a_newer_saved_version(self):
         original = self.original('pdf')
@@ -202,3 +341,57 @@ class PlanCollaborationTests(TestCase):
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
         published = self.other.get(original['detail_url']).json()['markers'][0]
         self.assertEqual((published['id'], published['x']), (marker['id'], .8))
+
+    def test_offline_sync_new_restores_button_details_maintenance_and_retries_after_storage_error(self):
+        category = ButtonCategory.objects.create(name='Bomba offline', maintenance_required=True)
+        url = reverse('sync_new_project')
+        token = str(uuid4())
+        today = timezone.localdate().isoformat()
+        draft = {
+            'name': 'Plano recuperado',
+            'display_settings': {'opacity': 1, 'legend': False, 'hover': True},
+            'markers': [{
+                'page': 1, 'x': .35, 'y': .45, 'label': 'Bomba 1',
+                'category_id': str(category.pk),
+                'button_color': '#248852', 'button_scale': 1.25,
+                'show_description': True,
+                'descriptions': [{'key': 'Marca', 'value': 'Siemens'}],
+                'has_area': True, 'area_shape': 'rectangle', 'area_radius_x': .12, 'area_radius_y': .08,
+                'maintenance': {'last_date': today, 'interval': 30, 'unit': 'days'},
+            }],
+            'sectors': [],
+        }
+        for exc in (OSError('Almacenamiento temporalmente no disponible'), CloudUnavailable('Drive no disponible')):
+            with patch('mobileApp.project_views.persist_project', side_effect=exc):
+                failed = self.client.post(url, {
+                    'format': 'pdf', 'sync_token': token, 'file': pdf_upload(), 'draft': json.dumps(draft),
+                })
+            self.assertEqual(failed.status_code, 503)
+            self.assertFalse(ProjectSyncReceipt.objects.filter(token=token).exists())
+
+        result = self.client.post(url, {
+            'format': 'pdf', 'sync_token': token, 'file': pdf_upload(), 'draft': json.dumps(draft),
+        })
+        self.assertEqual(result.status_code, 200, result.content[:400])
+        plan = PdfPlan.objects.get(pk=result.json()['plan_id'])
+        marker = plan.markers.get()
+        self.assertEqual((marker.label, marker.category_id, marker.button_color, marker.button_scale),
+                         ('Bomba 1', category.pk, '#248852', 1.25))
+        self.assertEqual(marker.descriptions[0]['key'], 'Marca')
+        self.assertEqual((marker.has_area, marker.area_shape, marker.area_radius_x, marker.area_radius_y),
+                         (True, 'rectangle', .12, .08))
+        self.assertIsNotNone(marker.maintenance_key)
+        self.assertTrue(SavedProject.objects.filter(pdf_plan=plan).exists())
+
+    def test_queued_save_returns_503_on_transient_storage_failure_and_allows_subsequent_retry(self):
+        original = self.original('pdf', saved=True)
+        draft = self.draft(original)
+        self.assertEqual(self.post(draft['markers_url'], {'page': 1, 'x': .25, 'y': .35}).status_code, 201)
+        token = str(uuid4())
+        with patch('mobileApp.project_views.persist_project', side_effect=OSError('Fallo temporal')):
+            failed = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
+        self.assertEqual(failed.status_code, 503)
+        self.assertFalse(ProjectSyncReceipt.objects.filter(token=token).exists())
+        recovered = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
+        self.assertEqual(recovered.status_code, 200, recovered.content[:400])
+        self.assertEqual(PdfPlan.objects.get(pk=original['id']).markers.count(), 1)

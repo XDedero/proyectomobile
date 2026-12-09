@@ -2,6 +2,7 @@
 (() => {
     const byId = (id) => document.getElementById(id);
     const maintenanceFields = window.buttonMaintenanceForm;
+    const { buttonUploadAccept, normalizeButtonUpload } = window.workbookFields;
     let epoch = 0, bookTarget = null, assignment = null, listingTarget = null;
     const active = () => window.projectWorkspace?.active;
     function modal(id, title, body) {
@@ -35,6 +36,13 @@
           <button type="button" id="btnButtonMaintenanceOptions" class="btn btn-outline-secondary btn-sm">Mantención</button>
           <button type="button" id="btnCopyPlanButton" class="btn btn-outline-primary btn-sm">Copiar botón</button>
         </div>
+        <div id="buttonSectorOptions" class="mb-3" hidden>
+          <label class="form-label" for="buttonSector">Sector</label>
+          <div class="input-group">
+            <select id="buttonSector" class="form-select"></select>
+            <button type="button" id="btnChangeButtonSector" class="btn btn-outline-success">Cambiar sector</button>
+          </div>
+        </div>
         <div class="border rounded p-2 mb-3">
           <div class="form-check form-switch mb-2">
             <input type="checkbox" class="form-check-input" id="sheetButtonDescriptionEnabled">
@@ -54,9 +62,9 @@
         <div class="excel-choice-actions">
           <button type="button" id="btnAssignBlankSheet" class="btn btn-outline-success">Ficha vacía</button>
           <button type="button" id="btnAssignSavedMotorSheet" class="btn btn-outline-success">Pieza guardada</button>
-          <button type="button" id="btnAssignmentImportWorkbook" class="btn btn-outline-secondary">Importar Excel o CSV</button>
+          <button type="button" id="btnAssignmentImportWorkbook" class="btn btn-outline-secondary">Importar archivo</button>
         </div>
-        <input type="file" id="buttonWorkbookInput" accept=".xlsx,.csv" hidden>
+        <input type="file" id="buttonWorkbookInput" accept="${buttonUploadAccept}" hidden>
         <div id="buttonWorkbookImport" class="border rounded-2 p-2 mt-3" hidden>
           <p id="buttonWorkbookFilename" class="small fw-semibold text-break mb-2"></p>
           <label class="form-label small" for="buttonWorkbookSheet">Hoja del archivo importado</label>
@@ -100,6 +108,10 @@
         <label class="form-label small" for="planPrimaryListingSheet">Hoja del listado original</label>
         <div class="input-group"><select id="planPrimaryListingSheet" class="form-select"></select><button type="button" id="btnChangePrimaryListing" class="btn btn-outline-secondary">Cambiar</button></div>`);
     const newButtonModal = modal('newPlanButton', 'Añadir botón', `
+        <div id="newButtonSectorOptions" class="mb-3" hidden>
+          <label class="form-label" for="newButtonSector">Sector</label>
+          <select id="newButtonSector" class="form-select"></select>
+        </div>
         <div id="newButtonOptions">
         <label class="form-label" for="newButtonCategory">Categoría</label>
         <select id="newButtonCategory" class="form-select mb-3" required></select>
@@ -123,8 +135,8 @@
           <option value="piece">Pieza guardada</option>
         </select>
         <div id="newButtonUploadOptions" class="mb-3" hidden>
-          <label for="newButtonFile" class="form-label">Archivo Excel o CSV</label>
-          <input type="file" id="newButtonFile" class="form-control" accept=".xlsx,.csv">
+          <label for="newButtonFile" class="form-label">Archivo Excel, OpenDocument o CSV</label>
+          <input type="file" id="newButtonFile" class="form-control" accept="${buttonUploadAccept}">
         </div>
         <div id="newButtonSheetOptions" class="mb-3" hidden>
           <label for="newButtonSheet" class="form-label">Hoja del plano</label>
@@ -181,7 +193,9 @@
         const result = await response.json().catch(() => ({}));
         if (!response.ok) {
             if (response.status === 401) window.appAuth?.expire();
-            throw new Error(result.error || 'No se pudo actualizar el Excel del plano.');
+            const error = new Error(result.error || 'No se pudo actualizar el Excel del plano.');
+            error.status = response.status;
+            throw error;
         }
         return result;
     }
@@ -214,13 +228,24 @@
         newButtonMaintenance.setRequired(Boolean(newButton?.copySource?.maintenance_required) || assigned?.dataset.maintenanceRequired === 'true');
     }
 
+    function fillSectors(select, context, selected, choose = false) {
+        const sectors = context.plan.sectors || [];
+        select.replaceChildren(new Option('Sin sector', 'none'), ...sectors.map(sector =>
+            new Option(context.kind === 'pdf' ? `${sector.name} · Página ${sector.page}` : sector.name, sector.id)));
+        if (choose) select.prepend(new Option('Elige un sector o Sin sector', ''));
+        select.value = sectors.some(sector => sector.id === selected) ? selected : (choose ? '' : 'none');
+    }
+
     async function newButtonOptions(copySource = null) {
         if (newButton || !(await window.workbookEditor.requestClose())) return null;
         const context = target();
         if (!context) return null;
+        const sectors = context.plan.sectors || [];
         const selection = new Promise(resolve => { newButton = { context, resolve, result: null, copySource }; });
-        byId('newPlanButtonTitle').textContent = copySource ? 'Mantención de la copia' : 'Añadir botón';
+        byId('newPlanButtonTitle').textContent = copySource ? (sectors.length ? 'Opciones de la copia' : 'Mantención de la copia') : 'Añadir botón';
         byId('newButtonOptions').hidden = Boolean(copySource);
+        byId('newButtonSectorOptions').hidden = !sectors.length;
+        fillSectors(byId('newButtonSector'), context, copySource?.sector_id, !copySource);
         byId('newButtonName').value = '';
         byId('newButtonName').maxLength = context.kind === 'dxf' ? 255 : 120;
         byId('newButtonColor').value = defaultPlanButtonColor;
@@ -239,8 +264,13 @@
         busy(newButtonModal, true);
         try {
             const [data, assignment] = await Promise.all([
-                copySource ? null : load(context),
-                appState.user?.permissions?.can_administer ? request('/api/buttons/maintenance-assignment/') : null,
+                copySource ? null : load(context).catch(error => {
+                    if (window.relOffline?.projectUnavailable(error)) {
+                        return { button_categories: context.plan.button_categories || [], sheet_options: context.plan.sheet_options || [] };
+                    }
+                    throw error;
+                }),
+                appState.user?.permissions?.can_administer ? request('/api/buttons/maintenance-assignment/').catch(() => null) : null,
             ]);
             if (newButton?.context === context) {
                 newButtonAssignment.set(assignment);
@@ -260,6 +290,9 @@
     async function chooseNewButtonSource() {
         const draft = newButton;
         if (!draft || !valid(draft.context)) return;
+        const selection = byId('newButtonSectorOptions').hidden ? undefined : byId('newButtonSector').value;
+        if (selection === '') return message(newButtonModal, 'Elige un sector o selecciona Sin sector.', true);
+        const sector_id = selection === 'none' ? '' : selection;
         let maintenance, assignment;
         try {
             maintenance = newButtonMaintenance.read();
@@ -267,7 +300,7 @@
         }
         catch (error) { message(newButtonModal, error.message, true); return; }
         if (draft.copySource) {
-            draft.result = { origin: 'copy', copy_button_id: draft.copySource.id, maintenance,
+            draft.result = { origin: 'copy', copy_button_id: draft.copySource.id, sector_id, maintenance,
                 maintenance_assignment: assignment };
             await hide(newButtonModal);
             return;
@@ -275,20 +308,21 @@
         const origin = byId('newButtonOrigin').value;
         const file = origin === 'upload' ? byId('newButtonFile').files[0] : undefined;
         if (!byId('newButtonCategory').value) return message(newButtonModal, 'Seleccione una categoría.', true);
-        if (origin === 'upload' && !file) return message(newButtonModal, 'Seleccione un archivo Excel o CSV.', true);
+        if (origin === 'upload' && !file) return message(newButtonModal, 'Seleccione un archivo Excel, OpenDocument o CSV.', true);
         if (origin === 'piece' && !byId('newButtonPiece').value) return message(newButtonModal, 'Seleccione una pieza.', true);
         if (origin === 'sheet' && !byId('newButtonSheet').value) return message(newButtonModal, 'Seleccione una hoja.', true);
         const descriptions = [...byId('newButtonDescriptions').children].map(row => ({key: row.querySelector('input').value.trim(), value: row.querySelector('textarea').value}));
         if (descriptions.some(row => !row.key) || new Set(descriptions.map(row => row.key.toLocaleLowerCase())).size !== descriptions.length) return message(newButtonModal, 'Cada descripción necesita una clave distinta.', true);
         busy(newButtonModal, true);
+        if (file) message(newButtonModal, 'Preparando el archivo…');
         try {
-            const upload = file ? await window.workbookFields.normalizeUpload(file) : undefined;
+            const upload = file ? await normalizeButtonUpload(file) : undefined;
             if (newButton !== draft || !valid(draft.context)) return;
             draft.result = { origin, saved_piece_id:origin === 'piece' ? Number(byId('newButtonPiece').value) : undefined,
                 sheet: origin === 'sheet' ? byId('newButtonSheet').value : undefined,
                 category_id: byId('newButtonCategory').value, show_description: byId('newButtonDescriptionEnabled').checked,
                 button_color: byId('newButtonColor').value, descriptions: descriptions.length ? descriptions : undefined, maintenance,
-                maintenance_assignment: assignment,
+                maintenance_assignment: assignment, sector_id,
                 name: byId('newButtonName').value.trim() || undefined, label: byId('newButtonName').value.trim() || undefined, file: upload };
             await hide(newButtonModal);
         } catch (error) {
@@ -327,6 +361,7 @@
         bookTarget = target();
         if (!bookTarget) return;
         message(bookModal, ''); bookModal.controller.show(); busy(bookModal, true);
+        for (const id of ['btnPlanExcelTemplate', 'btnPlanExcelImport']) byId(id).hidden = !bookTarget.plan.permissions?.can_change_excel;
         try {
             const data = await load(bookTarget);
             byId('planWorkbookName').textContent = data.workbook.name;
@@ -337,7 +372,7 @@
     }
     async function replaceWorkbook(data, file) {
         const context = bookTarget;
-        if (!valid(context)) return;
+        if (!valid(context) || !context.plan.permissions?.can_change_excel) return;
         busy(bookModal, true); message(bookModal, 'Preparando Excel…');
         try {
             const result = await request(context.plan.workbook_url, data, file);
@@ -350,7 +385,7 @@
     }
 
     async function assign(kind, plan, marker) {
-        if (!plan.permissions?.can_assign) return;
+        if (!plan.permissions?.can_change_plan || !marker.can_edit) return;
         if (!(await window.workbookEditor.requestClose())) return;
         assignment = { ...target(), kind, plan, marker };
         if (!valid(assignment)) return;
@@ -360,6 +395,8 @@
         message(sheetModal, ''); sheetModal.controller.show(); busy(sheetModal, true);
         byId('sheetAssignmentName').textContent = marker.label || marker.name || `Botón ${marker.id}`;
         byId('sheetButtonDescriptionEnabled').checked = marker.show_description === true;
+        byId('buttonSectorOptions').hidden = !plan.sectors?.length;
+        if (plan.sectors?.length) fillSectors(byId('buttonSector'), assignment, window.planSectors.sectorForButton(marker));
 
         try {
             const data = await load(assignment);
@@ -403,7 +440,7 @@
         message(sheetModal, 'Leyendo hojas del archivo…');
         byId('buttonWorkbookImport').hidden = true;
         try {
-            const upload = sourceSheet ? file : await window.workbookFields.normalizeUpload(file);
+            const upload = sourceSheet ? file : await normalizeButtonUpload(file);
             if (context !== assignment || !valid(context)) return;
             const data = await request(context.marker.assign_url, { action: 'inspect', source_sheet: sourceSheet }, upload);
             if (context !== assignment || !valid(context)) return;
@@ -411,7 +448,7 @@
             const select = byId('buttonWorkbookSheet');
             select.replaceChildren(...data.sheets.map(name => new Option(name, name)));
             select.value = data.source_sheet;
-            byId('buttonWorkbookFilename').textContent = file.name;
+            if (!sourceSheet) byId('buttonWorkbookFilename').textContent = file.name;
             const preview = byId('buttonWorkbookPreview');
             preview.replaceChildren(...data.rows.map(row => {
                 const line = document.createElement('tr');
@@ -437,7 +474,7 @@
             open.textContent = listing.name + (listing.is_primary ? ' · Original' : listing.is_protected ? ' · Protegido' : '');
             open.onclick = async () => { await hide(listingsModal); await openListings(listing.name); };
             row.append(open);
-            if (context.plan.permissions?.can_assign) {
+            if (context.plan.permissions?.can_change_excel) {
                 const rename = document.createElement('button'); rename.type = 'button'; rename.className = 'btn btn-outline-secondary';
                 rename.textContent = 'Cambiar nombre'; rename.setAttribute('aria-label', `Cambiar nombre de ${listing.name}`);
                 rename.onclick = () => {
@@ -478,6 +515,7 @@
         if (!(await window.workbookEditor.requestClose())) return;
         listingTarget = target(); if (!listingTarget) return;
         const context = listingTarget;
+        if (!context.plan.permissions?.can_change_excel) return;
         byId('planListingRename').hidden = true;
         delete byId('planListingRename').dataset.listingId;
         byId('planListingImport').hidden = true;
@@ -659,6 +697,26 @@
         else window.planWorkflow.editButtonDetails(mode);
     }
     byId('btnButtonNameOptions').onclick = () => editButtonOption('name');
+    byId('btnChangeButtonSector').onclick = async () => {
+        const context = assignment;
+        if (!valid(context) || !context.marker.can_edit || !context.plan.permissions?.can_change_plan) return;
+        const selection = byId('buttonSector').value;
+        const sector_id = selection === 'none' ? '' : selection;
+        if (sector_id === context.marker.sector_id) return;
+        await hide(sheetModal);
+        if (!valid(context)) return;
+        const workspace = active();
+        const placementError = window.planSectors.placementError(sector_id, context.marker);
+        try {
+            if (placementError) {
+                await workspace.setMode('add', {sector_id, reassignButtonId: context.marker.id});
+            } else {
+                await workspace.moveButton(context.marker.id, {sector_id});
+            }
+        } catch (error) {
+            window.projectWorkspace.reportStatus(error.message, true);
+        }
+    };
     byId('btnButtonAppearanceOptions').onclick = () => editButtonOption('appearance');
     byId('btnButtonDetailsOptions').onclick = () => editButtonOption('description');
     byId('btnButtonMaintenanceOptions').onclick = () => editButtonOption('maintenance');
@@ -672,7 +730,7 @@
             `¿Copiar «${name}»${info ? ` (${info})` : ''}? Se copiarán su ficha, descripción y apariencia.`, 'Copiar botón'))) return;
         if (dialog) await hide(dialog);
         if (!valid(context)) return;
-        const options = marker.maintenance_required || appState.user?.permissions?.can_administer
+        const options = context.plan.sectors?.length || marker.maintenance_required || appState.user?.permissions?.can_administer
             ? await newButtonOptions(marker)
             : { origin: 'copy', copy_button_id: marker.id };
         if (options && valid(context)) await active().setMode('add', options);

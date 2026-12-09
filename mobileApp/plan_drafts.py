@@ -6,6 +6,8 @@ from django.db import transaction
 
 from .models import LatestMaintenance, Motor, PdfMarker, PdfPlan, Plan, PlanWorkbookSheet, SavedProject, WorkbookDocument
 
+PERMISSION_CHANGED = 'permission_changed'
+
 
 def saved_version(plan):
     target = {'cad_plan_id' if isinstance(plan, Plan) else 'pdf_plan_id': plan.pk}
@@ -65,6 +67,7 @@ def copy_document(document, memo):
 def copy_markers(source, destination, documents, previous=None):
     from .maintenance import keep_approved_date
     from .maintenance_assignments import eligible_users
+    from .maintenance_defects import notify_defects
     from .maintenance_reports import archive_deleted_button, refresh_button_inboxes
 
     model, related = (Motor, 'motors') if isinstance(source, Plan) else (PdfMarker, 'markers')
@@ -74,7 +77,7 @@ def copy_markers(source, destination, documents, previous=None):
     if publishing:
         targets = targets.select_for_update()
     existing = {marker.pk: marker for marker in targets}
-    maintenance_changes = []
+    maintenance_changes, defect_changes = [], []
     latest = LatestMaintenance.objects.in_bulk({marker.maintenance_key for marker in existing.values()
                                                if marker.maintenance_key}) if publishing else {}
     for marker in getattr(source, related).select_related('workbook', 'source_workbook'):
@@ -93,12 +96,16 @@ def copy_markers(source, destination, documents, previous=None):
                 'maintenance_responsibles', 'maintenance_supervisors',
             )):
                 maintenance_changes.append((target, copy(target)))
+            if publishing and target.maintenance_defects != values['maintenance_defects']:
+                defect_changes.append((target, target.maintenance_defects))
             for key, value in values.items():
                 setattr(target, key, value)
             updated.append(target)
         else:
             target = model(plan=destination, **values)
             created.append(target)
+            if publishing and target.maintenance_defects:
+                defect_changes.append((target, []))
         pairs.append((marker.pk, target))
     model.objects.bulk_create(created, batch_size=200)
     if updated:
@@ -114,6 +121,8 @@ def copy_markers(source, destination, documents, previous=None):
             users = eligible_users()
             for button, before in maintenance_changes:
                 refresh_button_inboxes(button, before, users=users)
+        if defect_changes:
+            notify_defects(defect_changes, source.draft_user)
     getattr(destination, related).exclude(pk__in=retained).delete()
     return result
 
@@ -134,11 +143,15 @@ def validate_maintenance_assignments(draft, original):
 
 @transaction.atomic
 def working_copy(original, user):
+    from .authorization import can_edit_plan
+
     if original.draft_of_id:
         original = original.draft_of
     # Every opening gets a fresh editing session from the published drawing.
     # Never resume a previous session's unsaved buttons, even for the same user.
     original = type(original).objects.select_for_update().get(pk=original.pk)
+    if not can_edit_plan(user, original):
+        raise PermissionError('El permiso de edición de este plano ya no está disponible.')
     excluded = {'id', 'cloud_key', 'cloud_snapshot', 'imported_at', 'workbook', 'listing',
                 'draft_of', 'draft_user', 'draft_version', 'draft_markers', 'draft_dirty'}
     values = {f.attname: deepcopy(getattr(original, f.attname)) for f in original._meta.concrete_fields
@@ -159,6 +172,9 @@ def publish_draft(draft, user):
     original = type(draft).objects.select_for_update().get(pk=draft.draft_of_id)
     if draft.draft_user_id != user.pk or not can_edit_plan(user, original):
         raise ValidationError('El permiso de edición de este plano ya no está disponible.')
+    draft.refresh_from_db(from_queryset=type(draft).objects.select_for_update())
+    if draft.draft_version == PERMISSION_CHANGED:
+        raise ValidationError('Tu permiso sobre este plano cambió. Reabre el plano para trabajar con el permiso actual.', code='draft_conflict')
     if saved_version(original) != draft.draft_version:
         raise ValidationError('Otro usuario guardó una versión más reciente. Reabra el plano antes de guardar; su borrador se conserva.', code='draft_conflict')
     validate_maintenance_assignments(draft, original)

@@ -36,10 +36,11 @@ class ApplicationUserAdmin(UserAdmin):
         return super().has_change_permission(request, obj) and (obj is None or can_edit_user(request.user, obj))
 
     def has_delete_permission(self, request, obj=None):
-        if obj and getattr(getattr(obj, 'app_profile', None), 'cloud_id', None):
+        if not is_primary_administrator(request.user):
             return False
-        return super().has_delete_permission(request, obj) and (
-            obj is None or (obj.pk != request.user.pk and can_edit_user(request.user, obj)))
+        if obj and (obj.pk == request.user.pk or getattr(getattr(obj, 'app_profile', None), 'cloud_id', None)):
+            return False
+        return super().has_delete_permission(request, obj)
 
 
 admin.site.unregister(get_user_model())

@@ -10,6 +10,28 @@
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="{{ product_appearance.company_name }}">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <script>
+        window.appStartupSession = (() => {
+            const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('planos-auth-session') : null;
+            let request = fetch("{% url 'auth_session' %}", { credentials: 'same-origin', cache: 'no-store' });
+            request.catch(() => {});
+            // Discard the early response if the account changes before auth.js takes over.
+            const invalidate = () => { request = null; };
+            const onStorage = event => { if (event.key === 'planos.auth.change') invalidate(); };
+            channel?.addEventListener('message', invalidate);
+            window.addEventListener('storage', onStorage);
+            return {
+                channel,
+                take() {
+                    channel?.removeEventListener('message', invalidate);
+                    window.removeEventListener('storage', onStorage);
+                    const firstRequest = request;
+                    request = null;
+                    return firstRequest;
+                },
+            };
+        })();
+    </script>
     <link rel="manifest" href="{% url 'pwa_manifest' %}">
     <link rel="apple-touch-icon" sizes="180x180" href="{% static 'mobileApp/img/pwa/apple-touch-icon.png' %}?v={{ asset_version }}">
     <link rel="icon" type="image/png" sizes="192x192" href="{% static 'mobileApp/img/pwa/icon-192.png' %}?v={{ asset_version }}">
@@ -172,7 +194,7 @@
                     <div class="card border-0 shadow-sm rounded-4 p-4 text-center">
                         <div class="mb-3">
                             <span class="main-module-heading">
-                                <span class="main-module-logo"><img src="{% static 'mobileApp/img/motor-logo.png' %}" alt=""></span>
+                                <span class="main-module-logo"><img src="{% static 'mobileApp/img/motor-logo-160.png' %}?v={{ asset_version }}" alt=""></span>
                                 <span>planimetría de motores</span>
                             </span>
                         </div>
@@ -185,6 +207,7 @@
                         </div>
                         <button type="button" id="btnSavedPlans" class="btn btn-outline-primary w-100 mt-3">Ver planos guardados</button>
                         <button type="button" id="btnMyPlans" class="btn btn-outline-primary w-100 mt-2" hidden><i class="bi bi-clock-history me-1" aria-hidden="true"></i> Historial de mis planos</button>
+                        <a class="btn btn-outline-primary w-100 mt-2" href="{% url 'repair_history' %}"><i class="bi bi-tools me-1" aria-hidden="true"></i> Historial de desperfectos</a>
                         <button type="button" id="btnSavedMotors" class="btn btn-outline-success w-100 mt-2">Piezas guardadas</button>
                     </div>
 
@@ -257,6 +280,7 @@
                                 <div class="text-muted" style="font-size: 0.74rem;">
                                     Tamaño: <span id="planFileSize">0 KB</span> | Fecha: <span id="planFileDate">Hoy</span>
                                 </div>
+                                <p class="small text-break mb-0 mt-1"><strong>Dueño del plano</strong> · <span id="cadPlanOwner"></span></p>
                             </div>
                         </div>
 
@@ -320,7 +344,7 @@
                         </div>
                     </section>
 
-                    <input type="file" id="excelFileInput" accept=".xlsx" style="display: none;">
+                    <input type="file" id="excelFileInput" style="display: none;">
 
                 </div>
             </div>
@@ -357,6 +381,7 @@
                             <h6 id="pdfPlanName" class="fw-bold mb-0"></h6>
                             <button type="button" id="btnPdfClosePlan" class="btn pdf-close-action"><i class="bi bi-x-lg" aria-hidden="true"></i><span>Cerrar</span></button>
                         </div>
+                        <p class="small text-break mb-3"><strong>Dueño del plano</strong> · <span id="pdfPlanOwner"></span></p>
                         <div class="project-actions mb-2">
                             <div class="plan-primary-actions">
                                 <button type="button" id="btnPdfSavePlan" class="btn btn-primary" hidden><i class="bi bi-floppy" aria-hidden="true"></i> Guardar plano</button>
@@ -494,7 +519,7 @@
             <select id="pdfWorkbookLibrary" class="form-select mb-2"><option value="">Cargando biblioteca…</option></select>
             <button type="button" id="btnPdfAssignLibrary" class="btn btn-outline-success w-100 mb-2">Vincular pieza guardada</button>
             <button type="button" id="btnPdfAssignDevice" class="btn btn-excel w-100 justify-content-center mb-2"><i class="bi bi-folder2-open"></i> Elegir Excel del dispositivo</button>
-            <input type="file" id="pdfExcelFileInput" accept=".xlsx" hidden>
+            <input type="file" id="pdfExcelFileInput" hidden>
             <p class="small text-muted">Las fichas se incluyen al guardar el plano y pueden reutilizarse en otros botones.</p>
             <p id="pdfMarkerDialogStatus" class="small" role="status" aria-live="polite"></p>
             <div class="d-flex flex-wrap gap-2 border-top pt-3">
@@ -505,30 +530,34 @@
     </div>
 
     <!-- Bootstrap 5.3 Bundle JS con Popper -->
-    <script src="{% static 'mobileApp/vendor/bootstrap.bundle.min.js' %}?v={{ asset_version }}"></script>
+    <script src="{% static 'mobileApp/vendor/bootstrap.bundle.min.js' %}?v={{ asset_version }}" defer></script>
 
-    <script src="{% static 'mobileApp/mobile-runtime.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/app-confirm.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/app-state.js' %}?v={{ asset_version }}"></script>
+    <script src="{% static 'mobileApp/mobile-runtime.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/app-confirm.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/app-state.js' %}?v={{ asset_version }}" defer></script>
     {{ product_appearance|json_script:"productAppearance" }}
-    <script src="{% static 'mobileApp/company-appearance.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/pwa-offline.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/auth.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/pwa.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/dxf-viewer.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/workbook-fields.js' %}?v={{ asset_version }}" data-zip-url="{% static 'mobileApp/vendor/jszip.min.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/plan-workflow.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/pdf-viewer.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/workbook-editor.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/pdf-workflow.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/plan-display.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/project-workflow.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/button-maintenance.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/button-details.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/plan-excel.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/sector-geometry.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/plan-sectors.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/piece-library.js' %}?v={{ asset_version }}"></script>
-    <script src="{% static 'mobileApp/plan-versions.js' %}?v={{ asset_version }}"></script>
+    <script src="{% static 'mobileApp/company-appearance.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/pwa-offline.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/auth.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/pwa.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/dxf-viewer.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/workbook-fields.js' %}?v={{ asset_version }}" defer
+        data-zip-url="{% static 'mobileApp/vendor/jszip.min.js' %}?v={{ asset_version }}"
+        data-workbook-worker-url="{% static 'mobileApp/button-workbook-worker.js' %}?v={{ asset_version }}"
+        data-sheetjs-url="{% static 'mobileApp/vendor/xlsx.full.min.js' %}?v=0.20.3"></script>
+    <script src="{% static 'mobileApp/plan-workflow.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/pdf-viewer.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/offline-project-editor.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/workbook-editor.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/pdf-workflow.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/plan-display.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/project-workflow.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/button-maintenance.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/button-details.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/plan-excel.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/sector-geometry.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/plan-sectors.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/piece-library.js' %}?v={{ asset_version }}" defer></script>
+    <script src="{% static 'mobileApp/plan-versions.js' %}?v={{ asset_version }}" defer></script>
 </body>
 </html>

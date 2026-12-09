@@ -3,6 +3,54 @@
    retracing a region never counts its area twice. No bounding-box membership. */
 ((root) => {
     const cross = (a, b, p) => (b[0]-a[0])*(p[1]-a[1]) - (b[1]-a[1])*(p[0]-a[0]);
+    const epsilon = 1e-9;
+    const triangle = [[0, -.5], [.5, .5], [-.5, .5]];
+    const rectangle = [[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]];
+    const edges = points => points.map((p, index) => [p, points[(index + 1) % points.length]]);
+    function onSegment(a, b, p) {
+        return Math.abs(cross(a, b, p)) <= epsilon && p.every((coordinate, i) =>
+            coordinate >= Math.min(a[i], b[i]) - epsilon && coordinate <= Math.max(a[i], b[i]) + epsilon);
+    }
+    function simplePolygon(points) {
+        if (new Set(points.map(point => point.join(','))).size !== points.length || area(points) * 2 <= epsilon) return false;
+        const segments = edges(points);
+        return segments.every(([a, b], index) => {
+            const previous = points[(index + points.length - 1) % points.length];
+            if (onSegment(previous, a, b) || onSegment(a, b, previous)) return false;
+            return segments.slice(index + 2, index === 0 ? -1 : undefined).every(([c, d]) =>
+                !onSegment(a, b, c) && !onSegment(a, b, d) && !onSegment(c, d, a) && !onSegment(c, d, b) &&
+                !(cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0));
+        });
+    }
+    function containsPoint(sector, {page, x, y}) {
+        if (sector.page !== page) return false;
+        const angle = sector.rotation * Math.PI / 180, dx = x - sector.x, dy = y - sector.y;
+        const cosine = Math.cos(angle), sine = Math.sin(angle);
+        const px = (dx * cosine + dy * sine) / sector.width;
+        const py = (-dx * sine + dy * cosine) / sector.height;
+        if (sector.shape === 'circle') return px * px + py * py <= .25 + epsilon;
+        if (sector.shape === 'square' || sector.shape === 'rectangle') {
+            return Math.abs(px) <= .5 + epsilon && Math.abs(py) <= .5 + epsilon;
+        }
+        if (sector.shape === 'brush') {
+            return sector.strokes.some(stroke => stroke.some((a, index) => {
+                if (index && index === stroke.length - 1) return false;
+                const b = stroke[index + 1] || a;
+                const sx = b[0] - a[0], sy = b[1] - a[1], lengthSquared = sx * sx + sy * sy;
+                const fraction = lengthSquared ? ((px - a[0]) * sx + (py - a[1]) * sy) / lengthSquared : 0;
+                const t = Math.max(0, Math.min(1, fraction));
+                return Math.hypot(px - a[0] - t * sx, py - a[1] - t * sy) <= sector.brush_size / 2 + epsilon;
+            }));
+        }
+        let inside = false;
+        for (const [a, b] of edges(sector.shape === 'polygon' ? sector.points : triangle)) {
+            if (onSegment(a, b, [px, py])) return true;
+            if ((a[1] > py) !== (b[1] > py) && px < a[0] + (py - a[1]) * (b[0] - a[0]) / (b[1] - a[1])) {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
     function area(polygon) {
         return Math.abs(polygon.reduce((sum, p, i) => {
             const q = polygon[(i+1)%polygon.length]; return sum + p[0]*q[1]-q[0]*p[1];
@@ -32,8 +80,10 @@
     }
     function polygons(sector) {
         if (sector.shape !== 'brush') {
-            const points = sector.shape === 'circle' ? ellipse(0,0,.5,.5) : sector.shape === 'triangle'
-                ? [[0,-.5],[.5,.5],[-.5,.5]] : [[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]];
+            let points = rectangle;
+            if (sector.shape === 'circle') points = ellipse(0,0,.5,.5);
+            else if (sector.shape === 'polygon') points = sector.points;
+            else if (sector.shape === 'triangle') points = triangle;
             return [points.map(p => transform(sector,p))];
         }
         const result = [], radius = sector.brush_size/2;
@@ -122,7 +172,23 @@
         const cx=sx?anchorX+sx*width/2:0,cy=sy?anchorY+sy*height/2:0;
         return {...sector,width,height,x:sector.x+cx*c-cy*s,y:sector.y+cx*s+cy*c};
     }
-    const api={coverage, contains:(sector,button)=>coverage(sector,button)>.5+1e-8, polygons, transform, resize};
+    function sectorAt(sectors, point) {
+        let closest, smallest = Infinity;
+        for (const sector of sectors) {
+            if (sector.page !== point.page) continue;
+            const surface = sector.width * sector.height * (
+                sector.shape === 'polygon' ? area(sector.points) :
+                sector.shape === 'circle' ? Math.PI / 4 : sector.shape === 'triangle' ? .5 : 1);
+            if (surface > smallest || (surface === smallest && sector.id >= closest.id)) continue;
+            if (containsPoint(sector, point)) {
+                closest = sector;
+                smallest = surface;
+            }
+        }
+        return closest;
+    }
+    const api={coverage, contains:(sector,button)=>coverage(sector,button)>.5+1e-8,
+        containsPoint, sectorAt, simplePolygon, polygons, transform, resize};
     if(typeof module!=='undefined') module.exports=api;
     else root.SectorGeometry=api;
 })(typeof window!=='undefined'?window:globalThis);

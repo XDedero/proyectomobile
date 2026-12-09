@@ -25,12 +25,10 @@ def serve():
     from django.contrib.auth import get_user_model
     from mobileApp.models import ButtonCategory, UserProfile
     ButtonCategory.objects.filter(name='Motores').update(maintenance_required=False)
-    from scripts.browser_smoke import TEST_RUTS, seed_legacy_dxf
     admin = get_user_model().objects.create_superuser('admin', password='PruebaDXF!')
-    UserProfile.objects.create(user=admin, rut=TEST_RUTS['admin'], role=UserProfile.Role.ADMINISTRATOR)
+    UserProfile.objects.create(user=admin, rut='22222222-2', role='administrator')
     worker = get_user_model().objects.create_user('worker', password='PruebaDXF!')
     UserProfile.objects.create(user=worker, rut='11111111-1', role='worker')
-    seed_legacy_dxf(directory, admin)
     call_command('runserver', '127.0.0.1:' + os.environ['PLAN_BROWSER_PORT'], use_reloader=False)
 
 
@@ -84,9 +82,10 @@ def check_absolute_navigation(page, context, kind, mobile):
 
 def check(url, directory):
     from playwright.sync_api import sync_playwright, expect
-    from scripts.browser_smoke import TEST_RUTS, login, open_test_plan
+    from scripts.browser_smoke import login
+    from scripts.generate_demo import generate
     from scripts.generate_pdf_demo import generate as generate_pdf
-    generate_pdf(directory)
+    generate(directory); generate_pdf(directory)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='chrome', headless=True)
         try:
@@ -99,7 +98,12 @@ def check(url, directory):
                 page.on('request', lambda request: publications.append(request.url) if request.method == 'POST' and request.url.endswith('/save/') else None)
                 page.goto(url); login(page, 'admin', open_import=False)
                 for kind in ('pdf', 'dxf'):
-                    original = open_test_plan(page, directory, kind, fixture_index=int(mobile))
+                    page.locator('#btnGoToPdfSection' if kind == 'pdf' else '#btnGoToImportSection').click()
+                    path = '**/api/pdf/plans/import/' if kind == 'pdf' else '**/api/plans/import/'
+                    with page.expect_response(path) as imported:
+                        page.locator('#pdfFileInput' if kind == 'pdf' else '#autocadFileInput').set_input_files(
+                            directory / ('plano_pdf_configurable.pdf' if kind == 'pdf' else 'motores_demo.dxf'))
+                    original = imported.value.json()
                     page.wait_for_function('(kind) => projectWorkspace.active?.kind === kind && projectWorkspace.active.plan.is_draft && !projectWorkspace.active.isBusy()', arg=kind)
                     prefix = 'Pdf' if kind == 'pdf' else 'Cad'
                     page.locator(f'#btn{prefix}Fullscreen').click()
@@ -150,15 +154,15 @@ def check(url, directory):
                     expect(page.locator('#fullscreenSavePlan')).to_be_visible()
                     page.locator('#btnPlanFullscreenMenu').click()
                     page.locator('#fullscreenPermissions').click()
-                    permission = page.locator('.plan-permission-users label', has_text='worker').locator('input')
-                    expect(permission).to_be_visible(); permission.check()
+                    permission = page.locator('.plan-permission-users label', has_text='worker').locator('select')
+                    expect(permission).to_be_visible(); permission.select_option('add')
                     page.locator('[data-permission-save]').click()
                     expect(page.locator('.plan-permissions-dialog')).not_to_be_visible()
                     page.locator('#btnExitPlanFullscreen').click()
                     other_context = browser.new_context()
                     other = other_context.new_page(); other.goto(url)
                     expect(other.locator('#loginForm')).to_be_visible()
-                    login(other, TEST_RUTS['empleado'], open_import=False)
+                    login(other, 'worker', open_import=False)
                     other.wait_for_function('appState.user?.username === "worker"')
                     result = other.request.get(url + original['detail_url'].lstrip('/'))
                     assert result.status == 200 and result.json()['permissions']['can_assign']
@@ -178,11 +182,10 @@ def check(url, directory):
 def main():
     artifacts = ROOT / '.test-artifacts'
     artifacts.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=artifacts, prefix='plan-collaboration-', ignore_cleanup_errors=os.name == 'nt') as temporary:
+    with tempfile.TemporaryDirectory(dir=artifacts, prefix='plan-collaboration-') as temporary:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
-        environment = {**os.environ, 'PLAN_BROWSER_DIR': temporary, 'PLAN_BROWSER_PORT': str(port),
-                       'PYTHONUNBUFFERED': '1', 'BROWSER_LEGACY_DXF_COUNT': '2'}
+        environment = {**os.environ, 'PLAN_BROWSER_DIR': temporary, 'PLAN_BROWSER_PORT': str(port), 'PYTHONUNBUFFERED': '1'}
         with (artifacts / 'plan-collaboration-browser.log').open('w', encoding='utf-8') as output:
             server = subprocess.Popen([sys.executable, __file__, '--serve'], cwd=ROOT, env=environment,
                 stdout=output, stderr=subprocess.STDOUT,

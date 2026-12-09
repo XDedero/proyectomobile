@@ -1,8 +1,13 @@
 from datetime import timedelta
+from io import StringIO
+import json
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.db import connection
+from django.db.migrations.recorder import MigrationRecorder
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -10,7 +15,7 @@ from requests import Response
 
 from .device_push import _queue_pending_notifications, deliver_push_notifications, public_key
 from .maintenance_alerts import generate_alerts
-from .models import DevicePushDelivery, DevicePushSubscription, MaintenanceNotification, PdfMarker, PdfPlan
+from .models import AppUpdateRelease, DevicePushDelivery, DevicePushSubscription, MaintenanceNotification, PdfMarker, PdfPlan
 
 
 @override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
@@ -40,6 +45,33 @@ class DeviceNotificationTests(TestCase):
 
     def announce(self, **recipients):
         return self.client.post(self.compose, {'title': 'Corte eléctrico', 'message': 'Aviso de prueba', **recipients})
+
+    def test_deploy_announces_code_and_schema_changes_to_all_active_users_once(self):
+        self.assertEqual(self.enable(self.worker_client).status_code, 204)
+        notices = MaintenanceNotification.objects.filter(kind=MaintenanceNotification.Kind.UPDATE)
+        with patch('mobileApp.app_updates.code_fingerprint', return_value='first version') as code:
+            call_command('publish_app_update', stdout=StringIO())
+            call_command('publish_app_update', stdout=StringIO())
+            self.assertSetEqual(set(notices.values_list('recipient_id', flat=True)), {
+                self.admin.pk, self.worker.pk, self.viewer.pk,
+            })
+            self.assertEqual(notices.count(), 3)
+            self.assertContains(self.worker_client.get(self.inbox), 'Nueva actualización disponible')
+            self.assertContains(self.worker_client.get(self.inbox), 'href="/?actualizar=1"')
+            with patch('mobileApp.device_push.webpush') as push:
+                deliver_push_notifications()
+                deliver_push_notifications()
+                push.assert_called_once()
+                self.assertEqual(json.loads(push.call_args.kwargs['data'])['type'], 'app-update')
+
+            code.return_value = 'next version'
+            call_command('publish_app_update', stdout=StringIO())
+            self.assertEqual(notices.count(), 6)
+            MigrationRecorder(connection).record_applied('mobileApp', 'test_schema_release')
+            call_command('publish_app_update', stdout=StringIO())
+            call_command('publish_app_update', stdout=StringIO())
+            self.assertEqual(notices.count(), 9)
+            self.assertEqual(AppUpdateRelease.objects.count(), 3)
 
     def test_announcements_are_admin_only_and_selectable_or_broadcast(self):
         self.assertContains(self.client.get(reverse('management_panel')), self.compose)

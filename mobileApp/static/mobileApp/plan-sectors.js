@@ -18,14 +18,14 @@
         document.body.append(node); return {node,modal:new bootstrap.Modal(node)};
     }
     const list=dialog('planSectorsModal','Sectores del plano',`
-      <p class="small text-muted">Un botón pertenece al sector cuando más del 50 % de su superficie queda dentro. Puede pertenecer a varios sectores superpuestos.</p>
+      <p class="small text-muted">Cada botón aparece en un solo sector. Para los botones antiguos sin una elección guardada, se usa el sector más pequeño que contiene su posición.</p>
       <div class="d-flex gap-2 mb-3"><button id="btnCreatePlanSector" class="btn btn-primary" type="button">Crear sector</button><button id="btnSectorBack" class="btn btn-outline-secondary" type="button" hidden>Todos los sectores</button></div>
       <div id="planSectorRows" class="sector-list"></div><div id="planSectorMembers" hidden></div>`);
     const settings=dialog('planSectorSettings','Crear sector',`
       <label class="form-label" for="sectorName">Nombre del sector</label>
       <input id="sectorName" class="form-control mb-3" maxlength="120" required>
       <label class="form-label" for="sectorShape">Forma</label>
-      <select id="sectorShape" class="form-select mb-3"><option value="brush">Pincel libre</option><option value="circle">Circular</option><option value="square">Cuadrada</option><option value="rectangle">Rectangular</option><option value="triangle">Triangular</option></select>
+      <select id="sectorShape" class="form-select mb-3"><option value="brush">Pincel libre</option><option value="polygon">Polígono de seis puntos</option><option value="circle">Circular</option><option value="square">Cuadrada</option><option value="rectangle">Rectangular</option><option value="triangle">Triangular</option></select>
       <label class="form-label" for="sectorColor">Color del sector</label>
       <div class="d-flex gap-2 align-items-center mb-3"><input type="color" id="sectorColor" class="form-control form-control-color" value="#22c55e"><div id="sectorPalette" class="sector-palette"></div></div>
       <p class="small text-muted">Después podrás dibujar, mover, girar y cambiar el tamaño directamente sobre el plano.</p>
@@ -40,12 +40,13 @@
     dock.innerHTML=`<div class="d-flex flex-wrap align-items-center gap-2"><strong id="sectorEditingName" class="text-break me-auto"></strong>
       <button id="btnSectorSave" type="button" class="btn btn-success btn-sm">Guardar sector</button><button id="btnSectorCancel" type="button" class="btn btn-outline-secondary btn-sm">Cancelar</button></div>
       <div id="sectorFigureTools" class="d-flex flex-wrap align-items-center gap-2 mt-2">
-        <label class="small d-flex align-items-center gap-2">Forma <select id="sectorEditShape" class="form-select form-select-sm">
+        <label id="sectorEditShapeField" class="small d-flex align-items-center gap-2">Forma <select id="sectorEditShape" class="form-select form-select-sm">
           <option value="circle">Círculo / óvalo</option><option value="square">Cuadrado</option><option value="rectangle">Rectángulo</option><option value="triangle">Triángulo</option>
         </select></label>
         <label class="small"><input type="checkbox" id="sectorKeepRatio"> Mantener proporciones</label>
       </div>
       <p id="sectorDrawingHint" class="small my-2" role="status"></p>
+      <button type="button" id="btnSectorUndoPoint" class="btn btn-outline-secondary btn-sm mb-2" hidden>Deshacer punto</button>
       <div id="sectorBrushTools" class="d-flex flex-wrap align-items-center gap-2 mb-2" hidden>
         <button type="button" id="btnSectorPaint" class="btn btn-outline-primary btn-sm" aria-pressed="true">Pintar</button>
         <button type="button" id="btnSectorTransform" class="btn btn-outline-primary btn-sm" aria-pressed="false">Mover / ajustar</button>
@@ -57,8 +58,9 @@
     const legend=document.createElement('ul');
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
-    let current=null,layer=null,selecting=false,editing=null,gesture=null,saving=false,paint=false,memberSector=null,configTarget=null;
-    const editable=()=>Boolean(current?.plan.permissions?.can_assign);
+    let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,memberSector=null,configTarget=null;
+    const canAdd=()=>Boolean(current?.plan.permissions?.can_assign);
+    const editable=()=>Boolean(current?.plan.permissions?.can_edit_sectors);
     const selectable=()=>selecting && editable() && !editing && !saving && !current.isBusy?.() &&
         !current.viewer.placing && !current.viewer.moving;
     const valid=context=>context && appState.user && window.projectWorkspace?.active?.plan===context.plan;
@@ -110,6 +112,7 @@
             content.append(path);
         } else if(sector.shape==='circle') content.append(svgNode('circle',{r:.5}));
         else if(sector.shape==='triangle') content.append(svgNode('polygon',{points:'0,-.5 .5,.5 -.5,.5'}));
+        else if(sector.shape==='polygon') content.append(svgNode('polygon',{points:sector.points.join(' ')}));
         else content.append(svgNode('rect',{x:-.5,y:-.5,width:1,height:1}));
         content.setAttribute('opacity',.3);group.append(content);
         const text=svgNode('text',{x:0,y:0,'class':'sector-label','text-anchor':'middle'});text.textContent=sector.name;
@@ -129,6 +132,30 @@
             group.append(svgNode('circle',{cx:0,cy:rotateY,r:handleSize,'class':'sector-handle sector-rotation','data-sector-handle':'rotate'}));
         }
         layer.append(group);
+    }
+    function tracedPolygon() {
+        const points=editing.vertices;
+        if(points.length!==6) return null;
+        const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
+        const left=Math.min(...xs),right=Math.max(...xs),top=Math.min(...ys),bottom=Math.max(...ys);
+        const x=(left+right)/2,y=(top+bottom)/2,width=Math.max(1,right-left),height=Math.max(1,bottom-top);
+        const normalized=points.map(p=>[Math.max(-.5,Math.min(.5,(p[0]-x)/width)),
+            Math.max(-.5,Math.min(.5,(p[1]-y)/height))]);
+        return SectorGeometry.simplePolygon(normalized)
+            ? {...editing.draft,x,y,width,height,rotation:0,points:normalized} : null;
+    }
+    function drawVertices() {
+        const points=editing.vertices,color=editing.draft.color,polygon=tracedPolygon();
+        if(polygon) drawSector(polygon);
+        if(points.length>1) {
+            layer.append(svgNode(points.length===6?'polygon':'polyline',
+                {points:points.join(' '),fill:'none',stroke:color,'stroke-width':2,'vector-effect':'non-scaling-stroke'}));
+        }
+        const matrix=layer.getScreenCTM();
+        const radius=5/(matrix?Math.hypot(matrix.a,matrix.b)||1:1);
+        for(const [cx,cy] of points) {
+            layer.append(svgNode('circle',{cx,cy,r:radius,fill:color,stroke:'white','stroke-width':1.5,'vector-effect':'non-scaling-stroke'}));
+        }
     }
     function updateEditButtons() {
         const available=editable() && Boolean(current.plan.sectors?.length);
@@ -166,7 +193,8 @@
         const sectors=(current.plan.sectors||[]).filter(sector=>sector.page===dims.page && sector.id!==editing?.draft.id);
         for(const sector of sectors) drawSector(sector);
         if(editing && editing.draft.page===dims.page) {
-            drawSector(editing.draft,!paint);sectors.push(editing.draft);
+            if(editing.vertices) drawVertices();
+            else {drawSector(editing.draft,!paint);sectors.push(editing.draft);}
         }
         legend.replaceChildren();
         const legendEntries=new Set();
@@ -190,22 +218,33 @@
         byId('sectorEditColor').value=s.color;
         byId('sectorEditingName').textContent=s.name;
         byId('sectorBrushTools').hidden=s.shape!=='brush';
-        byId('sectorFigureTools').hidden=s.shape==='brush';
-        if(s.shape!=='brush') byId('sectorEditShape').value=s.shape;
+        byId('sectorFigureTools').hidden=s.shape==='brush'||Boolean(editing.vertices);
+        byId('sectorEditShapeField').hidden=s.shape==='polygon';
+        if(s.shape!=='brush'&&s.shape!=='polygon') byId('sectorEditShape').value=s.shape;
+        byId('btnSectorUndoPoint').hidden=!editing.vertices?.length;
         byId('btnSectorPaint').setAttribute('aria-pressed',String(paint));
         byId('btnSectorTransform').setAttribute('aria-pressed',String(!paint));
-        byId('sectorDrawingHint').textContent=paint?'Dibuja sobre el plano. Puedes añadir varios trazos; «Mover / ajustar» permite transformar el sector.':'Arrastra la figura para moverla, sus bordes o esquinas para estirarla y el punto superior para girarla. Mayús mantiene las proporciones.';
+        const hint=byId('sectorDrawingHint');
+        if(editing.vertices) {
+            const count=editing.vertices.length;
+            hint.textContent=count<6? `Marca seis puntos en orden sobre el contorno del sector. ${count} de 6 puntos.`
+                : tracedPolygon()?'6 de 6 puntos. Guarda el sector para confirmar el contorno.'
+                :'El contorno se cruza o no encierra un área. Deshaz los puntos necesarios y vuelve a marcarlos.';
+        } else {
+            hint.textContent=paint?'Dibuja sobre el plano. Puedes añadir varios trazos; «Mover / ajustar» permite transformar el sector.':'Arrastra la figura para moverla, sus bordes o esquinas para estirarla y el punto superior para girarla. Mayús mantiene las proporciones.';
+        }
     }
     function beginEditing(draft,previous,{transform=false}={}) {
         selecting=false;
-        editing={context:current,previous,draft};paint=!transform&&draft.shape==='brush';
+        const vertices=draft.shape==='polygon'&&!draft.points?.length?[]:null;
+        editing={context:current,previous,draft,vertices};paint=!transform&&draft.shape==='brush';
         byId('sectorKeepRatio').checked=false;
         current.viewport.classList.add('sector-editing');dock.hidden=false;syncFields();draw();
         window.projectWorkspace.update();
     }
     function stopEditing() {
         const pointer=gesture?.id;
-        selecting=false;gesture=null;editing=null;paint=false;dock.hidden=true;
+        selecting=false;gesture=null;vertexTap=null;editing=null;paint=false;dock.hidden=true;
         if(pointer!==undefined&&current?.viewport.hasPointerCapture(pointer)) current.viewport.releasePointerCapture(pointer);
         if(current) current.viewport.classList.remove('sector-editing');
         for(const id of ['fullscreenCreateSector','btnPdfCreateSector','btnCadCreateSector','fullscreenSectors','btnPdfSectors','btnCadSectors']) {
@@ -221,7 +260,7 @@
         const send=async()=>{
             const response=await fetch(context.plan.sectors_url,{credentials:'same-origin',cache:'no-store',
                 ...(body?{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken()},body:JSON.stringify(body)}:{})});
-            const data=await response.json();
+            const data=await response.json().catch(()=>({}));
             if(!response.ok) {
                 const error=new Error(data.error||'No se pudieron guardar los sectores.');
                 error.status=response.status;
@@ -232,6 +271,10 @@
         const data=body&&window.relOffline?await window.relOffline.sectorRequest(context,body,send):await send();
         if(!valid(context)) return null;
         context.plan.sectors=data.sectors;
+        if(body?.action==='delete') {
+            const buttons=context.kind==='pdf'?context.plan.markers:context.plan.motors;
+            for(const button of buttons) if(button.sector_id===body.id) button.sector_id='';
+        }
         draw();return data;
     }
     async function openList() {
@@ -239,7 +282,7 @@
         const context=current;memberSector=null;status(list,'Cargando sectores…');
         byId('planSectorRows').replaceChildren();byId('planSectorMembers').hidden=true;
         byId('planSectorRows').hidden=false;byId('btnSectorBack').hidden=true;
-        byId('btnCreatePlanSector').hidden=!editable();list.modal.show();
+        byId('btnCreatePlanSector').hidden=!canAdd();list.modal.show();
         try {if(await request(context)) {renderList();status(list,'');}}
         catch(error) {if(valid(context)) status(list,error.message);}
     }
@@ -253,20 +296,30 @@
         }
         if(!rows.childElementCount) rows.textContent='Este plano no tiene sectores. Puedes crearlos cuando los necesites.';
     }
-    function footprint(button) {
-        const d=dimensions();
+    function planPoint(position) {
         if(current.kind==='pdf') {
-            const element=current.viewer.buttons.get(button.id),stage=current.viewer.stage.getBoundingClientRect();
-            const radius=element && button.page===d.page ? element.offsetWidth/2/stage.width*d.width : 17 * (button.button_scale ?? 1);
-            return {page:button.page,x:button.x*d.width,y:button.y*d.height,radius};
+            const {width,height}=current.plan.pages[position.page-1];
+            const unit=Math.max(width,height)/1000;
+            return {page:position.page,x:position.x*width/unit,y:position.y*height/unit};
         }
-        const scale=current.viewer.svg.getScreenCTM()?.a||1;
-        const radius=current.viewer.pins.get(button.id)?.circle.r.baseVal.value || 12*(button.button_scale ?? 1)/scale;
-        return {page:1,x:(button.svg_x-current.viewer.initial.x)/d.unit,y:(button.svg_y-current.viewer.initial.y)/d.unit,radius:radius/d.unit};
+        const d=dimensions();
+        return {page:1,x:(position.svg_x-current.viewer.initial.x)/d.unit,y:(position.svg_y-current.viewer.initial.y)/d.unit};
+    }
+    function sectorForButton(button) {
+        return button.sector_id ?? SectorGeometry.sectorAt(current.plan.sectors||[],planPoint(button))?.id ?? '';
+    }
+    function placementError(sectorId, position) {
+        if(!sectorId) return '';
+        const sector=current?.plan.sectors?.find(item=>item.id===sectorId);
+        const d=dimensions();
+        if(!sector||!d) return 'El sector seleccionado ya no está disponible.';
+        if(current.kind==='pdf'&&sector.page!==position.page) {
+            return `Coloca el botón en el sector «${sector.name}» de la página ${sector.page}.`;
+        }
+        return SectorGeometry.containsPoint(sector,planPoint(position))?'':`Coloca el botón dentro del sector «${sector.name}».`;
     }
     async function showMembers(sector) {
-        // Load the selected PDF page so membership uses the same geometry and
-        // visible button footprint as its drawing, including rotated pages.
+        // Selecting a button from the list opens its page in the viewer.
         const context=current;
         if(context.kind==='pdf' && context.viewer.pageNumber!==sector.page) await context.viewer.setPage(sector.page);
         if(!valid(context)) return;
@@ -295,7 +348,7 @@
         const buttons=context.kind==='pdf'?context.plan.markers:context.plan.motors;
         let count=0;
         for(const [index,button] of buttons.entries()) {
-            if((button.page||1)!==sector.page || !SectorGeometry.contains(sector,footprint(button))) continue;
+            if(sectorForButton(button)!==sector.id) continue;
             count++;
             const row=document.createElement('button');row.type='button';row.className='btn btn-outline-secondary text-start';
             row.textContent=[button.label||button.name||`Botón ${index+1}`,button.category_name,button.sheet_name||button.source_sheet||'Sin hoja'].filter(Boolean).join(' · ');
@@ -305,7 +358,7 @@
             };rows.append(row);
         }
         const total=document.createElement('p');total.className='small text-muted';total.textContent=`${count} ${count===1?'botón pertenece':'botones pertenecen'} a este sector.`;title.after(total);
-        if(!count) rows.textContent='No hay botones con más del 50 % de su superficie dentro del sector.';
+        if(!count) rows.textContent='Este sector no tiene botones.';
     }
     async function copySector(sector) {
         if(!editable()||editing||saving||current?.isBusy?.()||!(await window.workbookEditor.requestClose())) return;
@@ -322,7 +375,7 @@
         byId('btnSectorSave').focus();
     }
     async function configure(sector=null) {
-        if(!editable()||editing||!(await window.workbookEditor.requestClose())) return;
+        if(!(sector?editable():canAdd())||editing||!(await window.workbookEditor.requestClose())) return;
         const context=current;
         await hide(list);if(!valid(context)) return;
         configTarget={context,previous:sector?clone(sector):null};
@@ -332,12 +385,12 @@
     }
     byId('btnStartSectorDrawing').onclick=async()=>{
         const target=configTarget;
-        if(!target||!valid(target.context)||!editable()) return;
+        if(!target||!valid(target.context)||!(target.previous?editable():canAdd())) return;
         const name=byId('sectorName').value.trim();if(!name) {status(settings,'Escribe un nombre para el sector.');return;}
         const shape=byId('sectorShape').value,color=byId('sectorColor').value;
-        await hide(settings);if(!valid(target.context)||!editable()) return;
+        await hide(settings);if(!valid(target.context)||!(target.previous?editable():canAdd())) return;
         await current.setMode('explore');
-        if(!valid(target.context)||!editable()) return;
+        if(!valid(target.context)||!(target.previous?editable():canAdd())) return;
         const d=dimensions();if(!d) return;
         const previous=target.previous;
         let draft=previous?clone(previous):{id:newId(),page:d.page,x:d.width/2,y:d.height/2,width:Math.min(d.width,d.height)*.35,height:Math.min(d.width,d.height)*.35,rotation:0};
@@ -348,6 +401,7 @@
             if(center) {draft.x=Math.max(0,Math.min(d.width,center.x));draft.y=Math.max(0,Math.min(d.height,center.y));}
         }
         if(shape==='brush' && previous?.shape!=='brush') {draft.strokes=[];draft.brush_size=.1;}
+        if(shape!=='polygon') delete draft.points;
         if((!previous||shape!==previous.shape)&&(shape==='circle'||shape==='square')) draft.height=draft.width;
         if(shape==='rectangle' && !previous) draft.height=draft.width*.6;
         Object.assign(draft,{shape,name,color});
@@ -358,11 +412,13 @@
     byId('btnSectorCancel').onclick=()=>{if(!saving)stopEditing();};
     byId('btnSectorSave').onclick=async()=>{
         const draft=editing;if(!draft||saving||gesture) return;
-        if(!editable()||!valid(draft.context)) return;
+        if(!(draft.previous?editable():canAdd())||!valid(draft.context)) return;
         if(draft.draft.shape==='brush'&&!draft.draft.strokes?.length) {byId('sectorDrawingHint').textContent='Dibuja al menos un trazo antes de guardar.';return;}
+        const sector=draft.vertices?tracedPolygon():draft.draft;
+        if(!sector) {syncFields();return;}
         saving=true;dock.querySelectorAll('button,input,select').forEach(node=>{node.disabled=true;});
         try {
-            if(await request(draft.context,{action:'save',sector:draft.draft,previous:draft.previous})) {
+            if(await request(draft.context,{action:'save',sector,previous:draft.previous})) {
                 window.projectWorkspace.dirty();stopEditing();
             }
         }catch(error){byId('sectorDrawingHint').textContent=error.message;}
@@ -371,6 +427,7 @@
     byId('btnSectorPaint').onclick=()=>{paint=true;syncFields();draw();};
     byId('btnSectorTransform').onclick=()=>{paint=false;syncFields();draw();};
     byId('btnSectorUndo').onclick=()=>{editing?.draft.strokes?.pop();draw();};
+    byId('btnSectorUndoPoint').onclick=()=>{editing?.vertices?.pop();syncFields();draw();};
     byId('sectorEditShape').onchange=()=>{
         if(!editing||saving||editing.draft.shape==='brush') return;
         editing.draft.shape=byId('sectorEditShape').value;
@@ -382,12 +439,12 @@
         editing.draft.color = event.target.value;
         draw();
     };
-    function localPoint(p,s) {
-        const angle=-s.rotation*Math.PI/180,dx=p.x-s.x,dy=p.y-s.y;
-        return [(dx*Math.cos(angle)-dy*Math.sin(angle))/s.width,(dx*Math.sin(angle)+dy*Math.cos(angle))/s.height];
-    }
     function pointerDown(event) {
-        if(!editable()||saving||!valid(current)||event.button!==0||!layer||event.currentTarget!==current.viewport) return;
+        if(!canAdd()||saving||!valid(current)||event.button!==0||!layer||event.currentTarget!==current.viewport) return;
+        if(editing?.vertices) {
+            vertexTap=event.isPrimary?{id:event.pointerId,x:event.clientX,y:event.clientY}:null;
+            return;
+        }
         if(gesture) {event.preventDefault();event.stopImmediatePropagation();return;}
         let handle=event.target.closest('[data-sector-handle]')?.dataset.sectorHandle;
         if(!editing) {
@@ -418,6 +475,7 @@
         draw();syncFields();
     }
     function pointerMove(event) {
+        if(vertexTap?.id===event.pointerId && Math.hypot(event.clientX-vertexTap.x,event.clientY-vertexTap.y)>6) vertexTap=null;
         if(!gesture||event.pointerId!==gesture.id) return;
         event.preventDefault();event.stopImmediatePropagation();
         const p=point(event);if(!p) return;
@@ -439,6 +497,15 @@
         draw();syncFields();
     }
     function pointerUp(event) {
+        if(vertexTap?.id===event.pointerId) {
+            vertexTap=null;
+            const points=editing?.vertices;
+            if(event.type!=='pointerup'||!points||points.length===6||saving) return;
+            const p=point(event),d=dimensions();
+            if(!p||!d||p.x<0||p.x>d.width||p.y<0||p.y>d.height) return;
+            points.push([p.x,p.y]);syncFields();draw();
+            return;
+        }
         if(!gesture||event.pointerId!==gesture.id) return;
         event.preventDefault();event.stopImmediatePropagation();
         if(event.type==='pointercancel') editing.draft=gesture.before;
@@ -451,13 +518,13 @@
         if(!context) {stopEditing();removeLayer();legend.remove();legend.hidden=true;current=null;updateEditButtons();list.modal.hide();settings.modal.hide();return;}
         if(current?.plan!==context.plan) {stopEditing();removeLayer();list.modal.hide();settings.modal.hide();}
         current=context;
-        if(!editable()&&(editing||selecting)) stopEditing();
+        if((editing&&!(editing.previous?editable():canAdd()))||(!editable()&&selecting)) stopEditing();
         if(selecting&&!current.plan.sectors?.length) leaveSelection();
         for(const prefix of ['Pdf','Cad']) {
             const relevant=context.kind===(prefix==='Pdf'?'pdf':'dxf');
-            byId(`btn${prefix}CreateSector`).hidden=!relevant||!editable();
+            byId(`btn${prefix}CreateSector`).hidden=!relevant||!canAdd();
         }
-        byId('fullscreenCreateSector').hidden=!editable();
+        byId('fullscreenCreateSector').hidden=!canAdd();
         for(const id of ['fullscreenCreateSector','btnPdfCreateSector','btnCadCreateSector','fullscreenSectors','btnPdfSectors','btnCadSectors']) byId(id).disabled=Boolean(editing)||Boolean(context.isBusy?.());
         if(!bound.has(context.viewport)) {
             bound.add(context.viewport);
@@ -497,6 +564,6 @@
         if(editing) {event.preventDefault();stopEditing();}
         else if(selecting) {event.preventDefault();leaveSelection();}
     });
-    window.planSectors={render,open:openList,create:()=>configure(),leaveSelection,get selecting(){return selecting;},get editing(){return Boolean(editing);}};
+    window.planSectors={render,open:openList,create:()=>configure(),leaveSelection,placementError,sectorForButton,get selecting(){return selecting;},get editing(){return Boolean(editing);}};
     render(window.projectWorkspace?.active);
 })();

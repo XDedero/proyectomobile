@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 import tempfile
 from uuid import uuid4
+from xml.etree import ElementTree
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from django.contrib.auth import get_user_model
@@ -216,3 +217,71 @@ class SectorTests(TestCase):
             linked = self.post(plan['markers_url'], dict(values, origin='sheet', sheet=button.sheet_name))
             self.assertEqual(linked.status_code, 201, linked.content)
             self.assertEqual(model.objects.get(pk=linked.json()['marker' if kind == 'pdf' else 'motor']['id']).sheet_name, button.sheet_name)
+
+    def test_explicit_assignment_respects_geometry_and_survives_saving(self):
+        vertices = [[-.5, -.5], [.5, -.5], [.5, 0], [0, 0], [0, .5], [-.5, .5]]
+        for kind, plan_model, button_model in [('pdf', PdfPlan, PdfMarker), ('dxf', Plan, Motor)]:
+            with self.subTest(kind=kind):
+                original = self.import_plan(kind)
+                plan = self.post(original['draft_url']).json()['plan']
+                workspace = plan_model.objects.get(pk=plan['id'])
+                if kind == 'pdf':
+                    width, height = (workspace.pages[0][key] for key in ('width', 'height'))
+                else:
+                    left, top, width, height = map(float, ElementTree.fromstring(workspace.svg).get('viewBox').split())
+                unit = max(width, height) / 1000
+                cx, cy = width / unit / 2, height / unit / 2
+                size = min(cx, cy) / 2
+                parent = dict(self.sector(), x=cx, y=cy, width=size * 4, height=size * 4, rotation=0)
+                child = dict(self.sector(), shape='polygon', points=vertices, name='Sector interior',
+                             x=cx, y=cy, width=size, height=size, rotation=0)
+                for sector in (parent, child):
+                    response = self.post(plan['sectors_url'], {'action': 'save', 'sector': sector})
+                    self.assertEqual(response.status_code, 200, response.content)
+                if kind == 'pdf':
+                    def position(offset):
+                        return {'page': 1, 'x': (cx + offset) * unit / width, 'y': (cy + size / 4) * unit / height}
+                    result_key = 'marker'
+                else:
+                    def position(offset):
+                        return {'svg_x': left + (cx + offset) * unit, 'svg_y': top + (cy + size / 4) * unit}
+                    result_key = 'motor'
+                inside, notch = position(-size / 4), position(size / 4)
+                self.assertEqual(self.post(plan['markers_url'], dict(notch, sector_id=child['id'])).status_code, 400)
+                self.assertEqual(self.post(plan['markers_url'], dict(inside, sector_id=str(uuid4()))).status_code, 400)
+                response = self.post(plan['markers_url'], dict(inside, sector_id=child['id']))
+                self.assertEqual(response.status_code, 201, response.content)
+                button = response.json()[result_key]
+                self.assertEqual(button['sector_id'], child['id'])
+                move_url = button['update_url' if kind == 'pdf' else 'move_url']
+                self.assertEqual(self.post(move_url, notch).status_code, 400)
+                self.assertEqual(self.post(move_url, dict(notch, sector_id=child['id'])).status_code, 400)
+                reassigned = self.post(move_url, dict(notch, sector_id=parent['id']))
+                self.assertEqual(reassigned.status_code, 200, reassigned.content)
+                self.assertEqual(reassigned.json()[result_key]['sector_id'], parent['id'])
+                self.assertEqual(self.post(move_url, {'sector_id': child['id']}).status_code, 400)
+                self.assertEqual(self.post(move_url, dict(inside, sector_id=child['id'])).json()[result_key]['sector_id'],
+                                 child['id'])
+                self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+                confirmed = plan_model.objects.get(pk=workspace.draft_of_id)
+                self.assertTrue(button_model.objects.filter(plan=confirmed, sector_id=child['id']).exists())
+                content = export_project(kind, confirmed)
+                with ZipFile(BytesIO(content)) as archive:
+                    manifest = json.loads(archive.read('manifest.json'))
+                self.assertIn(child['id'], {row.get('sector_id') for row in manifest['markers']})
+                if kind == 'pdf':
+                    _, restored = import_project(SimpleUploadedFile('sectores.planproj', content), self.reader)
+                    self.assertEqual(restored.markers.get().sector_id, child['id'])
+                    self.assertEqual(restored.sectors, [parent, child])
+                self.assertEqual(self.post(plan['sectors_url'], {'action': 'delete', 'id': child['id'], 'previous': child}).status_code, 200)
+                self.assertTrue(button_model.objects.filter(plan=workspace, sector_id='').exists())
+
+    def test_polygon_requires_six_simple_vertices(self):
+        polygon = dict(self.sector(), shape='polygon',
+                       points=[[-.5, -.5], [.5, -.5], [.5, 0], [0, 0], [0, .5], [-.5, .5]])
+        self.assertEqual(clean_sectors([polygon]), [polygon])
+        points = polygon['points']
+        for invalid in (points[:5], points[:-1] + points[:1],
+                        [points[i] for i in (0, 2, 1, 4, 3, 5)], [[i / 10, 0] for i in range(6)]):
+            with self.assertRaises(ValidationError):
+                clean_sectors([dict(polygon, points=invalid)])

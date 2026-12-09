@@ -166,6 +166,12 @@
             title.id = 'workbookEditorTitle';
             this.filename = this.node('div', 'wbe-filename');
             titleCopy.append(title, this.filename);
+            this.pieceNameInput = this.node('input', 'form-control form-control-sm');
+            this.pieceNameInput.id = 'workbookEditorPieceName';
+            this.pieceNameInput.maxLength = 120;
+            this.pieceNameInput.autocomplete = 'off';
+            this.pieceNameInput.setAttribute('aria-label', 'Nombre de la pieza');
+            this.pieceNameInput.hidden = true;
             this.closeButton = this.button('×', 'workbookEditorClose', () => this.requestClose(), 'wbe-close');
             this.closeButton.setAttribute('aria-label', 'Cerrar ventana de Excel');
             this.removeMarkerButton = this.button('', 'workbookEditorDeleteMarker', () => this.removeMarker?.(), 'wbe-delete-marker');
@@ -173,6 +179,7 @@
             this.removeMarkerButton.title = 'Eliminar botón del plano';
             this.removeMarkerButton.setAttribute('aria-label', 'Eliminar botón del plano');
             this.removeMarkerButton.hidden = true;
+            titleCopy.append(this.pieceNameInput);
             titlebar.append(titleCopy, this.removeMarkerButton, this.closeButton);
 
             const toolbar = this.node('div', 'wbe-toolbar');
@@ -185,7 +192,7 @@
             this.colButton = this.button('+ Columna', 'workbookEditorAddColumn', () => this.appendDimension('insert_column'));
             this.downloadButton = this.button('Exportar .xlsx', 'workbookEditorDownload', () => this.download());
             this.csvButton = this.button('Exportar .csv', 'workbookEditorCsv', () => this.download('csv'));
-            this.saveMotorButton = this.button('Guardar pieza', 'workbookEditorSaveMotor', () => window.pieceLibrary?.registerCurrent(this));
+            this.saveMotorButton = this.button('Guardar pieza', 'workbookEditorSaveMotor', () => window.pieceLibrary?.registerCurrent(this), 'wbe-save');
             this.replacePieceButton = this.button('Importar otro Excel o CSV', 'workbookEditorReplacePiece', () => window.pieceLibrary?.replaceCurrent(this));
             this.reloadButton = this.button('Recargar', 'workbookEditorReload', () => this.reload());
             this.reloadButton.title = 'Volver a cargar la versión guardada';
@@ -297,7 +304,7 @@
             this.listingsButton.hidden = this.context !== 'listing' || !this.metadata?.plan_mode;
             this.removeMarkerButton.hidden = !this.removeMarker;
             for (const button of [this.saveButton, this.rowButton, this.colButton]) button.hidden = !this.canEdit;
-            if (this.context === 'saved-piece' || this.pieceEdit) this.saveButton.hidden = true;
+            if (['piece-import', 'saved-piece'].includes(this.context) || this.pieceEdit) this.saveButton.hidden = true;
             this.replacePieceButton.hidden = !this.canEdit || !this.pieceEdit;
             this.downloadButton.hidden = this.csvButton.hidden = !this.canExport;
             const registration = this.pieceRegistration;
@@ -325,9 +332,11 @@
             this.metadata = metadata;
             this.context = metadata.context || 'motor';
             this.pieceEdit = metadata.piece_edit || null;
-            this.pieceUnpublished = metadata.piece_unpublished === true;
+            this.pieceUnpublished = this.context === 'piece-import' || metadata.piece_unpublished === true;
             this.pieceCategoryId = metadata.piece_category_id || (this.context === 'piece-import' ? null : window.projectWorkspace?.selected?.target?.category_id);
             this.pieceDraftName = metadata.piece_name || '';
+            this.pieceNameInput.hidden = this.context !== 'piece-import';
+            this.pieceNameInput.value = this.pieceDraftName;
             this.selectSourceUrl = metadata.select_source_url || '';
             this.sheetSelect.setAttribute('aria-label', 'Hoja del Excel');
             this.removeMarker = metadata.removeMarker || null;
@@ -370,6 +379,7 @@
                     this.sheetSelect.setAttribute('aria-label', 'Hoja que se incorporará al guardar el plano');
                     this.setStatus(`Se incorporará «${this.sheet}» al guardar el plano. Puede elegir otra hoja en el menú.`);
                 }
+                else if (this.canEdit && this.context === 'piece-import') this.setStatus('Complete la ficha y pulse Guardar pieza para añadirla al catálogo.');
                 else this.setStatus(this.canEdit ? (this.context === 'listing' ? 'Listado del plano. Use + Fila para más motores y + Columna para ampliar sus datos. Se incluye al guardar el plano.' : 'Toque una celda para editarla. Los datos se incluyen al guardar el plano.') : 'Solo lectura. Deslice en ambas direcciones para recorrer toda la hoja y seleccione una celda para consultar su valor.');
                 this.viewport.focus();
                 return true;
@@ -385,10 +395,12 @@
             if (!this.visible) return true;
             this.commitAll();
             if (this.busy) return false;
-            if (this.pieceEdit) {
+            if (this.pieceEdit || this.context === 'piece-import') {
                 const epoch = this.epoch;
+                const warning = this.context === 'piece-import'
+                    ? 'Esta pieza todavía no se ha guardado en el catálogo.' : 'Hay cambios sin guardar en esta ficha.';
                 if ((this.hasUnsavedChanges || this.pieceUnpublished) &&
-                    !(await window.confirmAppAction('Descartar cambios', 'Hay cambios sin guardar en esta ficha.', 'Descartar y cerrar', { danger: true }))) return false;
+                    !(await window.confirmAppAction('Descartar cambios', warning, 'Descartar y cerrar', { danger: true }))) return false;
                 if (epoch !== this.epoch) return !this.visible;
             } else if (this.hasUnsavedChanges && !(await this.save())) return false;
             return this.close(true);
@@ -1010,7 +1022,7 @@
 
         setBusy(value) {
             this.busy = value;
-            for (const element of [this.sheetSelect, this.rowButton, this.colButton, this.downloadButton, this.csvButton, this.reloadButton, this.formula]) element.disabled = value;
+            for (const element of [this.sheetSelect, this.rowButton, this.colButton, this.downloadButton, this.csvButton, this.reloadButton, this.formula, this.pieceNameInput]) element.disabled = value;
             if (!this.canEdit || this.staleRevision) {
                 this.rowButton.disabled = true;
                 this.colButton.disabled = true;
@@ -1035,7 +1047,8 @@
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
                 });
-                const result=window.relOffline?await window.relOffline.workbookRequest(this.metadata,payload,send):await send();
+                const result = window.relOffline && this.context !== 'piece-import' && !this.pieceEdit
+                    ? await window.relOffline.workbookRequest(this.metadata, payload, send) : await send();
                 if (epoch !== this.epoch || !this.visible) return false;
                 this.metadata = result;
                 this.applyPermissions();
@@ -1137,7 +1150,8 @@
                 !(await window.confirmAppAction('Recargar ficha', 'Al recargar se descartarán los cambios sin guardar.', 'Recargar ficha', { danger: true }))) return;
             if (epoch !== this.epoch || this.busy) return;
             const metadata = { ...this.metadata, context: this.context, preferred_sheet: this.sheet,
-                piece_edit:this.pieceEdit, piece_unpublished:this.pieceUnpublished, piece_name:this.pieceDraftName, piece_category_id:this.pieceCategoryId,
+                piece_edit:this.pieceEdit, piece_unpublished:this.pieceUnpublished,
+                piece_name:this.context === 'piece-import' ? this.pieceNameInput.value : this.pieceDraftName, piece_category_id:this.pieceCategoryId,
                 removeMarker: this.removeMarker, select_source_url: this.selectSourceUrl };
             this.close(true);
             await this.open(metadata);
@@ -1193,7 +1207,12 @@
 
         dialogKeydown(event) {
             if (!this.visible || event.target.closest?.('.app-confirm')) return;
-            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (this.pieceEdit) window.pieceLibrary?.registerCurrent(this); else this.save(); return; }
+            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+                event.preventDefault();
+                if (this.pieceEdit || this.context === 'piece-import') window.pieceLibrary?.registerCurrent(this);
+                else this.save();
+                return;
+            }
             if (event.key === 'Escape' && !this.activeEdit && event.target !== this.formula) { event.preventDefault(); this.requestClose(); return; }
             if (event.key !== 'Tab' || event.target === this.viewport || event.target === this.activeEdit?.input) return;
             const elements = [...this.panel.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]')].filter((element) => element.getClientRects().length);

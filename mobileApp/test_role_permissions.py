@@ -76,6 +76,21 @@ class ApplicationRolePermissionsTests(TestCase):
         self.assertEqual(self.post(book['save_url'], {'revision': 1}).status_code, 403)
         self.assertEqual(self.client.get(book['download_url']).status_code, 403)
 
+    def test_readers_see_the_creator_of_a_published_pdf_and_dxf(self):
+        self.worker.first_name, self.worker.last_name = 'Andrea', 'Vera'
+        self.worker.save(update_fields=['first_name', 'last_name'])
+        for kind in ('pdf', 'dxf'):
+            with self.subTest(kind=kind):
+                plan = self.import_plan(self.worker, kind)
+                self.assertEqual(plan['owner_name'], 'Andrea Vera')
+                draft = self.post(plan['draft_url']).json()['plan']
+                self.assertEqual(draft['owner_name'], 'Andrea Vera')
+                self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+                self.client.force_login(self.viewer)
+                detail = self.client.get(plan['detail_url'])
+                self.assertEqual(detail.status_code, 200)
+                self.assertEqual(detail.json()['owner_name'], 'Andrea Vera')
+
     def test_worker_reads_shared_plans_and_edits_own_plans(self):
         for kind in ('pdf', 'dxf'):
             foreign = self.import_plan(self.other, kind)

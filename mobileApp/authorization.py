@@ -30,6 +30,16 @@ def owns_plan(user, plan):
     return plan.imported_by_id == user.pk
 
 
+def plan_owner_username(plan):
+    if plan.draft_of_id:
+        return plan_owner_username(plan.draft_of)
+    if plan.owner_username:
+        return plan.owner_username
+    if not getattr(plan, 'cloud_origin', '') and plan.imported_by_id:
+        return plan.imported_by.get_username()
+    return ''
+
+
 def can_delete_plan(user, plan):
     return bool(user.is_authenticated and user.is_active and (
         is_administrator(user) or (can_edit_plan(user, plan) and owns_plan(user, plan))))
@@ -49,34 +59,43 @@ def prefetch_plan_edit_keys(user):
     if profile is not None and profile.role == 'worker':
         # This instance belongs to the current read request. Grant changes are
         # still checked on the next request and before every write.
-        user._listed_plan_edit_keys = set(user.plan_edit_grants.values_list('cloud_key', flat=True))
+        user._listed_plan_edit_keys = dict(user.plan_edit_grants.values_list('cloud_key', 'level'))
+
+
+def plan_edit_level(user, plan):
+    if not user.is_authenticated or not user.is_active:
+        return None
+    if getattr(plan, 'draft_of_id', None):
+        return plan_edit_level(user, plan.draft_of) if plan.draft_user_id == user.pk else None
+    if is_administrator(user):
+        return 'full'
+    profile = application_profile(user)
+    if profile is not None and profile.role != 'worker':
+        return None
+    if owns_plan(user, plan):
+        return 'full'
+    if profile is None:
+        return None
+    keys = getattr(user, '_listed_plan_edit_keys', None)
+    return (keys.get(plan.cloud_key) if keys is not None else
+            user.plan_edit_grants.filter(cloud_key=plan.cloud_key).values_list('level', flat=True).first())
 
 
 def can_edit_plan(user, plan):
-    if not user.is_authenticated or not user.is_active:
-        return False
-    if getattr(plan, 'draft_of_id', None):
-        return plan.draft_user_id == user.pk and can_edit_plan(user, plan.draft_of)
-    if is_administrator(user):
-        return True
-    profile = application_profile(user)
-    if profile is not None:
-        if profile.role != 'worker':
-            return False
-        if owns_plan(user, plan):
-            return True
-        keys = getattr(user, '_listed_plan_edit_keys', None)
-        return plan.cloud_key in keys if keys is not None else user.plan_edit_grants.filter(cloud_key=plan.cloud_key).exists()
-    return owns_plan(user, plan)
+    return plan_edit_level(user, plan) in ('add', 'full')
+
+
+def can_edit_plan_fully(user, plan):
+    return plan_edit_level(user, plan) == 'full'
+
+
+def can_manage_plan_permissions(user, plan):
+    from .accounts import is_primary_administrator
+    return bool((owns_plan(user, plan) or is_primary_administrator(user)) and can_edit_plan_fully(user, plan))
 
 
 def can_edit_button(user, button):
-    return can_edit_plan(user, button.plan) and can_edit_button_creator(user, button.button_creator, button.plan)
-
-
-def can_edit_button_creator(user, creator, plan):
-    return (is_administrator(user) or application_profile(user) is None or
-            (creator == user.get_username() if creator else owns_plan(user, plan)))
+    return can_edit_plan_fully(user, button.plan)
 
 
 def can_access_plan(user, plan, action='can_view'):
@@ -138,24 +157,7 @@ def can_edit_workbook(user, document, *, plans=None):
         return False
     if plans is None:
         plans = workbook_plans(document)
-    return all(can_edit_plan(user, plan) for plan in plans) if plans else document.updated_by_id == user.pk
-
-
-def can_edit_button_sheets(user, document, sheets):
-    profile = application_profile(user)
-    if is_administrator(user) or profile is None or not sheets:
-        return True
-    from .models import Motor, PdfMarker
-    for model in (PdfMarker, Motor):
-        linked = Q(source_workbook=document) | Q(workbook=document, sheet_name__in=sheets)
-        if not document.plan_mode:
-            linked |= Q(workbook=document)
-        buttons = model.objects.filter(linked).exclude(button_creator=user.get_username())
-        if buttons.exclude(button_creator='').exists():
-            return False
-        if any(not owns_plan(user, button.plan) for button in buttons.select_related('plan', 'plan__draft_of')):
-            return False
-    return True
+    return all(can_edit_plan_fully(user, plan) for plan in plans) if plans else document.updated_by_id == user.pk
 
 
 def can_export_workbook(user, plans):
@@ -176,21 +178,23 @@ def capabilities(user, plan=None):
     elif active and not admin:
         roles = roles_for(user)
         create = not has_role_configuration(user) or roles.filter(can_create=True).exists()
-    edit = active and (create if plan is None else can_edit_plan(user, plan))
+    level = ('full' if create else None) if plan is None else plan_edit_level(user, plan)
+    edit, add = level == 'full', level in ('add', 'full')
     result = {key: edit for key in (
         'can_assign', 'can_change_excel', 'can_save_plan', 'can_save_pdf_plan',
         'can_change_plan', 'can_delete_plan', 'can_change_pdf_plan', 'can_delete_pdf_plan',
         'can_delete_cad_marker', 'can_delete_pdf_marker')}
     delete = active and (edit if plan is None else can_delete_plan(user, plan))
-    result.update(can_delete_plan=delete, can_delete_pdf_plan=delete,
+    result.update(can_assign=add, can_save_plan=add, can_save_pdf_plan=add, can_edit_sectors=edit,
+                  can_delete_plan=delete, can_delete_pdf_plan=delete,
                   can_view=active, can_import=active if profile is not None else bool(create),
                   can_create=bool(create), can_administer=admin,
                   can_create_category=admin or bool(profile and profile.role == 'worker' and active),
                   can_history=bool(create), can_export=bool(create))
     if plan is not None:
         result['can_export'] = can_access_plan(user, plan, 'can_export')
-        result['can_copy_button'] = edit
-        result['can_manage_plan_permissions'] = bool(edit and owns_plan(user, plan))
+        result['can_copy_button'] = add
+        result['can_manage_plan_permissions'] = can_manage_plan_permissions(user, plan)
     return result
 
 
@@ -214,7 +218,7 @@ def _target(view_name, kwargs):
     return None, None
 
 
-def api_permissions(*permissions):
+def api_permissions(*permissions, allow_add=False):
     def decorate(view):
         @wraps(view)
         @never_cache
@@ -238,12 +242,12 @@ def api_permissions(*permissions):
                 return JsonResponse({'error': 'El espectador solo puede consultar e importar planos.'}, status=403)
             if mutation and plan is not None and view.__name__ in ('delete_plan', 'delete_pdf_plan') and not can_delete_plan(request.user, plan):
                 return JsonResponse({'error': 'Solo puede eliminar sus propios planos. Un administrador puede eliminar cualquier plano.'}, status=403)
-            if mutation and plan is not None and not local_action and not can_edit_plan(request.user, plan):
-                return JsonResponse({'error': 'Su rol no permite modificar o guardar este plano.'}, status=403)
-            if mutation and button is not None and not can_edit_button_creator(request.user, button.button_creator, plan):
-                return JsonResponse({'error': 'Solo puedes editar los botones que creaste.'}, status=403)
+            if mutation and plan is not None and not local_action:
+                allowed = can_edit_plan if allow_add else can_edit_plan_fully
+                if not allowed(request.user, plan):
+                    return JsonResponse({'error': 'Tu permiso sobre este plano no incluye esta acción.'}, status=403)
             if mutation and document is not None and not can_edit_workbook(request.user, document, plans=plans):
-                return JsonResponse({'error': 'Solo el creador del plano o un administrador puede modificar su Excel.'}, status=403)
+                return JsonResponse({'error': 'Necesitas edición total para modificar el Excel del plano.'}, status=403)
             if view.__name__ in ('import_pdf', 'upload_project') and not capabilities(request.user)['can_import']:
                 return JsonResponse({'error': 'Su rol no permite crear planos.'}, status=403)
             if plan is not None and view.__name__ == 'download_project' and not can_access_plan(request.user, plan, 'can_export'):
@@ -279,17 +283,16 @@ def api_permissions(*permissions):
                                 obj = queryset.filter(pk=value['id']).first()
                             if obj:
                                 value['permissions'] = capabilities(request.user, obj)
-                                editable = value['permissions']['can_assign']
+                                editable = value['permissions']['can_change_plan']
                                 target_plan = obj
-                        if '_button_creator' in value:
-                            creator = value.pop('_button_creator')
-                            value['can_edit'] = editable and can_edit_button_creator(request.user, creator, target_plan)
+                        if value.pop('_plan_button', False):
+                            value['can_edit'] = editable
                         for item in list(value.values()):
                             attach(item, editable, target_plan)
                     elif isinstance(value, list):
                         for item in value:
                             attach(item, editable, target_plan)
-                attach(data, plan is not None and can_edit_plan(request.user, plan), plan)
+                attach(data, plan is not None and can_edit_plan_fully(request.user, plan), plan)
                 response.content = json.dumps(data, ensure_ascii=False).encode('utf-8')
             return response
         return wrapped

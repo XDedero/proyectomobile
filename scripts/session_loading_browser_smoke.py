@@ -20,6 +20,8 @@ def check_browser(url, directory):
             device = playwright.devices['iPhone 13'] if use_webkit else {}
             context = browser.new_context(**device)
             page = context.new_page()
+            held_scripts = []
+            page.route('**/mobileApp/auth.js?*', lambda route: held_scripts.append(route), times=1)
             page.add_init_script('''
                 if (location.pathname === '/') {
                     window.sessionChecks = 0;
@@ -61,8 +63,14 @@ def check_browser(url, directory):
                 }'''), 'The loading circle did not rotate.'
                 assert not page.evaluate('window.loginWasVisible')
 
-            page.goto(url)
-            assert_loading(1)
+            page.goto(url, wait_until='commit')
+            page.wait_for_function('window.sessionChecks === 1', polling=50)
+            assert held_scripts and not page.evaluate('Boolean(window.appAuth)')
+            # An account change before the auth module loads must supersede the early response.
+            page.evaluate("window.dispatchEvent(new StorageEvent('storage', {key: 'planos.auth.change'}))")
+            page.evaluate('window.releaseSessionCheck()')
+            held_scripts.pop().continue_()
+            assert_loading(2)
             page.evaluate('window.releaseSessionCheck()')
             expect(login).to_be_visible()
             expect(loading).to_be_hidden()

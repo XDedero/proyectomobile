@@ -4,6 +4,8 @@
     const viewerSection = document.getElementById('dxfViewerSection');
     const motorList = document.getElementById('motorList');
     const motorCard = document.getElementById('selectedMotorCard');
+    const excelFileInput = document.getElementById('excelFileInput');
+    excelFileInput.accept = window.workbookFields.buttonUploadAccept;
     let busy = false;
     let revision = 0;
     let pendingAssignment = null;
@@ -46,7 +48,7 @@
         if (file) {
             const token = document.cookie.split('; ').find((entry) => entry.startsWith('csrftoken='))?.slice(10);
             const body = new FormData();
-            body.append('file', await window.workbookFields.normalizeUpload(file));
+            body.append('file', await window.workbookFields.normalizeButtonUpload(file));
             options.method = 'POST';
             options.body = body;
             options.headers = { 'X-CSRFToken': decodeURIComponent(token || '') };
@@ -65,11 +67,6 @@
             throw new Error(data.error || 'No se pudo completar la operación.');
         }
         return data;
-    }
-
-    function validateFile(file, extension) {
-        if (!file.name.toLowerCase().endsWith(extension)) throw new Error(`Solo se admiten archivos ${extension}.`);
-        if (!file.size || file.size > 20 * 1024 * 1024) throw new Error('Seleccione un archivo con contenido y de hasta 20 MB.');
     }
 
     function selectedMotor() {
@@ -232,7 +229,6 @@
         if (!file || !assignment || busy || !permissions().can_assign) return;
         const currentRevision = revision;
         try {
-            validateFile(file, '.xlsx');
             setBusy(true, 'Validando y guardando el Excel del motor…');
             const { motor } = await request(assignment.url, file);
             if (currentRevision !== revision || appState.currentPlan?.id !== assignment.planId) return;
@@ -272,7 +268,8 @@
 
     async function openSelectedButton() {
         const motor = selectedMotor();
-        if (motor?.show_description || motor?.maintenance || motor?.maintenance_required) await showButtonDetails();
+        if (motor?.show_description || motor?.maintenance || motor?.maintenance_required || motor?.has_maintenance_defects ||
+            motor?.has_unscheduled_maintenance_result) await showButtonDetails();
         else if (motor?.excel) await showPreview();
         else if (motor?.can_edit && !busy && permissions().can_assign) chooseExcel();
     }
@@ -312,13 +309,24 @@
     let placementOptions = null;
     viewer.onPlace = async (svg_x, svg_y) => {
         const plan = appState.currentPlan;
-        if (!plan || busy || !placing || !permissions().can_assign) return;
+        if (!plan || busy || !placing) return;
         const currentRevision = revision;
         const options = placementOptions;
         const source = options?.origin === 'copy' ? plan.motors.find(item => item.id === options.copy_button_id) : null;
         const isCurrent = () => currentRevision === revision && appState.currentPlan === plan;
         const number = plan.motors.length + 1;
         const position = { svg_x, svg_y, name: `Botón ${number}` };
+        const placementError = window.planSectors?.placementError(options?.sector_id, position);
+        if (placementError) {
+            status.textContent = placementError;
+            if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(placementError, true);
+            return;
+        }
+        if (options?.reassignButtonId) {
+            if (await moveMotor(options.reassignButtonId, {svg_x, svg_y, sector_id: options.sector_id})) setMode('explore');
+            return;
+        }
+        if (!permissions().can_assign) return;
         let openPiece = false;
         setMode('explore');
         errorNoPlanAlert.style.display = 'none';
@@ -360,6 +368,7 @@
     };
     async function setMode(mode, placement = null) {
         if (mode === 'move' && !permissions().can_change_plan) return;
+        if (mode === 'add' && !(placement?.reassignButtonId ? permissions().can_change_plan : permissions().can_assign)) return;
         if (mode === 'add' && window.planExcel) {
             const current = appState.currentPlan;
             const options = placement || await window.planExcel.newButtonOptions();
@@ -376,10 +385,17 @@
         document.getElementById('btnMoveCadMarker').setAttribute('aria-pressed', String(viewer.moving));
         window.projectWorkspace?.modeChanged(mode, placement?.origin === 'copy');
         status.textContent = placing ? (placement?.origin === 'copy' ? 'Elige dónde colocar la copia del botón.' : 'Toque el plano donde desea añadir el botón.') : viewer.moving ? 'Arrastre un botón hasta su nueva ubicación.' : 'Puede recorrer el plano.';
+        const sector = appState.currentPlan?.sectors?.find(item => item.id === placementOptions?.sector_id);
+        if (placing && sector) {
+            status.textContent = placement?.reassignButtonId ? `Reubica el botón dentro del sector «${sector.name}».`
+                : `Coloca el botón dentro del sector «${sector.name}».`;
+            if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus(status.textContent);
+        }
     }
     document.getElementById('btnAddCadMarker').addEventListener('click', () => setMode(placing ? 'explore' : 'add'));
     document.getElementById('btnMoveCadMarker').addEventListener('click', () => setMode(viewer.moving ? 'explore' : 'move'));
-    viewer.onMove = async (id, position) => {
+    viewer.onMove = moveMotor;
+    async function moveMotor(id, position) {
         const motor = appState.currentPlan?.motors.find((item) => item.id === id);
         if (!motor?.can_edit || busy || !permissions().can_change_plan) return false;
         const currentRevision = revision;
@@ -400,12 +416,15 @@
             viewer.update();
             selectMotor(id);
             window.projectWorkspace?.dirty();
+            if ('sector_id' in position) window.projectWorkspace?.reportStatus('Sector del botón actualizado.');
+            return true;
         } catch (error) { showError(error.message); }
         finally { setBusy(false); }
-    };
+    }
     function activateProject() {
         if (appState.currentPlan && viewImportAutoCAD.classList.contains('active')) {
-            window.projectWorkspace?.activate({ kind: 'dxf', plan: appState.currentPlan, viewport: viewer.container, viewer, setMode, refresh: updateMotorCard, isBusy: () => busy });
+            window.projectWorkspace?.activate({ kind: 'dxf', plan: appState.currentPlan, viewport: viewer.container,
+                viewer, setMode, moveButton: moveMotor, refresh: updateMotorCard, isBusy: () => busy });
             updateMotorCard();
         }
     }

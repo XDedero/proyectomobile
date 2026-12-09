@@ -3,7 +3,7 @@
     const nativeFetch=window.fetch.bind(window), DB='reloncavi-offline-v1';
     const MiB=1024*1024, maxFile=40*MiB, maxDownloads=240*MiB;
     const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('reloncavi-account'):null;
-    let account=null, unavailable=false, syncing=false, disconnected=!navigator.onLine;
+    let account=null, unavailable=false, syncing=false, disconnected=!navigator.onLine, seq=0;
     const emit=()=>window.dispatchEvent(new Event('pwa-state-changed'));
     const opening=new Promise((resolve,reject)=>{
         const request=indexedDB.open(DB,3);
@@ -108,11 +108,119 @@
     });
     const key=url=>`${account.id}|${new URL(url,location.href).href}`;
     const eligible=path=>/^\/api\/(?:plans\/(?:\d+\/(?:drawing\.svg)?)?|pdf\/plans\/(?:\d+\/(?:source\.pdf)?)?|pdf\/workbooks\/(?:\d+\/(?:metadata\/|cells\/|download\/))?|projects\/|projects\/(?:pdf|dxf)\/\d+\/(?:sectors\/|version\/)|buttons\/(?:pdf|dxf)\/\d+\/details\/)$/u.test(path);
-    const proxyUnavailable=response=>[502,503,504].includes(response.status)&&!response.headers.has('X-Reloncavi-User');
-    async function pending() {
-        if(!account) return [];
-        const rows=await all('outbox');
-        return account ? rows.filter(row=>row.user===account.id) : [];
+    const proxyUnavailable=response=>[500,502,503,504].includes(response.status)&&!response.headers.has('X-Reloncavi-User');
+    const pending=async()=>account?(await all('outbox')).filter(row=>row.user===account.id):[];
+    const isProject=row=>row.kind==='project'||row.kind==='project-save';
+    const projectUnavailable=error=>transportFailure(error)||[500,502,503,504].includes(error.status);
+    function newToken() {
+        const bytes=crypto.getRandomValues(new Uint8Array(16));
+        bytes[6]=(bytes[6]&15)|64;
+        bytes[8]=(bytes[8]&63)|128;
+        const hex=Array.from(bytes,value=>value.toString(16).padStart(2,'0')).join('');
+        return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
+    }
+
+    function projectOwner() {
+        if(!account||account.id!==appState.user?.id) throw new Error('Inicia sesión con la cuenta del borrador para guardarlo en este dispositivo.');
+        return account.id;
+    }
+
+    async function createProjectDraft(file, format) {
+        await ready;
+        const user=projectOwner(), token=newToken();
+        const row={
+            key:`${user}|project|${token}`,user,token,time:Date.now(),seq:++seq,revision:0,kind:'project',
+            url:'/api/projects/sync-new/',format,file,name:file.name,markers:[],sectors:[],
+            editing:format==='pdf',
+        };
+        await put('outbox',row);
+        emit();
+        return row;
+    }
+
+    async function updateProjectDraft(row, fields) {
+        const owner=projectOwner();
+        const next={...row,...fields,revision:row.revision+1};
+        await updateStores(['outbox'],(tx,abort)=>{
+            const store=tx.objectStore('outbox'), request=store.get(row.key);
+            request.onsuccess=()=>{
+                const latest=request.result;
+                if(latest?.user!==owner||latest.revision!==row.revision||(!latest.editing&&!latest.conflict)) {
+                    abort('El borrador cambió en otra pestaña. Vuelve a abrirlo desde los pendientes.');
+                    return;
+                }
+                store.put(next);
+            };
+        });
+        emit();
+        return next;
+    }
+
+    async function queuePlanMutation(plan, mutation) {
+        await ready;
+        const user=projectOwner(), projectDetail=plan.detail_url;
+        if(mutation.op==='delete-marker'&&mutation.markerId<0) {
+            const rows=(await pending()).filter(row=>
+                row.kind==='plan-mutation'&&row.projectDetail===projectDetail&&
+                (row.mutation.tempId===mutation.markerId||row.mutation.markerId===mutation.markerId)
+            );
+            for(const row of rows) await remove('outbox',row.key);
+            emit();
+            return null;
+        }
+        const row={
+            key:`${user}|plan-mutation|${projectDetail}|${newToken()}`,
+            user,time:Date.now(),seq:++seq,kind:'plan-mutation',projectDetail,mutation,
+        };
+        await put('outbox',row);
+        emit();
+        return row;
+    }
+
+    async function queueProjectSave(plan, token, fallback=null) {
+        await ready;
+        const user=projectOwner(), key=`${user}|project-save|${plan.save_project_url}`;
+        const base={
+            key,user,time:Date.now(),seq:++seq,kind:'project-save',url:plan.save_project_url,
+            name:plan.name,detail:plan.detail_url,previouslySaved:Boolean(plan.saved_at),
+            publishedDetail:plan.published_detail_url||plan.detail_url,conflict:null,
+        };
+        await updateStores(['outbox'],tx=>{
+            const store=tx.objectStore('outbox'), request=store.get(key);
+            request.onsuccess=()=>{
+                const existing=request.result;
+                store.put({
+                    ...base,
+                    token:existing&&!existing.conflict?existing.token:token,
+                    fallback:fallback||existing?.fallback||null,
+                });
+            };
+        });
+        emit();
+    }
+
+    function buildDraftFormData(token, data) {
+        const body=new FormData();
+        body.append('file',data.file);
+        body.append('format',data.format||'pdf');
+        body.append('sync_token',token);
+        const payload={
+            name:data.name,sectors:data.sectors||[],
+            ...(data.display_settings?{display_settings:data.display_settings}:{}),
+            markers:(data.markers||[]).map(({sheet,...marker},index)=>{
+                if(sheet) body.append(`marker_${index}`,sheet);
+                return marker;
+            }),
+        };
+        body.append('draft',JSON.stringify(payload));
+        if(data.listing) body.append('listing',data.listing);
+        return body;
+    }
+
+    function syncProject(row, headers) {
+        headers.set('X-Project-Sync-Token',row.token);
+        const body=row.kind==='project'?buildDraftFormData(row.token,row):undefined;
+        return nativeFetch(row.url,{method:'POST',credentials:'same-origin',headers,body});
     }
     const downloadedFile=(owner,url)=>storage('downloadFiles','readonly',
         store=>store.index('accountUrl').get(owner+'|'+new URL(url,location.href).href));
@@ -259,8 +367,8 @@
     async function overlay(url,response) {
         if(!account||!response.headers.get('Content-Type')?.includes('json')) return response;
         const rows=await pending();
-        const sectorRows=rows.filter(row=>!row.synced && row.kind==='sector' && (url.pathname===row.url || url.pathname===row.detail));
-        const workbook=rows.find(row=>!row.synced && row.kind==='workbook' && url.pathname===row.metadataUrl);
+        const sectorRows=rows.filter(row=>row.kind==='sector' && (url.pathname===row.url || url.pathname===row.detail));
+        const workbook=rows.find(row=>row.kind==='workbook' && url.pathname===row.metadataUrl);
         if(!sectorRows.length&&!workbook) return response;
         const data=await response.json();
         if(Array.isArray(data.sectors)) {
@@ -268,10 +376,14 @@
                 const id=row.body.sector?.id||row.body.id;
                 data.sectors=data.sectors.filter(sector=>sector.id!==id);
                 if(row.body.action==='save') data.sectors.push(row.body.sector);
+                else clearSectorAssignments(data,id);
             }
         }
         if(workbook) data.offline_pending=true;
         return offlineResponse(data);
+    }
+    function clearSectorAssignments(data,id) {
+        for(const button of data.markers||data.motors||[]) if(button.sector_id===id) button.sector_id='';
     }
     window.fetch=async (input,options={})=>{
         const url=new URL(input instanceof Request?input.url:input,location.href);
@@ -301,16 +413,16 @@
             try {
                 const response=await send();
                 if(url.pathname.startsWith('/api/')) {disconnected=proxyUnavailable(response);emit();}
-                if(proxyUnavailable(response)) throw new TypeError('La aplicación está temporalmente sin conexión.');
                 return response;
             } catch(error) {
                 if(error.name!=='AbortError' && !error.status && url.pathname.startsWith('/api/')) {disconnected=true;emit();}
                 throw error;
             }
         }
-        // Check the server while the local store opens, but finish loading the
-        // cached identity before applying the response or falling back offline.
-        const sessionRequest=url.pathname==='/api/auth/session/' ? send() : null;
+        // The home page can start its first request before loading any modules.
+        // Wait for the cached identity before applying it or falling back offline.
+        const sessionRequest=url.pathname==='/api/auth/session/'&&method==='GET'
+            ? (window.appStartupSession?.take()||send()) : null;
         sessionRequest?.catch(()=>{});
         await ready;
         const owner=account?.id;
@@ -346,103 +458,52 @@
     async function queue(kind,url,body,extra={}) {
         await ready;
         if(!account) throw new Error('Inicia sesión con conexión antes de guardar cambios sin señal.');
-        const owner=account.id;
-        if(owner!==appState.user?.id) throw new Error('La sesión cambió. Vuelve a abrir el plano con tu cuenta.');
-        const identifier=kind==='sector'?(body.sector?.id||body.id):kind==='project-save'?'save':'cells';
-        const entryKey=`${owner}|${url}|${identifier}`;
-        await updateStores(['meta','outbox'],(tx,abort)=>{
-            const session=tx.objectStore('meta').get('session');
-            session.onsuccess=()=>{
-                if(session.result?.user?.id!==owner) return abort('La sesión cambió antes de guardar el cambio.');
-                const outbox=tx.objectStore('outbox');
-                const previous=outbox.get(entryKey);
-                previous.onsuccess=()=>{
-                    const prior=previous.result;
-                    const old=prior?.synced ? null : prior;
-                    if(old?.conflict) return abort('Hay un conflicto pendiente. Exporta el borrador antes de continuar.');
-                    if(old && kind==='sector') body={...body,previous:old.body.previous};
-                    if(old && kind==='workbook') {
-                        if(old.body.revision!==body.revision) return abort('La versión del Excel cambió. Revisa los cambios pendientes.');
-                        const cells=new Map([...old.body.edits,...body.edits].map(edit=>[`${edit.sheet}:${edit.row}:${edit.col}`,edit]));
-                        body={...body,edits:[...cells.values()]};
-                    }
-                    outbox.put({key:entryKey,user:owner,kind,url,body,time:prior?.time||Date.now(),...extra});
-                };
-            };
-        });
+        const identifier=kind==='sector'?(body.sector?.id||body.id):'cells';
+        const entryKey=`${account.id}|${url}|${identifier}`;
+        const old=await get('outbox',entryKey);
+        if(old?.conflict) throw new Error('Hay un conflicto pendiente. Exporta el borrador antes de continuar.');
+        if(old && kind==='sector') body={...body,previous:old.body.previous};
+        if(old && kind==='workbook') {
+            if(old.body.revision!==body.revision) throw new Error('La versión del Excel cambió. Revisa los cambios pendientes.');
+            const cells=new Map([...old.body.edits,...body.edits].map(edit=>[`${edit.sheet}:${edit.row}:${edit.col}`,edit]));
+            body={...body,edits:[...cells.values()]};
+        }
+        await put('outbox',{key:entryKey,user:account.id,kind,url,body,time:old?.time||Date.now(),seq:++seq,...extra});
         emit();return body;
     }
-    function transportFailure(error) {return error instanceof TypeError||error.name==='NetworkError'||!navigator.onLine||(disconnected&&!error.status);}
+    function transportFailure(error) {return error instanceof TypeError||error?.name==='NetworkError'||Boolean(error?.isNetworkError)||!navigator.onLine||(disconnected&&!error?.status);}
     const enqueue=(...args)=>navigator.locks?navigator.locks.request('reloncavi-outbox',()=>queue(...args)):queue(...args);
-    function draftInfo(plan) {
-        return plan?.is_draft ? { id: plan.id, kind: plan.kind, detail: plan.detail_url, publishedId: plan.original_plan_id,
-            name: plan.name, version: plan.draft_version } : null;
-    }
-    async function projectSaveRequest(plan,send) {
-        const path=new URL(plan.save_project_url,location.href).pathname;
-        const draft=draftInfo(plan);
-        const rows=await pending();
-        const hasPendingDraft=Boolean(draft?.detail)&&rows.some(row=>!row.synced&&row.draft?.detail===draft.detail);
-        if(!disconnected&&navigator.onLine&&!hasPendingDraft) {
-            try {return await send();} catch(error) {if(!transportFailure(error)) throw error;}
-        }
-        await enqueue('project-save',path,{},{detail:new URL(plan.detail_url,location.href).pathname,
-            draft,planName:plan.name,planKind:plan.kind,planId:plan.original_plan_id||plan.id,
-            cloudKey:plan.cloud_key||'',cloudOrigin:plan.cloud_origin||''});
-        if(!navigator.onLine) disconnected=true;
-        emit();
-        return {offline_pending:true,saved:{cloud_status:'pending',cloud_stage:'local',cloud_progress:0,cloud_error:''}};
-    }
-    async function invalidatePlanCache(plan) {
-        await ready;
-        const owner=account?.id;
-        if(!owner||!plan) return;
-        const planId=plan.original_plan_id||plan.id;
-        const copies=await all('downloads');
-        for(const copy of copies) {
-            if(copy.user!==owner) continue;
-            if(plan.kind&&copy.kind!==plan.kind) continue;
-            const sameId=planId&&copy.plan_id===planId;
-            const sameKey=plan.cloud_key&&copy.cloud_key===plan.cloud_key;
-            const sameOrigin=plan.cloud_origin&&copy.cloud_origin===plan.cloud_origin;
-            if(sameId||sameKey||sameOrigin) await clearDownloadedPlan(copy).catch(()=>{});
-        }
-        const targets=new Set([plan.detail_url,plan.published_detail_url,
-            planId&&plan.kind?`/api/${plan.kind==='pdf'?'pdf/':''}plans/${planId}/`:null,
-            '/api/projects/'].filter(Boolean).map(item=>new URL(item,location.href).pathname));
-        for(const info of await all('readinfo')) {
-            if(!info.key.startsWith(owner+'|')) continue;
-            const pathname=new URL(info.key.slice(String(owner).length+1)).pathname;
-            if(targets.has(pathname)) await removeRead(info.key).catch(()=>{});
-        }
-    }
     async function sectorRequest(context,body,send) {
-        const path=new URL(context.plan.sectors_url,location.href).pathname;
+        const draftPlan=Boolean(context.plan.is_draft);
         const rows=await pending();
-        const alreadyQueued=rows.some(row=>row.url===path && row.kind==='sector' && !row.synced);
+        const alreadyQueued=rows.some(row=>row.url===context.plan.sectors_url && row.kind==='sector');
         if(!alreadyQueued) {
-            try {return await send();} catch(error) {if(!transportFailure(error)) throw error;}
+            try {return await send();} catch(error) {if(!(draftPlan?projectUnavailable(error):transportFailure(error))) throw error;}
         }
+        const path=new URL(context.plan.sectors_url,location.href).pathname;
         await enqueue('sector',path,body,{detail:new URL(context.plan.detail_url,location.href).pathname,
-            draft:draftInfo(context.plan)});
+            projectDetail:draftPlan?context.plan.detail_url:null});
         const sectors=(context.plan.sectors||[]).filter(sector=>sector.id!==(body.sector?.id||body.id));
         if(body.action==='save') sectors.push(body.sector);
         disconnected=true;emit();
         return {sectors,offline_pending:true};
     }
     async function workbookRequest(metadata,body,send) {
+        const plan=window.projectWorkspace?.active?.plan;
+        const draftPlan=Boolean(metadata.is_draft&&plan?.is_draft);
+        if(metadata.is_draft&&!draftPlan) {
+            try {return await send();} catch(error) {
+                if(!transportFailure(error)) throw error;
+                throw new Error('Se requiere conexión para editar este Excel. Sus cambios siguen abiertos; el plano se confirma con Guardar plano.');
+            }
+        }
         const url=metadata.save_url||`/api/pdf/workbooks/${metadata.id}/save/`;
         const rows=await pending();
-        const related=rows.find(row=>row.url===url);
-        if(!related || related.synced) {
-            try {return await send();} catch(error) {if(!transportFailure(error)) throw error;}
+        if(!rows.some(row=>row.url===url)) {
+            try {return await send();} catch(error) {if(!(draftPlan?projectUnavailable(error):transportFailure(error))) throw error;}
         }
-        const draft=metadata.is_draft ? draftInfo(window.projectWorkspace?.active?.plan) : null;
-        if(metadata.is_draft && !draft) throw new Error('Abre el plano de este Excel para guardar sus cambios sin conexión.');
-        if(related?.synced && related.resultRevision !== body.revision) {
-            throw new Error('Vuelve a abrir el Excel para continuar desde la versión sincronizada.');
-        }
-        await enqueue('workbook',url,body,{draft,metadataUrl:`/api/pdf/workbooks/${metadata.id}/metadata/`});
+        await enqueue('workbook',url,body,{metadataUrl:metadata.metadata_url||`/api/pdf/workbooks/${metadata.id}/metadata/`,
+            projectDetail:draftPlan?plan.detail_url:null});
         disconnected=true;emit();
         return {...metadata,offline_pending:true};
     }
@@ -452,6 +513,7 @@
             if(detail) {
                 const data=JSON.parse(await detail.body.text());
                 data.sectors=result.sectors;
+                if(row.body.action==='delete') clearSectorAssignments(data,row.body.id);
                 await updateStores(['downloadFiles'],tx=>{
                     const files=tx.objectStore('downloadFiles');
                     for(const [url,value] of [[row.detail,data],[row.url,{sectors:result.sectors}]]) {
@@ -475,6 +537,7 @@
             let value;
             if(row.kind==='sector' && [row.detail,row.url].includes(url.pathname)) {
                 value=JSON.parse(new TextDecoder().decode(cached.body));value.sectors=result.sectors;
+                if(row.body.action==='delete') clearSectorAssignments(value,row.body.id);
             } else if(row.kind==='workbook' && url.pathname===row.metadataUrl) value=result;
             else if(row.kind==='workbook' && url.pathname===row.metadataUrl.replace('metadata/','cells/')) {
                 value=JSON.parse(new TextDecoder().decode(cached.body));value.revision=result.revision;
@@ -490,11 +553,55 @@
             if(value) {cached.body=new TextEncoder().encode(JSON.stringify(value)).buffer;cached.time=Date.now();await writeRead(cached);}
         }
     }
+    async function canRecoverProject(allRows, projectDetail) {
+        if(!projectDetail) return false;
+        const saveRow=allRows.find(item=>item.kind==='project-save'&&item.detail===projectDetail);
+        if(!saveRow?.fallback?.file) return false;
+        if(!saveRow.previouslySaved) return true;
+        if(!saveRow.publishedDetail) return false;
+        const pub=await nativeFetch(saveRow.publishedDetail,{credentials:'same-origin',cache:'no-store'});
+        return pub.status===404;
+    }
+    async function clearProjectChanges(projectDetail) {
+        for(const item of (await pending()).filter(change=>!isProject(change)&&change.projectDetail===projectDetail)) {
+            await remove('outbox',item.key);
+        }
+    }
+    async function resolvePendingMarkerLinks(projectDetail, tempId, serverMarker) {
+        for(const item of await pending()) {
+            if(item.kind!=='plan-mutation'||item.projectDetail!==projectDetail||item.mutation.markerId!==tempId) continue;
+            const url=item.mutation.op==='delete-marker'?serverMarker.delete_url:serverMarker.update_url;
+            await put('outbox',{...item,mutation:{...item.mutation,markerId:serverMarker.id,url}});
+        }
+    }
+    function sendPlanMutation(row, headers, createdMarkers) {
+        const mutation=row.mutation;
+        if(mutation.op==='create-marker') {
+            if(mutation.file) {
+                const body=new FormData();
+                body.append('file',mutation.file);
+                const payload={...mutation.position,...(mutation.options||{})};
+                if(payload.origin==='upload') body.append('placement',JSON.stringify(payload));
+                else for(const [key,value] of Object.entries(payload)) if(value!==undefined) body.append(key,value);
+                return nativeFetch(mutation.url,{method:'POST',credentials:'same-origin',headers,body});
+            }
+            headers.set('Content-Type','application/json');
+            return nativeFetch(mutation.url,{method:'POST',credentials:'same-origin',headers,
+                body:JSON.stringify({...mutation.position,...(mutation.options||{})})});
+        }
+        headers.set('Content-Type','application/json');
+        let targetUrl=mutation.url;
+        if(mutation.markerId<0) {
+            const created=createdMarkers.get(mutation.markerId);
+            if(!created) return Promise.resolve(new Response(JSON.stringify({error:'No se encontró el botón creado localmente.'}),{status:404,headers:{'Content-Type':'application/json'}}));
+            targetUrl=mutation.op==='delete-marker'?created.delete_url:created.update_url;
+        }
+        return nativeFetch(targetUrl,{method:'POST',credentials:'same-origin',headers,body:JSON.stringify(mutation.data||{})});
+    }
     async function sync() {
         if(syncing||!navigator.onLine) return;
         await ready;
-        const rows=await pending();
-        if(syncing||!account||!rows.some(row=>!row.synced)) return;
+        if(!account||!(await pending()).some(row=>!row.editing&&!row.conflict)) return;
         const owner=account.id;
         syncing=true;emit();
         try {
@@ -502,73 +609,102 @@
             if(!session.ok) return;
             const data=await session.json();
             if(!account||data.user?.id!==account.id) throw new Error('Inicia sesión con la misma cuenta para sincronizar los borradores.');
-            const rank=row=>row.kind==='project-save'?1:0;
-            const blockedDrafts=new Set(rows.filter(row=>row.conflict&&row.draft?.detail).map(row=>row.draft.detail));
-            for(const row of rows.sort((a,b)=>rank(a)-rank(b)||a.time-b.time)) {
-                if(row.conflict||row.synced||row.user!==owner) continue;
+            const createdMarkers=new Map(), missingDrafts=new Set();
+            const rows=(await pending()).sort((a,b)=>Number(isProject(a))-Number(isProject(b))||a.time-b.time||(a.seq||0)-(b.seq||0));
+            for(const row of rows) {
+                if(row.conflict||row.editing) continue;
                 if(account?.id!==owner) break;
-                if(row.kind==='project-save'&&row.draft?.detail&&blockedDrafts.has(row.draft.detail)) continue;
-                const body=row.kind==='project-save'?{offline_sync:true}:(row.draft?{...row.body,offline_draft:row.draft}:row.body);
-                const response=await nativeFetch(row.url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner)},body:JSON.stringify(body)});
+                const currentRow=await get('outbox',row.key);
+                if(!currentRow) continue;
+                if(row.kind==='plan-mutation') {
+                    if(missingDrafts.has(row.projectDetail)) { await remove('outbox',row.key); continue; }
+                    const headers=new Headers({'X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner)});
+                    const response=await sendPlanMutation(row,headers,createdMarkers);
+                    if(response.status===404 && await canRecoverProject(rows,row.projectDetail)) {
+                        missingDrafts.add(row.projectDetail);
+                        await remove('outbox',row.key);
+                        continue;
+                    }
+                    if(!response.ok) {
+                        const result=await response.json().catch(()=>({}));
+                        if([400,403,404,409].includes(response.status)) {
+                            row.conflict=result.error||'El contenido cambió o ya no tienes permiso. Conservamos tu borrador.';
+                            await put('outbox',row);continue;
+                        }
+                        throw new Error(result.error||'La sincronización no se completó. El borrador se conserva.');
+                    }
+                    const result=await response.json();
+                    if(row.mutation.op==='create-marker'&&result.marker) {
+                        createdMarkers.set(row.mutation.tempId,result.marker);
+                        await resolvePendingMarkerLinks(row.projectDetail,row.mutation.tempId,result.marker);
+                    }
+                    await remove('outbox',row.key);
+                    continue;
+                }
+                let recovered=false;
+                if(row.kind==='project-save') {
+                    if(missingDrafts.has(row.detail)) await clearProjectChanges(row.detail);
+                    else {
+                        const blockers=(await pending()).filter(change=>!isProject(change)&&change.projectDetail===row.detail);
+                        const conflicted=blockers.find(change=>change.conflict);
+                        if(conflicted) {
+                            row.conflict=conflicted.conflict;
+                            await put('outbox',row);continue;
+                        }
+                        if(blockers.length) continue;
+                    }
+                } else if(row.projectDetail&&missingDrafts.has(row.projectDetail)) {
+                    await remove('outbox',row.key);continue;
+                }
+                const headers=new Headers({'X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner)});
+                if(!isProject(row)) headers.set('Content-Type','application/json');
+                let response;
+                if(row.kind==='project-save'&&missingDrafts.has(row.detail)&&row.fallback?.file) {
+                    recovered=true;
+                    headers.set('X-Project-Sync-Token',row.token);
+                    response=await nativeFetch('/api/projects/sync-new/',{method:'POST',credentials:'same-origin',headers,body:buildDraftFormData(row.token,row.fallback)});
+                } else {
+                    response=await (isProject(row)?syncProject(row,headers):
+                        nativeFetch(row.url,{method:'POST',credentials:'same-origin',headers,body:JSON.stringify(row.body)}));
+                    if(response.status===404&&row.kind==='project-save'&&await canRecoverProject(rows,row.detail)) {
+                        missingDrafts.add(row.detail);
+                        await clearProjectChanges(row.detail);
+                        recovered=true;
+                        const retryHeaders=new Headers({'X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner),'X-Project-Sync-Token':row.token});
+                        response=await nativeFetch('/api/projects/sync-new/',{method:'POST',credentials:'same-origin',headers:retryHeaders,body:buildDraftFormData(row.token,row.fallback)});
+                    } else if(response.status===404&&!isProject(row)&&await canRecoverProject(rows,row.projectDetail)) {
+                        missingDrafts.add(row.projectDetail);
+                        await remove('outbox',row.key);
+                        continue;
+                    }
+                }
                 if(!response.ok) {
                     const result=await response.json().catch(()=>({}));
                     if([400,403,404,409].includes(response.status)) {
-                        const conflict=result.error||(row.kind==='project-save'
-                            ?'Otro usuario guardó cambios más recientes en la nube. Revisa o exporta tu borrador antes de continuar.'
-                            :'El contenido cambió o ya no tienes permiso. Conservamos tu borrador.');
-                        await settleOutboxRow(row,{...row,conflict});
-                        if(row.draft?.detail) blockedDrafts.add(row.draft.detail);
-                        if(row.kind==='project-save') window.dispatchEvent(new CustomEvent('pwa-cloud-conflict',{detail:{row,error:conflict}}));
-                        continue;
+                        row.conflict=result.error||'El contenido cambió o ya no tienes permiso. Conservamos tu borrador.';
+                        await put('outbox',row);continue;
                     }
                     throw new Error(result.error||'La sincronización no se completó. El borrador se conserva.');
                 }
                 const result=await response.json();
-                if(row.kind==='project-save') {
-                    await settleOutboxRow(row,null);
-                    if(row.draft) {
-                        for(const item of await pending()) {
-                            if(item.synced&&item.draft?.id===row.draft.id&&item.draft.kind===row.draft.kind&&item.draft.version===row.draft.version) {
-                                await remove('outbox',item.key);
-                            }
-                        }
-                    }
-                    const rememberedPlan=result.published_plan||result.plan||{};
-                    const syncedId=rememberedPlan.id||row.draft?.publishedId||row.planId||row.draft?.id;
-                    const syncedKind=rememberedPlan.kind||row.planKind||row.draft?.kind||'pdf';
-                    const syncedKey=rememberedPlan.cloud_key||row.cloudKey||'';
-                    const syncedOrigin=rememberedPlan.cloud_origin||row.cloudOrigin||'';
-                    await invalidatePlanCache({kind:syncedKind,id:syncedId,
-                        original_plan_id:row.draft?.publishedId||row.planId,
-                        cloud_key:syncedKey,cloud_origin:syncedOrigin,detail_url:row.detail}).catch(()=>{});
-                    window.planVersions?.remember?.({
-                        id:syncedId,kind:syncedKind,cloud_key:syncedKey,
-                        project_version:result.saved_at||rememberedPlan.project_version||'',
-                    });
-                    window.dispatchEvent(new CustomEvent('pwa-project-synced',{detail:{row,result}}));
-                } else {
-                    if(!row.draft) await applyResult(row,result).catch(()=>{unavailable=true;});
-                    // Remove only the sent revision, never a newer edit from another tab.
-                    await settleOutboxRow(row,row.draft?{...row,synced:true,resultRevision:result.revision}:null);
+                if(isProject(row)) {
+                    if(!result.plan_id||!['pdf','dxf'].includes(result.kind)) throw new Error('No se pudo confirmar el plano en el servidor. El borrador se conserva.');
+                    const latest=await get('outbox',row.key);
+                    if(!latest||(latest.seq||0)===(row.seq||0)) await remove('outbox',row.key);
+                    window.dispatchEvent(new CustomEvent('offline-project-synced',{detail:{row,result,recovered}}));
+                    continue;
                 }
+                await applyResult(row,result).catch(()=>{unavailable=true;});
+                // Remove only the sent revision, never a newer edit from another tab.
+                const latest=await get('outbox',row.key);
+                if(JSON.stringify(latest?.body)===JSON.stringify(row.body)) await remove('outbox',row.key);
             }
             disconnected=false;
         } finally {syncing=false;emit();}
     }
-    function settleOutboxRow(sent,replacement) {
-        return updateStores(['outbox'],tx=>{
-            const outbox=tx.objectStore('outbox');
-            const current=outbox.get(sent.key);
-            current.onsuccess=()=>{
-                if(JSON.stringify(current.result?.body)!==JSON.stringify(sent.body)) return;
-                if(replacement) outbox.put(replacement);
-                else outbox.delete(sent.key);
-            };
-        });
-    }
     async function draftsFor(metadata) {
         const url=metadata.save_url||`/api/pdf/workbooks/${metadata.id}/save/`;
-        return (await pending()).find(row=>row.url===url && !row.synced);
+        return (await pending()).find(row=>row.url===url);
     }
     async function checkedDownload(url,owner,{optionalExport=false}={}) {
         const target=new URL(url,location.href);
@@ -616,8 +752,7 @@
         if(!copy || copy.user!==owner) return null;
         // A new workbook revision need not invalidate the immutable PDF bytes.
         const samePdf=plan.kind==='pdf'&&plan.source_revision&&copy.source_revision===plan.source_revision;
-        const draftPdf=plan.kind==='pdf'&&plan.is_draft&&copy.plan_id===plan.original_plan_id&&copy.version===plan.draft_version;
-        if(copy.revision!==copyRevision(plan)&&!samePdf&&!draftPdf) return null;
+        if(copy.revision!==copyRevision(plan)&&!samePdf) return null;
         const file=await get('downloadFiles',copy.key+'|'+new URL(copy.source_url,location.href).href);
         return account?.id===owner ? file?.body : null;
     }
@@ -704,31 +839,34 @@
         }
     }
     window.relOffline={
-        nativeFetch,sectorRequest,workbookRequest,projectSaveRequest,invalidatePlanCache,draftsFor,planSource,keepPlan,downloadedPlans,clearDownloadedPlan,
+        nativeFetch,sectorRequest,workbookRequest,draftsFor,planSource,keepPlan,downloadedPlans,clearDownloadedPlan,
+        createProjectDraft,updateProjectDraft,queuePlanMutation,queueProjectSave,projectUnavailable,isProject,newToken,
+        async discardProject(row) {
+            if(projectOwner()!==row.user||syncing) return;
+            await remove('outbox',row.key);
+            emit();
+        },
         get offline(){return disconnected||!navigator.onLine;},
         get unavailable(){return unavailable;},get syncing(){return syncing;},
         async state(){
             await ready;
             const rows=await pending();
-            return {user:account,count:rows.filter(row=>!row.synced).length,rows,syncing,unavailable};
-        },
-        async publishedDraft(plan) {
-            for(const row of await pending()) {
-                if(row.synced && row.draft?.id===plan.id && row.draft.kind===plan.kind &&
-                    row.draft.version===plan.draft_version) await remove('outbox',row.key);
-            }
-            emit();
+            return {user:account,count:rows.length,rows,syncing,unavailable};
         },
         sync:async()=>navigator.locks?navigator.locks.request('reloncavi-outbox',sync):sync(),
-        async exportDrafts(){return JSON.stringify({app:'Reloncaví',exported:new Date().toISOString(),changes:await pending()},null,2);},
-        async discard(){for(const row of await pending()) await remove('outbox',row.key);emit();},
+        async exportDrafts(){return JSON.stringify({app:'Reloncaví',exported:new Date().toISOString(),changes:(await pending()).filter(row=>!isProject(row))},null,2);},
+        async discard(){for(const row of (await pending()).filter(row=>!isProject(row))) await remove('outbox',row.key);emit();},
         async canLogout(){
-            if((await pending()).length){window.relPWA?.open();window.relPWA?.message('Continúa la edición y guarda el plano, o exporta y descarta los borradores antes de cerrar sesión.');return false;}
+            if((await pending()).some(row=>!isProject(row))){window.relPWA?.open();window.relPWA?.message('Hay cambios pendientes. Sincronízalos o exporta y descarta los borradores antes de cerrar sesión.');return false;}
             return true;
         },
     };
     window.addEventListener('online',()=>{disconnected=false;window.relOffline.sync().catch(error=>window.relPWA?.message(error.message));});
     window.addEventListener('offline',()=>{disconnected=true;emit();});
+    window.addEventListener('focus',()=>{if(navigator.onLine) window.relOffline.sync().catch(()=>{});});
+    window.addEventListener('pageshow',()=>{if(navigator.onLine) window.relOffline.sync().catch(()=>{});});
     document.addEventListener('visibilitychange',()=>{if(!document.hidden && navigator.onLine) window.relOffline.sync().catch(()=>{});});
     window.addEventListener('load',()=>window.relOffline.sync().catch(()=>{}));
+    // PostgreSQL can come back while the browser remains connected to the network.
+    setInterval(()=>{if(navigator.onLine) window.relOffline.sync().catch(()=>{});},15000);
 })();

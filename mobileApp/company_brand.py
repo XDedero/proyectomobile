@@ -65,7 +65,7 @@ def product_brand(asset_version):
         'company_name': PRODUCT_NAME,
         'company_identity': '',
         'company_brand_version': str(asset_version),
-        'company_logo': f"{static('mobileApp/img/pwa/icon-512.png')}?v={asset_version}",
+        'company_logo': f"{static('mobileApp/img/pwa/icon-192.png')}?v={asset_version}",
         'company_theme': palette('#0563b3'),
         'is_product_brand': True,
     }

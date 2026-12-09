@@ -6,8 +6,11 @@ import json
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
+from django.core.exceptions import ValidationError
+
 from .models import PdfMarker, PdfPlan, PlanWorkbookSheet, WorkbookDocument
 from .project_service import export_project, open_plan_source
+from .sectors import validate_button_sector
 from .xlsx_package import S, append_sheet, arrange_sheets, package, relpath, resolve, sheet_names, write_sheet_origins
 
 
@@ -173,6 +176,11 @@ def merge_only_additions(plan, user, content=None):
         specs = list(remote.workbook.plan_sheets.values('name', 'is_listing', 'is_primary', 'is_protected', 'listing_order', 'origin_uuid'))
         local_rows = {row.name: row for row in document.plan_sheets.all()}
         new_buttons = list(plan.markers.filter(pk__in=additions).order_by('pk'))
+        try:
+            for button in new_buttons:
+                validate_button_sector(remote, button.sector_id, button.page, (button.x, button.y))
+        except ValidationError:
+            return False
         names = {}
         for button in new_buttons:
             name = button.sheet_name

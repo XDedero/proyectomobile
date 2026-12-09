@@ -126,6 +126,8 @@ def _send(delivery, ttl, schema):
         'body': body[:240],
         'tag': topic,
     }
+    if item.kind == MaintenanceNotification.Kind.UPDATE:
+        payload['type'] = 'app-update'
     headers = {'Topic': topic, 'Urgency': 'normal'}
     if host.endswith(('.notify.windows.com', '.wns.windows.com')):
         headers.update({'X-WNS-Type': 'wns/raw', 'Content-Type': 'application/octet-stream'})

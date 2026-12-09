@@ -78,7 +78,7 @@ def check(url, directory):
                     open_published()
                     expect(page.locator(f'#btn{prefix}SavePlan')).to_be_hidden()
                     owner.locator(f'#btn{prefix}PlanPermissions').click()
-                    owner.locator('.plan-permission-users label', has_text='worker').locator('input').check()
+                    owner.locator('.plan-permission-users label', has_text='worker').locator('select').select_option('add')
                     owner.locator('[data-permission-save]').click()
                     expect(owner.locator('.plan-permissions-dialog')).not_to_be_visible()
                     page.evaluate('projectWorkspace.listSaved({quiet:true,statusOnly:true})')
@@ -145,7 +145,7 @@ def check(url, directory):
                     names = page.evaluate('(projectWorkspace.active.plan.markers || projectWorkspace.active.plan.motors).map(row => row.label || row.name)')
                     assert confirmed in names and temporary not in names and later not in names, names
                     owner.locator(f'#btn{prefix}PlanPermissions').click()
-                    owner.locator('.plan-permission-users label', has_text='worker').locator('input').uncheck()
+                    owner.locator('.plan-permission-users label', has_text='worker').locator('select').select_option('')
                     owner.locator('[data-permission-save]').click()
                     expect(owner.locator('.plan-permissions-dialog')).not_to_be_visible()
                     page.evaluate('projectWorkspace.listSaved({quiet:true,statusOnly:true})')
