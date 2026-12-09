@@ -282,3 +282,111 @@ class ManagementAndVersionTests(TestCase):
         obj.refresh_from_db()
         self.assertEqual(saved.cloud_status, 'synced')
         self.assertEqual(obj.cloud_base_state.get('drive_pair'), new_pair)
+
+    def test_drive_metadata_only_revision_bump_does_not_mark_plan_stale_when_checksums_match(self):
+        from .cloud_save import remote_changed_since_base
+        from .terminal_monitor import retry_cloud_registrations
+
+        plan = self.create_plan()
+        obj = PdfPlan.objects.get(pk=plan['id'])
+        saved_at = self.post(plan['save_project_url']).json()['saved_at']
+        pdf_sha = 'A' * 64
+        xls_sha = 'B' * 64
+        checksums = [obj.cloud_key, 'remote-pdf', pdf_sha.lower(), 'remote-excel', xls_sha.lower()]
+        SavedProject.objects.filter(pdf_plan=obj).update(
+            cloud_status='uploaded',
+            cloud_receipt={
+                'sql': 'SELECT 1;',
+                'pdf_pk': obj.pk,
+                'workbook_version': 'remote-excel:2026-12-09T12:00:00Z',
+                'drive_pair': [obj.cloud_key, 'remote-pdf', '3', 'remote-excel', '9'],
+                'drive_checksums': checksums,
+                'base_state': {'buttons': {}},
+            },
+        )
+        saved = SavedProject.objects.get(pdf_plan=obj)
+        PdfPlan.objects.filter(pk=obj.pk).update(
+            cloud_origin='remote-pdf',
+            cloud_workbook_version='remote-excel:2026-12-09T12:00:00Z',
+            cloud_snapshot='snapshot-' + obj.cloud_key,
+        )
+        with patch('mobileApp.terminal_monitor.is_monitor_enabled', return_value=True), \
+                patch('mobileApp.terminal_monitor.enqueue_sync_task', side_effect=lambda fn: fn()), \
+                patch('mobileApp.terminal_monitor.run_supabase_sql_sync', return_value=True):
+            retry_cloud_registrations([saved.pk])
+
+        obj.refresh_from_db()
+        self.assertEqual(obj.cloud_base_state.get('drive_checksums'), checksums)
+
+        metadata_bumped_remote = {
+            'id': 'remote-pdf', 'name': 'Plano.pdf', 'date': '2026-12-09T18:50:00Z',
+            'excelId': 'remote-excel', 'excelName': 'Equipos.xlsx', 'projectKey': obj.cloud_key,
+            'pdfRevision': '4', 'excelRevision': '10',
+            'pdfChecksum': pdf_sha.lower(), 'excelChecksum': xls_sha.lower(),
+        }
+        with patch('mobileApp.cloud_projects.cloud_project_reference', return_value=metadata_bumped_remote):
+            result = self.client.get(plan['version_url'], {'version': saved_at}).json()
+            self.assertFalse(result['remote'])
+            self.assertFalse(result['stale'])
+            with patch('mobileApp.cloud_projects.open_cloud_project') as mock_restore:
+                refreshed = self.post(result['refresh_url'])
+            self.assertEqual(refreshed.status_code, 200)
+            mock_restore.assert_not_called()
+            with patch('mobileApp.cloud_projects.read_cloud_snapshot') as mock_snapshot:
+                reused, warning = open_cloud_project('remote-pdf', self.owner)
+            self.assertEqual(reused.pk, obj.pk)
+            self.assertEqual(warning, '')
+            mock_snapshot.assert_not_called()
+            self.assertFalse(remote_changed_since_base(obj))
+
+        content_changed_remote = {**metadata_bumped_remote, 'excelChecksum': 'c' * 64}
+        with patch('mobileApp.cloud_projects.cloud_project_reference', return_value=content_changed_remote), \
+                patch('mobileApp.cloud_projects.open_cloud_project', return_value=(obj, '')) as mock_restore:
+            result = self.client.get(plan['version_url'], {'version': saved_at}).json()
+            self.assertTrue(result['remote'])
+            self.assertTrue(result['stale'])
+            refreshed = self.post(result['refresh_url'])
+            self.assertEqual(refreshed.status_code, 200)
+            mock_restore.assert_called_once()
+
+    def test_publish_stores_drive_checksums_and_ignores_metadata_version_bumps(self):
+        from . import terminal_monitor as monitor
+
+        plan = self.create_plan()
+        obj = PdfPlan.objects.get(pk=plan['id'])
+        pdf_sha = 'D' * 64
+        xls_sha = 'E' * 64
+        with (
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task') as queue,
+            patch.object(monitor, '_sync_pdf_plan_worker', return_value={
+                'drive_file_id': 'remote-pdf', 'modified_time': '2026-12-09T12:00:00Z',
+                'drive_version': '5', 'sha256_checksum': pdf_sha, 'action': 'created',
+            }),
+            patch.object(monitor, '_sync_workbook_worker', return_value={
+                'drive_file_id': 'remote-excel', 'modified_time': '2026-12-09T12:00:01Z',
+                'drive_version': '8', 'sha256_checksum': xls_sha, 'action': 'created',
+            }),
+            patch.object(monitor, '_sync_marker_snapshot', wraps=monitor._sync_marker_snapshot),
+            patch.object(monitor, 'run_supabase_sql_sync', return_value=True),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                saved_at = self.post(plan['save_project_url']).json()['saved_at']
+            queue.call_args.args[0]()
+
+        obj.refresh_from_db()
+        self.assertEqual(
+            obj.cloud_base_state.get('drive_checksums'),
+            [obj.cloud_key, 'remote-pdf', pdf_sha.lower(), 'remote-excel', xls_sha.lower()],
+        )
+        bumped_remote = {
+            'id': 'remote-pdf', 'name': 'Plano.pdf', 'date': '2026-12-09T18:55:00Z',
+            'excelId': 'remote-excel', 'excelName': 'Equipos.xlsx', 'projectKey': obj.cloud_key,
+            'pdfRevision': '99', 'excelRevision': '120',
+            'pdfChecksum': pdf_sha.lower(), 'excelChecksum': xls_sha.lower(),
+        }
+        with patch('mobileApp.cloud_projects.cloud_project_reference', return_value=bumped_remote):
+            result = self.client.get(plan['version_url'], {'version': saved_at}).json()
+            self.assertFalse(result['remote'])
+            self.assertFalse(result['stale'])

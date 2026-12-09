@@ -674,8 +674,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     """Publish one immutable save, then record its actual remote outcome."""
     if not is_monitor_enabled():
         return
-    from .cloud_projects import (CloudUnavailable, drive_pair_version, manifest_metadata,
-                                 shared_publish_target, snapshot_identity, workbook_version)
+    from .cloud_projects import (CloudUnavailable, drive_pair_checksums, drive_pair_version,
+                                 manifest_metadata, shared_publish_target, snapshot_identity, workbook_version)
     from .cloud_save import capture_base_state
     from .file_content import read_content
     from .tenant_runtime import workspace
@@ -771,10 +771,15 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     remote.update(excelId=book['drive_file_id'], name=f'{basename}.pdf', pdfVersion=pdf['modified_time'],
                                   excelName=f'{basename}.xlsx', date=book['modified_time'])
                     remote.pop('pdfHash', None)
-                    for field, record in [('pdfRevision', pdf), ('excelRevision', book)]:
+                    for field, attr, record in [
+                        ('pdfRevision', 'drive_version', pdf),
+                        ('excelRevision', 'drive_version', book),
+                        ('pdfChecksum', 'sha256_checksum', pdf),
+                        ('excelChecksum', 'sha256_checksum', book),
+                    ]:
                         remote.pop(field, None)
-                        if record.get('drive_version'):
-                            remote[field] = record['drive_version']
+                        if record.get(attr):
+                            remote[field] = record[attr]
                     identity = snapshot_identity(remote, manifest_metadata(manifest), manifest)
                     local = PdfPlan.objects.filter(pk=plan_pk)
                     local.update(cloud_origin=pdf['drive_file_id'], cloud_workbook_version=workbook_version(remote),
@@ -791,9 +796,11 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 sql = f'BEGIN; {sql} COMMIT; SELECT true AS saved;'
                 wb_version = workbook_version(remote) if kind == 'pdf' else ''
                 pair = drive_pair_version(remote) if kind == 'pdf' else None
+                checksums = drive_pair_checksums(remote) if kind == 'pdf' else None
                 receipt = {'sql': sql}
-                if kind == 'pdf' and pair:
-                    receipt.update(pdf_pk=plan_pk, workbook_version=wb_version, drive_pair=pair, base_state=base_state)
+                if kind == 'pdf' and (pair or checksums):
+                    receipt.update(pdf_pk=plan_pk, workbook_version=wb_version,
+                                   drive_pair=pair, drive_checksums=checksums, base_state=base_state)
                 # Receipt survives restarts: retry database registration without uploading files again.
                 SavedProject.objects.filter(**target).update(cloud_receipt=receipt, cloud_status='uploaded', cloud_error='', cloud_stage='database', cloud_progress=100)
                 next_stage('database')
@@ -804,9 +811,14 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                         pdf['drive_file_id'] if pdf else '', book['drive_file_id'], key, workbook_args[1], f'{basename}.xlsx')
                 state = 'synced' if database_ok else 'uploaded'
                 error = ''
-                if database_ok and kind == 'pdf' and pair:
+                if database_ok and kind == 'pdf' and (pair or checksums):
+                    updated_base = dict(base_state)
+                    if pair:
+                        updated_base['drive_pair'] = pair
+                    if checksums:
+                        updated_base['drive_checksums'] = checksums
                     local.filter(cloud_workbook_version=wb_version, saved_project__saved_at=saved_at).update(
-                        cloud_base_state={**base_state, 'drive_pair': pair})
+                        cloud_base_state=updated_base)
         except CloudUnavailable as exc:
             error = str(exc)
         except Exception as exc:
@@ -849,12 +861,17 @@ def retry_cloud_registrations(project_ids=None):
             query = SavedProject.objects.filter(pk=pk, saved_at=stamp, cloud_status='uploaded')
             if query.exists() and run_supabase_sql_sync('Confirmación automática del guardado', sql, attempts=1):
                 query.update(cloud_status='synced', cloud_stage='done', cloud_progress=100, cloud_error='')
-                if receipt.get('drive_pair') and receipt.get('pdf_pk'):
+                if (receipt.get('drive_pair') or receipt.get('drive_checksums')) and receipt.get('pdf_pk'):
+                    updated_base = dict(receipt.get('base_state') or {})
+                    if receipt.get('drive_pair'):
+                        updated_base['drive_pair'] = receipt['drive_pair']
+                    if receipt.get('drive_checksums'):
+                        updated_base['drive_checksums'] = receipt['drive_checksums']
                     PdfPlan.objects.filter(
                         pk=receipt['pdf_pk'],
                         cloud_workbook_version=receipt.get('workbook_version', ''),
                         saved_project__saved_at=stamp,
-                    ).update(cloud_base_state={**(receipt.get('base_state') or {}), 'drive_pair': receipt['drive_pair']})
+                    ).update(cloud_base_state=updated_base)
         enqueue_sync_task(resume)
 
     cutoff = timezone.now() - timedelta(seconds=90)

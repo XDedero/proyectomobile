@@ -676,7 +676,7 @@ def workbook_csv(request, workbook_id):
 @require_GET
 @api_permissions()
 def project_version(request, kind, plan_id):
-    from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_version, workbook_version
+    from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
         plan = plan.draft_of
@@ -692,10 +692,7 @@ def project_version(request, kind, plan_id):
         try:
             remote = cloud_project_reference(plan.cloud_origin)
             if remote and remote.get('excelId'):
-                previous = (plan.cloud_base_state or {}).get('drive_pair')
-                latest = drive_pair_version(remote)
-                result['remote'] = (latest != previous if previous and latest else
-                                    workbook_version(remote) != plan.cloud_workbook_version)
+                result['remote'] = not drive_pair_matches(plan, remote)
                 result['stale'] = stale or result['remote']
             else:
                 result.update(verified=False, warning='El par PDF y Excel no está disponible en la nube. Se conserva la copia descargada.')
@@ -707,8 +704,7 @@ def project_version(request, kind, plan_id):
 @require_POST
 @api_permissions()
 def refresh_project(request, kind, plan_id):
-    from .cloud_projects import (CloudUnavailable, cloud_project_reference,
-                                 drive_pair_version, open_cloud_project as restore, workbook_version)
+    from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches, open_cloud_project as restore
     from .views import plan_data
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
@@ -721,13 +717,8 @@ def refresh_project(request, kind, plan_id):
                 return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             if plan.cloud_workbook_version:
                 remote = cloud_project_reference(plan.cloud_origin)
-                if remote and remote.get('excelId'):
-                    previous = (plan.cloud_base_state or {}).get('drive_pair')
-                    latest = drive_pair_version(remote)
-                    unchanged = (latest == previous if previous and latest else
-                                 workbook_version(remote) == plan.cloud_workbook_version)
-                    if unchanged:
-                        return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
+                if remote and remote.get('excelId') and drive_pair_matches(plan, remote):
+                    return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             plan, warning = restore(plan.cloud_origin, request.user, replace_plan=plan)
         return JsonResponse({'plan': pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True), 'warning': warning})
     except CloudUnavailable as exc:

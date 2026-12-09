@@ -344,13 +344,18 @@
             current.plan.saved_at = data.saved_at;
             applyCloudState(current.plan, data.saved);
             current.plan.project_version = data.saved_at;
-            window.planVersions?.remember(current.plan);
+            window.planVersions?.remember?.(current.plan);
+            if (data.published_plan) window.planVersions?.remember?.(data.published_plan);
             current.plan._queuedOfflineSave = false;
             current.plan._projectDirty = false;
             if (window.relOffline) {
                 const user = appState.user?.id;
                 (data.published_plan ? Promise.resolve(data.published_plan) : request(current.plan.published_detail_url || current.plan.detail_url))
-                    .then(plan => { if (appState.user?.id === user) keepOnDevice(plan); }).catch(() => {});
+                    .then(plan => {
+                        if (appState.user?.id !== user) return;
+                        window.planVersions?.remember?.(plan);
+                        keepOnDevice(plan);
+                    }).catch(() => {});
             }
             if (active === current) status(data.saved.cloud_error || cloudMessages[data.saved.cloud_status] || cloudMessages.local, data.saved.cloud_status === 'error');
             return true;
@@ -382,7 +387,10 @@
         if (row.kind === 'project') {
             byId('pdfStatus').textContent = `Plano «${row.name}» guardado en la base de datos.`;
             if (result?.plan_id) {
-                request(`/api/pdf/plans/${result.plan_id}/`).then(published => keepOnDevice(published)).catch(() => {});
+                request(`/api/pdf/plans/${result.plan_id}/`).then(published => {
+                    window.planVersions?.remember?.(published);
+                    keepOnDevice(published);
+                }).catch(() => {});
             }
             return;
         }
@@ -392,6 +400,7 @@
             if (recovered && current?.plan.detail_url === row.detail) {
                 try {
                     const published = await request(publishedUrl);
+                    window.planVersions?.remember?.(published);
                     keepOnDevice(published);
                     if (active === current) {
                         await openPlan(result.kind, published, { versionChecked: true });
@@ -402,7 +411,10 @@
                 }
                 return;
             }
-            request(publishedUrl).then(published => keepOnDevice(published)).catch(() => {});
+            request(publishedUrl).then(published => {
+                window.planVersions?.remember?.(published);
+                keepOnDevice(published);
+            }).catch(() => {});
         }
         if (current?.plan.detail_url !== row.detail) return;
         try {

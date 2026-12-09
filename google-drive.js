@@ -440,7 +440,7 @@ const GoogleDriveService = {
                 }
             }
             return {...this._formatDriveRecordForDB(file, target, assocKey, companyId),
-                action: 'reused', modified_time: file.modifiedTime, drive_version: file.version};
+                action: 'reused', modified_time: file.modifiedTime, drive_version: file.version, sha256_checksum: file.sha256Checksum};
         }
 
         const base64Data = await this._toBase64(content);
@@ -478,7 +478,16 @@ const GoogleDriveService = {
         const driveFile = await res.json();
         return Object.assign(
             this._formatDriveRecordForDB(driveFile, target, assocKey, companyId),
-            { action: existing ? 'updated' : 'created', modified_time: driveFile.modifiedTime, drive_version: driveFile.version }
+            {
+                action: existing ? 'updated' : 'created',
+                modified_time: driveFile.modifiedTime,
+                drive_version: driveFile.version,
+                sha256_checksum: driveFile.sha256Checksum || (
+                    typeof Buffer !== 'undefined' && typeof require === 'function' && Buffer.isBuffer(content)
+                        ? require('node:crypto').createHash('sha256').update(content).digest('hex')
+                        : undefined
+                ),
+            }
         );
     },
 

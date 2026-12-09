@@ -510,16 +510,27 @@ class ProjectTests(TestCase):
             self.assertEqual(self.post(url).json()['plan']['id'], plan['id'])
             self.assertEqual(commands, ['--read-project', '--publish-target'])
 
-            # A PDF-only revision is detectable even when the workbook date and
-            # the displayed filename have not changed.
+            # Metadata-only Drive version bumps must not invalidate identical content.
             project['pdfRevision'] = '6'
+            version = self.client.get(plan['version_url']).json()
+            self.assertTrue(version['verified'])
+            self.assertFalse(version['stale'])
+            self.assertFalse(version['remote'])
+            self.assertEqual(self.post(url).json()['plan']['id'], plan['id'])
+            self.assertEqual(commands[-1], '--publish-target')
+
+            # A genuine PDF-only content change is still detected even when the
+            # workbook date and displayed filename have not changed.
+            source = pdf_upload(pages=3).read()
+            project['pdfRevision'] = '7'
+            project['pdfChecksum'] = hashlib.sha256(source).hexdigest()
             version = self.client.get(plan['version_url']).json()
             self.assertTrue(version['verified'])
             self.assertTrue(version['stale'])
             self.assertTrue(version['remote'])
             next_plan = self.post(url).json()['plan']
             self.assertNotEqual(next_plan['id'], plan['id'])
-            self.assertEqual(next_plan['source_revision'], plan['source_revision'])
+            self.assertEqual(next_plan['source_revision'], project['pdfChecksum'])
             self.assertEqual(commands[-2:], ['--publish-target', '--read-project'])
 
             project['excelRevision'] = '8'
