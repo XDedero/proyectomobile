@@ -701,7 +701,7 @@
         // Keep controls that operate on the current button usable while editing.
         if (window.workbookEditor?.visible || document.querySelector('.modal.show, .app-confirm[open]') || !byId('pdfMarkerDialog').hidden) return false;
         return !(target.closest('button, input, select, textarea, label, a') && target.closest(
-            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnMoveCadMarker, #btnPdfCopyButton, #btnCadCopyButton, .plan-size-control'
+            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnMoveCadMarker, #btnPdfCopyButton, #btnCadCopyButton'
         ));
     }
     function resetOutsideClicks() {
@@ -840,21 +840,69 @@
         copy.plan_id === device.plan_id || (copy.cloud_key && copy.cloud_key === device.cloud_key) ||
         (copy.cloud_origin && copy.cloud_origin === device.cloud_origin)
     );
+    const cloudCacheKey = (userId) => userId ? `reloncavi.cloudRows.${userId}` : '';
+    const CLOUD_CACHE_TTL_MS = 5 * 60 * 1000;
+    function readCachedCloudRows(userId) {
+        const key = cloudCacheKey(userId);
+        if (!key) return null;
+        try {
+            const parsed = JSON.parse(sessionStorage.getItem(key) || 'null');
+            if (!parsed || !Array.isArray(parsed.plans)) return null;
+            if (Date.now() - Number(parsed.at || 0) > CLOUD_CACHE_TTL_MS) return null;
+            return parsed.plans;
+        } catch (_) { return null; }
+    }
+    function writeCachedCloudRows(userId, plans) {
+        const key = cloudCacheKey(userId);
+        if (!key) return;
+        try { sessionStorage.setItem(key, JSON.stringify({ at: Date.now(), plans })); } catch (_) {}
+    }
     function libraryRows() {
-        const entries = cloudRows.map(cloud => ({ name: cloud.title || cloud.name, cloud, copies: [] }));
+        const entries = [];
+        const seenCloudKeys = new Set();
+        const seenCloudIds = new Set();
+        for (const cloud of cloudRows) {
+            const key = cloud.cloud_key || '';
+            if ((cloud.id && seenCloudIds.has(cloud.id)) || (key && seenCloudKeys.has(key))) continue;
+            if (cloud.id) seenCloudIds.add(cloud.id);
+            if (key) seenCloudKeys.add(key);
+            entries.push({ name: cloud.title || cloud.name, cloud, copies: [] });
+        }
+        const sameLocal = (a, b) => (
+            (a.cloud_origin && b.cloud_origin && a.cloud_origin === b.cloud_origin) ||
+            (a.cloud_key && b.cloud_key && a.cloud_key === b.cloud_key && a.kind === b.kind) ||
+            (a.kind === b.kind && a.plan_id != null && a.plan_id === b.plan_id)
+        );
         for (const copy of localRows) {
-            const match = entries.find(({ cloud, copies }) => (copy.cloud_origin && copies.some(local => local.cloud_origin === copy.cloud_origin)) || (cloud && copy.kind === 'pdf' && (
-                copy.cloud_origin === cloud.id || (cloud.cloud_key && copy.cloud_key === cloud.cloud_key &&
-                (cloud.cloud_key.startsWith('project_') || titleKey(copy.name) === titleKey(cloud.title || cloud.name))))));
-            if (match) match.copies.push(copy);
-            else entries.push({ name: copy.name, cloud: null, copies: [copy] });
+            const match = entries.find(({ cloud, copies }) =>
+                copies.some(local => sameLocal(local, copy)) ||
+                (cloud && copy.kind === 'pdf' && (
+                    (copy.cloud_origin && copy.cloud_origin === cloud.id) ||
+                    (cloud.cloud_key && copy.cloud_key === cloud.cloud_key)
+                ))
+            );
+            if (match) {
+                if (!match.copies.some(local => local.kind === copy.kind && local.plan_id != null && local.plan_id === copy.plan_id)) {
+                    match.copies.push(copy);
+                }
+            } else {
+                entries.push({ name: copy.name, cloud: null, copies: [copy] });
+            }
         }
         for (const device of deviceRows) {
-            const match = entries.find(({ cloud, copies }) => copies.some(copy => matchesDevice(copy, device)) ||
-                (cloud && device.kind === 'pdf' && (device.cloud_origin === cloud.id ||
-                    (device.cloud_key && device.cloud_key === cloud.cloud_key))));
-            if (match) match.device = device;
-            else if (!ownHistory) entries.push({ name: device.name, cloud: null, copies: [], device });
+            const match = entries.find(({ cloud, copies, device: existingDevice }) =>
+                (existingDevice && matchesDevice(existingDevice, device)) ||
+                copies.some(copy => matchesDevice(copy, device)) ||
+                (cloud && device.kind === 'pdf' && (
+                    (device.cloud_origin && device.cloud_origin === cloud.id) ||
+                    (device.cloud_key && cloud.cloud_key && device.cloud_key === cloud.cloud_key)
+                ))
+            );
+            if (match) {
+                if (!match.device) match.device = device;
+            } else if (!ownHistory) {
+                entries.push({ name: device.name, cloud: null, copies: [], device });
+            }
         }
         const filter = byId('savedDeviceFilter').value;
         const order = byId('savedCloudOrder').value;
@@ -963,14 +1011,15 @@
         const feedback = byId('savedPlansFeedback');
         cloudOpening = true;
         feedback.textContent = remote ? 'Abriendo el plano, sus hojas y botones…' : 'Abriendo el plano…';
+        const cloudOpenUrl = entry.cloud ? `${entry.cloud.open_url}${entry.cloud.cloud_key ? `?cloud_key=${encodeURIComponent(entry.cloud.cloud_key)}` : ''}` : '';
         try {
             let result;
-            if (remote) result = await post(entry.cloud.open_url);
+            if (remote) result = await post(cloudOpenUrl);
             else {
                 try { result = { plan: await request(local.detail_url) }; }
                 catch (error) {
                     if (error.status !== 404 || !entry.cloud) throw error;
-                    result = await post(entry.cloud.open_url);
+                    result = await post(cloudOpenUrl);
                     remote = true;
                 }
             }
@@ -1006,6 +1055,7 @@
                 const result = await post(cloud.delete_url);
                 for (const id of result.local_ids || []) window.pdfWorkflow.removeDeleted(id);
                 cloudRows = cloudRows.filter(item => item.id !== cloud.id);
+                writeCachedCloudRows(appState.user?.id, cloudRows);
                 await removeMatchingDownloads(device => device.kind === 'pdf' &&
                     (device.cloud_origin === cloud.id || (cloud.cloud_key && device.cloud_key === cloud.cloud_key) ||
                         copies.some(copy => matchesDevice(copy, device))));
@@ -1031,12 +1081,19 @@
             byId(id).closest('.col-6').hidden = ownHistory;
         }
         modalSavedPlans.show();
+        if (!ownHistory && navigator.onLine) {
+            const cachedCloud = readCachedCloudRows(appState.user?.id);
+            if (cachedCloud?.length) {
+                cloudRows = cachedCloud;
+                renderLibrary();
+            }
+        }
         if (navigator.onLine) {
             listSaved();
-            if (!ownHistory) showCloudProjects();
+            if (!ownHistory) showCloudProjects({ quiet: cloudRows.length > 0 });
         }
     }
-    async function showCloudProjects({ quiet = false } = {}) {
+    async function showCloudProjects({ quiet = false, force = false } = {}) {
         const user = appState.user?.id;
         if (!user || cloudLoading || ownHistory) return;
         const version = ++cloudRequestVersion;
@@ -1045,11 +1102,12 @@
         const control = byId('btnCloudProjects');
         const feedback = byId('cloudProjectsStatus');
         control.disabled = true;
-        if (!quiet) feedback.textContent = 'Consultando la nube…';
+        if (!quiet) feedback.textContent = cloudRows.length ? 'Actualizando lista de la nube…' : 'Consultando la nube…';
         try {
-            const { plans } = await request('/api/projects/cloud/');
+            const { plans } = await request(force ? '/api/projects/cloud/?refresh=1' : '/api/projects/cloud/');
             if (appState.user?.id !== user || version !== cloudRequestVersion) return;
             cloudRows = plans;
+            writeCachedCloudRows(user, plans);
             feedback.textContent = '';
             renderLibrary();
         } catch (error) {
@@ -1057,10 +1115,10 @@
         } finally {
             cloudLoading = false;
             control.disabled = false;
-            if (version !== cloudRequestVersion && appState.user?.id === user && byId('modalSavedPlans').classList.contains('show')) showCloudProjects();
+            if (version !== cloudRequestVersion && appState.user?.id === user && byId('modalSavedPlans').classList.contains('show')) showCloudProjects({ quiet, force });
         }
     }
-    byId('btnCloudProjects').addEventListener('click', () => showCloudProjects());
+    byId('btnCloudProjects').addEventListener('click', () => showCloudProjects({ force: true }));
     for (const id of ['btnMyPlans', 'menuItemMyPlans']) byId(id)?.addEventListener('click', event => {
         event.preventDefault(); showSaved({ mine: true });
     });

@@ -254,12 +254,13 @@ def clear_local_project(request, kind, plan_id):
 def cloud_projects(request):
     from .cloud_projects import CloudUnavailable, list_cloud_projects, project_title
 
+    force = request.GET.get('refresh') == '1'
     try:
         return JsonResponse({'plans': [
             {'id': project['id'], 'name': project['name'], 'title': project_title(project['name']), 'date': project['date'],
              'cloud_key': project.get('projectKey'), 'open_url': reverse('open_cloud_project', args=[project['id']]),
              'delete_url': reverse('delete_cloud_project', args=[project['id']])}
-            for project in list_cloud_projects() if can_open_cloud(request.user, project)
+            for project in list_cloud_projects(force=force) if can_open_cloud(request.user, project)
         ]})
     except CloudUnavailable as exc:
         return error_response(exc, status=503)
@@ -294,10 +295,15 @@ def open_cloud_project(request, pdf_id):
                 return error_response('Su rol no permite abrir este plano de la nube.', 403)
         cached = next((p for p in PdfPlan.objects.filter(cloud_origin=pdf_id, draft_of__isnull=True)
                        if can_access_plan(request.user, p)), None)
+        if not cached:
+            requested_key = request.GET.get('cloud_key', '').strip()
+            if requested_key:
+                cached = next((p for p in PdfPlan.objects.filter(cloud_key=requested_key, draft_of__isnull=True)
+                               if can_access_plan(request.user, p)), None)
         if cached:
-            plan, warning = restore(pdf_id, request.user, replace_plan=cached)
+            plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
         else:
-            plan, warning = restore(pdf_id, request.user)
+            plan, warning = restore(pdf_id, request.user, merge_duplicates=True)
         if not can_access_plan(request.user, plan):
             return error_response('Su rol no permite abrir este plano.', 403)
         response = JsonResponse({'plan': pdf_data(plan), 'warning': warning})
@@ -314,11 +320,11 @@ def open_cloud_project(request, pdf_id):
 def delete_cloud_project(request, pdf_id):
     from .accounts import is_primary_administrator
     from .authorization import application_profile, owns_plan
-    from .cloud_projects import CloudUnavailable, drive_command, list_cloud_projects, project_title, supabase_query
+    from .cloud_projects import CloudUnavailable, drive_command, invalidate_cloud_projects_cache, list_cloud_projects, project_title, supabase_query
     from .models import PlanEditGrant
 
     try:
-        project = next((item for item in list_cloud_projects() if item['id'] == pdf_id), None)
+        project = next((item for item in list_cloud_projects(force=True) if item['id'] == pdf_id), None)
         if not project:
             return error_response('El proyecto ya no está en la nube.', status=404)
         from django.db.models import Q
@@ -359,6 +365,7 @@ def delete_cloud_project(request, pdf_id):
         for plan in unique_copies.values():
             archive_plan_buttons(plan, plan.markers)
             clear_plan_files('pdf', plan)
+    invalidate_cloud_projects_cache()
     return JsonResponse({'deleted': True, 'local_ids': removed})
 
 
@@ -415,6 +422,9 @@ def save_project(request, kind, plan_id):
     except ValidationError as exc:
         return error_response(exc, status=409 if getattr(exc, 'code', '') == 'draft_conflict' else 400)
     saved.refresh_from_db(fields=['cloud_status', 'cloud_error', 'cloud_stage', 'cloud_progress'])
+    if saved.cloud_status != 'error':
+        from .cloud_projects import invalidate_cloud_projects_cache
+        invalidate_cloud_projects_cache()
     result = {'saved': saved_data(saved, request.user), 'saved_at': saved.saved_at.isoformat()}
     if sync_token is not None:
         result.update(kind=kind, plan_id=plan.pk)

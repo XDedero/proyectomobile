@@ -830,6 +830,9 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             _log_line(f"  [PROJECT PERF] kind={kind} state={state} pdf_reused={pdf_reused} {' '.join(timings)}")
             SavedProject.objects.filter(**target).update(cloud_status=state, cloud_error=error,
                 cloud_stage='done' if state == 'synced' else state, cloud_progress=100 if state == 'synced' else completed)
+            if state == 'synced':
+                from .cloud_projects import invalidate_cloud_projects_cache
+                invalidate_cloud_projects_cache()
 
     transaction.on_commit(lambda: enqueue_sync_task(publish))
 

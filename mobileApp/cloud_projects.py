@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Lock
+import time
 from urllib.parse import unquote, urlsplit
 from zipfile import BadZipFile, ZipFile
 
@@ -17,6 +19,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 
 from .models import PdfPlan, SavedProject
 from .project_service import MAX_PROJECT_BYTES, export_project, finite, import_shared_project, validate_pdf_source
@@ -76,8 +79,52 @@ def drive_command(*args):
     return result
 
 
-def list_cloud_projects():
-    return sorted(drive_command('--list-projects')['projects'], key=lambda item: item.get('date') or '', reverse=True)
+_CLOUD_PROJECTS_TTL = 15.0
+_CLOUD_PROJECTS_LOCK = Lock()
+_CLOUD_PROJECTS_CACHE = {}
+
+
+def _cloud_cache_key():
+    from .tenant_runtime import workspace
+    company = workspace.get()
+    return (getattr(company, 'company_id', None), id(drive_command))
+
+
+def invalidate_cloud_projects_cache():
+    with _CLOUD_PROJECTS_LOCK:
+        _CLOUD_PROJECTS_CACHE.clear()
+
+
+def _deduplicate_cloud_rows(items):
+    ordered = sorted(items, key=lambda item: item.get('date') or '', reverse=True)
+    seen_keys = set()
+    seen_ids = set()
+    unique = []
+    for item in ordered:
+        item_id = item.get('id')
+        key = item.get('projectKey') or item_id
+        if (item_id and item_id in seen_ids) or (key and key in seen_keys):
+            continue
+        if item_id:
+            seen_ids.add(item_id)
+        if key:
+            seen_keys.add(key)
+        unique.append(item)
+    return unique
+
+
+def list_cloud_projects(*, force=False):
+    key = _cloud_cache_key()
+    now = time.monotonic()
+    if not force:
+        with _CLOUD_PROJECTS_LOCK:
+            cached = _CLOUD_PROJECTS_CACHE.get(key)
+            if cached and now - cached[0] < _CLOUD_PROJECTS_TTL:
+                return [dict(item) for item in cached[1]]
+    projects = _deduplicate_cloud_rows(drive_command('--list-projects')['projects'])
+    with _CLOUD_PROJECTS_LOCK:
+        _CLOUD_PROJECTS_CACHE[key] = (time.monotonic(), [dict(item) for item in projects])
+    return projects
 
 
 def project_title(name):
@@ -373,11 +420,28 @@ def shared_publish_target(plan_id, pdf_id, source):
     return project
 
 
-def open_cloud_project(pdf_id, user, replace_plan=None):
+def _merge_duplicate_local_plans(canonical, user, pdf_id, project_key=''):
+    if canonical is None:
+        return
+    scope = Q(cloud_origin=pdf_id)
+    if project_key:
+        scope |= Q(cloud_key=project_key)
+    extras = PdfPlan.objects.filter(scope, draft_of__isnull=True).exclude(pk=canonical.pk).exclude(drafts__draft_dirty=True)
+    for extra in extras:
+        if SavedProject.objects.filter(pdf_plan=extra, cloud_status__in=('pending', 'uploaded', 'partial')).exists():
+            continue
+        should_adopt_key = bool(project_key and canonical.cloud_key != project_key and extra.cloud_key == project_key)
+        _replace_cached_plan(extra, canonical, preserve_key=should_adopt_key)
+
+
+def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=False):
     from .authorization import can_access_plan
     from .views import validate_excel
 
-    candidates = PdfPlan.objects.filter(cloud_origin=pdf_id, cloud_snapshot__isnull=False)
+    candidate_scope = Q(cloud_origin=pdf_id)
+    if replace_plan and replace_plan.cloud_key:
+        candidate_scope |= Q(cloud_key=replace_plan.cloud_key)
+    candidates = PdfPlan.objects.filter(candidate_scope, cloud_snapshot__isnull=False, draft_of__isnull=True)
     candidates = [plan for plan in candidates
                   if ((plan.cloud_base_state or {}).get('drive_checksums') or (plan.cloud_base_state or {}).get('drive_pair'))
                   and can_access_plan(user, plan)]
@@ -395,10 +459,13 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
         if previous:
             if replace_plan and previous.pk != replace_plan.pk:
                 _replace_cached_plan(replace_plan, previous)
+            if merge_duplicates:
+                _merge_duplicate_local_plans(previous, user, pdf_id, reference.get('projectKey') or '')
             return previous, ''
 
     project, source, content, metadata, portable, warning = read_cloud_snapshot(pdf_id)
     version = workbook_version(project)
+    project_key = project.get('projectKey') if isinstance(project.get('projectKey'), str) else ''
     # Only the embedded manifest binds the configuration to the exact Drive
     # bytes. Legacy projects can get independent metadata updates in Supabase.
     pair = drive_pair_version(project) if portable and project.get('pdfChecksum') and project.get('excelChecksum') else None
@@ -423,12 +490,14 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
             PdfPlan.objects.filter(pk=previous.pk).update(**fields)
             for key, value in fields.items():
                 setattr(previous, key, value)
+        if merge_duplicates:
+            _merge_duplicate_local_plans(previous, user, pdf_id, project_key)
         return previous, warning
 
     name = (metadata or {}).get('name') or project_title(project['name'])
     excel_name = project['excelName'][:-5][:250] + '.xlsx'
     pages = validate_pdf_source(source)
-    sheets = validate_excel(SimpleUploadedFile(excel_name, content), max_bytes=MAX_PROJECT_BYTES)
+    sheets = validate_excel(SimpleUploadedFile(excel_name, content), max_bytes=MAX_PROJECT_BYTES, fast=True)
     markers = (metadata or {}).get('markers', [])
     if not isinstance(markers, list) or len(markers) > 5000 or any(
         not isinstance(marker, dict) or type(marker.get('page')) is not int or not 1 <= marker['page'] <= len(pages)
@@ -483,6 +552,12 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
             plan.save(update_fields=['cloud_base_state'])
             if replace_plan and replace_plan.pk != plan.pk:
                 _replace_cached_plan(replace_plan, plan, content=bundle)
+            if merge_duplicates:
+                _merge_duplicate_local_plans(plan, user, pdf_id, project_key)
+            if not replace_plan and project_key and len(project_key) <= 80 and plan.cloud_key != project_key:
+                if not PdfPlan.objects.exclude(pk=plan.pk).filter(cloud_key=project_key).exists():
+                    PdfPlan.objects.filter(pk=plan.pk).update(cloud_key=project_key)
+                    plan.cloud_key = project_key
     except Exception as exc:
         if plan.source:
             plan.source.delete(save=False)
@@ -491,13 +566,15 @@ def open_cloud_project(pdf_id, user, replace_plan=None):
             if previous:
                 if replace_plan and previous.pk != replace_plan.pk:
                     _replace_cached_plan(replace_plan, previous)
+                if merge_duplicates:
+                    _merge_duplicate_local_plans(previous, user, pdf_id, project_key)
                 return previous, warning
         raise
     return plan, warning
 
 
 @transaction.atomic
-def _replace_cached_plan(old, new, *, content=None):
+def _replace_cached_plan(old, new, *, content=None, preserve_key=True):
     from .models import PlanRole
     from .project_views import clear_plan_files
     if old.pk == new.pk or not PdfPlan.objects.filter(pk=old.pk).exists():
@@ -511,5 +588,6 @@ def _replace_cached_plan(old, new, *, content=None):
             'cloud_status': 'synced', 'cloud_error': ''})
     original_key = old.cloud_key
     clear_plan_files('pdf', old)
-    PdfPlan.objects.filter(pk=new.pk).update(cloud_key=original_key)
-    new.cloud_key = original_key
+    if preserve_key and original_key and new.cloud_key != original_key:
+        PdfPlan.objects.filter(pk=new.pk).update(cloud_key=original_key)
+        new.cloud_key = original_key

@@ -19,16 +19,37 @@ async function cloudProjects() {
         GoogleDriveService.listFilesInFolder(GOOGLE_DRIVE_CONFIG.FOLDERS.PDF),
         GoogleDriveService.listFilesInFolder(GOOGLE_DRIVE_CONFIG.FOLDERS.EXCEL_CSV),
     ]);
-    const association = file => file.appProperties?.associationKey;
-    return pdfs.flatMap(pdf => {
-        const key = association(pdf);
-        if (!key || !/\.pdf$/i.test(pdf.name) || pdfs.filter(file => association(file) === key).length !== 1) return [];
-        const matching = books.filter(file => association(file) === key);
-        if (matching.length !== 1 || !/\.xlsx$/i.test(matching[0].name)) return [];
+    const pdfCounts = new Map();
+    for (const file of pdfs) {
+        const key = file.appProperties?.associationKey;
+        if (key) pdfCounts.set(key, (pdfCounts.get(key) || 0) + 1);
+    }
+    const booksByKey = new Map();
+    for (const file of books) {
+        const key = file.appProperties?.associationKey;
+        if (!key) continue;
+        const list = booksByKey.get(key);
+        if (list) list.push(file);
+        else booksByKey.set(key, [file]);
+    }
+    const projects = [];
+    for (const pdf of pdfs) {
+        const key = pdf.appProperties?.associationKey;
+        if (!key || !/\.pdf$/i.test(pdf.name) || pdfCounts.get(key) !== 1) continue;
+        const matching = booksByKey.get(key);
+        if (!matching || matching.length !== 1 || !/\.xlsx$/i.test(matching[0].name)) continue;
         const excel = matching[0];
-        return [{ id: pdf.id, name: pdf.name, date: excel.modifiedTime || pdf.modifiedTime, projectKey: key,
-            pdfVersion: pdf.modifiedTime, excelId: excel.id, excelName: excel.name }];
-    });
+        projects.push({
+            id: pdf.id,
+            name: pdf.name,
+            date: excel.modifiedTime || pdf.modifiedTime,
+            projectKey: key,
+            pdfVersion: pdf.modifiedTime,
+            excelId: excel.id,
+            excelName: excel.name,
+        });
+    }
+    return projects;
 }
 
 async function cloudPublishTarget(pdfId) {
