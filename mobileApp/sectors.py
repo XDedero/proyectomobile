@@ -93,6 +93,26 @@ def button_sector(sectors, identifier, page):
     return sector
 
 
+class SectorPermissionDenied(ValidationError):
+    """Raised when a sector-scoped editor attempts to place a button outside their granted sector."""
+
+
+def check_sector_permission(user, plan, sector_id):
+    from .authorization import plan_allowed_sector_id
+
+    allowed = plan_allowed_sector_id(user, plan)
+    if not allowed:
+        return
+    try:
+        requested = str(UUID(sector_id)) if sector_id else ''
+    except (ValueError, TypeError, AttributeError):
+        requested = ''
+    if requested != allowed:
+        sector = next((row for row in (getattr(plan, 'sectors', None) or []) if row.get('id') == allowed), None)
+        name = sector['name'] if sector else allowed
+        raise SectorPermissionDenied(f'Solo tienes permiso para agregar botones en el sector «{name}».')
+
+
 def validate_button_sector(plan, identifier, page, position, *, view_box=None):
     sector = button_sector(plan.sectors, identifier, page)
     if sector is None:

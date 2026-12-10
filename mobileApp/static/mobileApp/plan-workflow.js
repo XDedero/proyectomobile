@@ -73,14 +73,21 @@
         return appState.currentPlan?.motors.find((motor) => motor.id === appState.selectedMotorId);
     }
 
+    function motorName(motor) {
+        const custom = (motor?.name || '').trim();
+        if (custom) return custom;
+        const index = appState.currentPlan?.motors.findIndex((item) => item.id === motor?.id) ?? -1;
+        return index >= 0 ? `Botón ${index + 1}` : 'Botón';
+    }
+
     function updateMotorCard() {
         const motor = selectedMotor();
         motorCard.hidden = !motor;
         excelLinkedSection.style.display = motor?.excel ? 'block' : 'none';
         if (window.projectWorkspace?.active?.kind === 'dxf') window.projectWorkspace.selection(motor ? {
-            buttonId: motor.id, name: motor.name, assign: motor.can_edit ? chooseExcel : null,
+            buttonId: motor.id, name: motorName(motor), assign: motor.can_edit ? chooseExcel : null,
             remove: motor.can_edit ? deleteSelectedMarker : null,
-            target: { category_id: motor.category_id, name: motor.name, assign_url: motor.assign_url, apply(result) {
+            target: { category_id: motor.category_id, name: motorName(motor), assign_url: motor.assign_url, apply(result) {
                 const current = appState.currentPlan?.motors.find((item) => item.id === result.motor.id);
                 if (!current) return null;
                 Object.assign(current, result.motor);
@@ -93,7 +100,7 @@
             } },
         } : null);
         if (!motor) return;
-        document.getElementById('selectedMotorName').textContent = [motor.name, motor.category_name].filter(Boolean).join(' · ');
+        document.getElementById('selectedMotorName').textContent = [motorName(motor), motor.category_name].filter(Boolean).join(' · ');
         const number = (value) => value.toLocaleString('es-CL', { maximumFractionDigits: 6 });
         document.getElementById('selectedMotorCoordinates').textContent = `X: ${number(motor.x)} · Y: ${number(motor.y)} · Z: ${number(motor.z)} (unidades del dibujo)`;
         document.getElementById('selectedMotorHint').textContent = motor.excel
@@ -115,7 +122,7 @@
         for (const button of motorList.querySelectorAll('button')) button.setAttribute('aria-pressed', String(Number(button.dataset.motorId) === id));
         updateMotorCard();
         errorNoPlanAlert.style.display = 'none';
-        status.textContent = `${motor.name} seleccionado. Pulse de nuevo para abrir su ficha.`;
+        status.textContent = `${motorName(motor)} seleccionado. Pulse de nuevo para abrir su ficha.`;
     }
 
     function activateMotor(id, center = false) {
@@ -149,12 +156,19 @@
             document.getElementById('noMotorsMessage').textContent = `No se encontró la palabra ${plan.motor_keyword} en el plano. Puede añadir botones manualmente.`;
         }
         motorList.replaceChildren();
-        for (const [index, motor] of (plan?.motors || []).entries()) {
+        for (const motor of plan?.motors || []) {
             const button = document.createElement('button');
             button.type = 'button';
             button.dataset.motorId = motor.id;
             button.setAttribute('aria-pressed', String(motor.id === appState.selectedMotorId));
-            button.textContent = `${index + 1}. ${motor.name} · ${motor.sheet_name || 'Sin hoja asignada'}`;
+            const dot = document.createElement('span');
+            dot.className = 'plan-button-color-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            dot.style.backgroundColor = motor.button_color || defaultPlanButtonColor;
+            button.append(
+                dot,
+                document.createTextNode([motorName(motor), motor.category_name, motor.sheet_name || motor.source_sheet || 'Sin hoja asignada'].filter(Boolean).join(' · ')),
+            );
             button.addEventListener('click', () => activateMotor(motor.id, true));
             motorList.append(button);
         }
@@ -237,7 +251,7 @@
             resetPreview();
             viewer.select(appState.selectedMotorId);
             updatePlanCardUI();
-            status.textContent = `${motor.excel.name} guardado para ${motor.name}.`;
+            status.textContent = `${motor.excel.name} guardado para ${motorName(motor)}.`;
             window.projectWorkspace?.dirty();
             errorNoPlanAlert.style.display = 'none';
         } catch (error) { if (currentRevision === revision) { showError(error.message); status.textContent = ''; } }
@@ -278,7 +292,7 @@
         const motor = selectedMotor(), plan = appState.currentPlan;
         if (!motor) return;
         await window.buttonDetails.open(motor, {
-            kind: 'dxf', name: motor.name, edit, defaultName: `Botón ${plan.motors.indexOf(motor) + 1}`,
+            kind: 'dxf', name: motorName(motor), edit, defaultName: `Botón ${plan.motors.indexOf(motor) + 1}`,
             openExcel: motor.excel ? showPreview : null,
             assign: motor.can_edit && permissions().can_assign ? chooseExcel : null,
             onSaved(updated) {
@@ -315,7 +329,7 @@
         const source = options?.origin === 'copy' ? plan.motors.find(item => item.id === options.copy_button_id) : null;
         const isCurrent = () => currentRevision === revision && appState.currentPlan === plan;
         const number = plan.motors.length + 1;
-        const position = { svg_x, svg_y, name: `Botón ${number}` };
+        const position = { svg_x, svg_y };
         const placementError = window.planSectors?.placementError(options?.sector_id, position);
         if (placementError) {
             status.textContent = placementError;
@@ -330,7 +344,8 @@
         let openPiece = false;
         setMode('explore');
         errorNoPlanAlert.style.display = 'none';
-        viewer.setPendingMarker({x: svg_x, y: svg_y, number,
+        const named = Boolean((source ? source.name : options?.name || options?.label || '').trim());
+        viewer.setPendingMarker({x: svg_x, y: svg_y, number, named,
             color: source?.button_color || options?.button_color || defaultPlanButtonColor, scale: source?.button_scale ?? 1});
         status.textContent = 'Confirmando el botón…';
         if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Confirmando el botón…');
@@ -445,7 +460,7 @@
         const plan = appState.currentPlan;
         const motor = selectedMotor();
         if (!plan || !motor?.can_edit || busy || !permissions().can_delete_cad_marker) return;
-        if (!(await window.confirmAppAction('Eliminar botón', `¿Eliminar el botón «${motor.name}» del plano?`, 'Eliminar botón', { danger: true }))) return;
+        if (!(await window.confirmAppAction('Eliminar botón', `¿Eliminar el botón «${motorName(motor)}» del plano?`, 'Eliminar botón', { danger: true }))) return;
         if (appState.currentPlan !== plan || selectedMotor() !== motor || busy || !(await window.workbookEditor.requestClose())) return;
         if (appState.currentPlan !== plan || selectedMotor() !== motor) return;
         const currentRevision = revision;
@@ -456,7 +471,7 @@
             plan.motors = plan.motors.filter((item) => item.id !== motor.id);
             viewer.pins.get(motor.id)?.group.remove();
             viewer.pins.delete(motor.id);
-            [...viewer.pins.values()].forEach((pin, index) => { pin.label.textContent = String(index + 1); });
+            [...viewer.pins.values()].forEach((pin) => viewer.updateButtonAppearance(pin.motor));
             appState.selectedMotorId = null;
             setMode('explore');
             updatePlanCardUI();

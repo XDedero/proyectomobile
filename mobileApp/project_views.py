@@ -19,7 +19,7 @@ from openpyxl import load_workbook
 from .access import api_permissions, capabilities, can_access_plan, can_delete_plan, is_administrator
 from .authorization import plan_owner_username
 from .models import Motor, PdfPlan, Plan, ProjectSyncReceipt, SavedProject, WorkbookDocument
-from .pdf_views import error_response, json_body, pdf_data, uploaded_document, workbook_data
+from .pdf_views import error_response, json_body, pdf_data, unavailable_workbook, uploaded_document, workbook_data
 from .project_service import export_project, import_project, plan_model
 from .workbook_service import positive_integer, formatted_value
 

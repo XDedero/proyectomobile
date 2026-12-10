@@ -168,15 +168,29 @@ def working_copy(original, user):
 
 def publish_draft(draft, user):
     """Called inside the save transaction. Recheck access and prevent lost saves."""
-    from .authorization import can_edit_plan
+    from .authorization import plan_edit_grant
+    from .models import PlanEditGrant
+
     original = type(draft).objects.select_for_update().get(pk=draft.draft_of_id)
-    if draft.draft_user_id != user.pk or not can_edit_plan(user, original):
+    level, allowed_sector = plan_edit_grant(user, original)
+    if draft.draft_user_id != user.pk or level not in ('add', 'sector', 'full'):
         raise ValidationError('El permiso de edición de este plano ya no está disponible.')
     draft.refresh_from_db(from_queryset=type(draft).objects.select_for_update())
     if draft.draft_version == PERMISSION_CHANGED:
         raise ValidationError('Tu permiso sobre este plano cambió. Reabre el plano para trabajar con el permiso actual.', code='draft_conflict')
     if saved_version(original) != draft.draft_version:
         raise ValidationError('Otro usuario guardó una versión más reciente. Reabra el plano antes de guardar; su borrador se conserva.', code='draft_conflict')
+    if level == 'sector':
+        if draft.name != original.name or draft.sectors != original.sectors or draft.display_settings != original.display_settings:
+            raise ValidationError('Tu permiso no permite modificar los sectores ni la estructura del plano.')
+        related = 'motors' if isinstance(original, Plan) else 'markers'
+        existing_ids = set(getattr(original, related).values_list('pk', flat=True))
+        mapped_ids = {pk for pk in (draft.draft_markers or {}).values() if pk is not None}
+        if mapped_ids != existing_ids:
+            raise ValidationError('Tu permiso no permite eliminar botones existentes del plano.')
+        draft_kept = {int(pk) for pk in (draft.draft_markers or {})}
+        if getattr(draft, related).exclude(pk__in=draft_kept).exclude(sector_id=allowed_sector).exists():
+            raise ValidationError('Solo puedes guardar botones nuevos dentro del sector autorizado.')
     validate_maintenance_assignments(draft, original)
     documents = {}
     for field in ('name', 'sectors', 'display_settings'):
@@ -184,5 +198,13 @@ def publish_draft(draft, user):
     original.workbook = copy_document(draft.workbook, documents)
     original.listing = copy_document(draft.listing, documents)
     original.save(update_fields=['name', 'sectors', 'display_settings', 'workbook', 'listing'])
+    valid_sectors = {row['id'] for row in (original.sectors or []) if isinstance(row, dict) and 'id' in row}
+    stale_grants = PlanEditGrant.objects.filter(
+        cloud_key=original.cloud_key, level=PlanEditGrant.Level.SECTOR,
+    ).exclude(sector_id__in=valid_sectors)
+    revoked = list(stale_grants.values_list('user_id', flat=True))
+    if revoked:
+        original.drafts.filter(draft_user_id__in=revoked).exclude(pk=draft.pk).update(draft_version=PERMISSION_CHANGED)
+        stale_grants.delete()
     draft.draft_markers = copy_markers(draft, original, documents, draft.draft_markers)
     return original

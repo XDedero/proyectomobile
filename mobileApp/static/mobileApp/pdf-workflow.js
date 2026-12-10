@@ -104,7 +104,7 @@
     }
     function selectedMarker() { return plan?.markers.find((marker) => marker.id === selectedId); }
     function markerName(marker) {
-        return marker.label || `Botón ${plan?.markers.findIndex((item) => item.id === marker.id) + 1}`;
+        return (marker.label || '').trim() || `Botón ${plan?.markers.findIndex((item) => item.id === marker.id) + 1}`;
     }
     async function setMode(next, placement = null) {
         if (next === 'add' && !(placement?.reassignButtonId ? getPermissions().can_change_pdf_plan : getPermissions().can_assign)) return;
@@ -143,13 +143,24 @@
         }
     }
 
+    function colorDot(color) {
+        const dot = document.createElement('span');
+        dot.className = 'plan-button-color-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        dot.style.backgroundColor = color || defaultPlanButtonColor;
+        return dot;
+    }
+
     function renderMarkerList() {
         markerList.replaceChildren();
         for (const marker of plan?.markers.filter((item) => item.page === page) || []) {
             const button = document.createElement('button');
             button.type = 'button';
             button.dataset.markerId = marker.id;
-            button.textContent = [markerName(marker), marker.category_name, marker.sheet_name || marker.source_sheet || 'Sin hoja'].filter(Boolean).join(' · ');
+            button.append(
+                colorDot(marker.button_color),
+                document.createTextNode([markerName(marker), marker.category_name, marker.sheet_name || marker.source_sheet || 'Sin hoja'].filter(Boolean).join(' · ')),
+            );
             button.setAttribute('aria-pressed', String(marker.id === selectedId));
             button.addEventListener('click', () => selectMarker(marker.id));
             markerList.append(button);
@@ -359,7 +370,8 @@
         let pieceWorkbook = null;
         clearError();
         setMode('explore');
-        viewer.setPendingMarker({ ...position, number: target.markers.length + 1,
+        const named = Boolean((source ? source.label : options?.label || options?.name || '').trim());
+        viewer.setPendingMarker({ ...position, number: target.markers.length + 1, named,
             color: source?.button_color || options?.button_color || defaultPlanButtonColor, scale: source?.button_scale ?? 1 });
         status('Confirmando el botón…');
         if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Confirmando el botón…');

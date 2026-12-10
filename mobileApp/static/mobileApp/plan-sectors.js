@@ -59,7 +59,7 @@
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
     let current=null,layer=null,selecting=false,editing=null,gesture=null,vertexTap=null,saving=false,paint=false,memberSector=null,configTarget=null;
-    const canAdd=()=>Boolean(current?.plan.permissions?.can_assign);
+    const canAdd=()=>Boolean(current?.plan.permissions?.can_create_sectors ?? current?.plan.permissions?.can_assign);
     const editable=()=>Boolean(current?.plan.permissions?.can_edit_sectors);
     const selectable=()=>selecting && editable() && !editing && !saving && !current.isBusy?.() &&
         !current.viewer.placing && !current.viewer.moving;

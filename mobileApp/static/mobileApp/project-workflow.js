@@ -59,7 +59,7 @@
     const permissionDialog = document.createElement('dialog');
     permissionDialog.className = 'app-confirm plan-permissions-dialog';
     permissionDialog.setAttribute('aria-label', 'Permisos de edición del plano');
-    permissionDialog.innerHTML = `<h2>Permisos de edición</h2><p><strong>Edición total</strong> permite cambiar el plano y mover sus botones. <strong>Solo agregar</strong> permite añadir y guardar botones y sectores.</p>
+    permissionDialog.innerHTML = `<h2>Permisos de edición</h2><p><strong>Edición total</strong> permite cambiar el plano y mover sus botones. <strong>Solo agregar</strong> permite añadir y guardar botones y sectores. <strong>Solo en sector</strong> permite agregar botones únicamente dentro del sector elegido.</p>
         <div class="plan-permission-users"></div><p class="plan-permission-status" role="status"></p>
         <div class="app-confirm-actions"><button type="button" class="btn btn-light" data-permission-close>Cancelar</button><button type="button" class="btn btn-primary" data-permission-save>Aplicar permisos</button></div>`;
     document.body.append(permissionDialog);
@@ -75,23 +75,65 @@
         try {
             const data = await request(current.plan.permissions_url);
             if (active !== current || appState.user?.id !== user) { permissionDialog.close(); return; }
+            const sectors = Array.isArray(current.plan.sectors) ? current.plan.sectors : (data.sectors || []);
+            const hasSectors = sectors.length > 0;
             for (const account of data.users) {
+                const row = document.createElement('div');
+                row.className = 'plan-permission-user-row';
                 const label = document.createElement('label'), select = document.createElement('select');
                 const name = document.createElement('span');
                 name.textContent = `${account.name} (${account.username})`;
                 select.className = 'form-select form-select-sm';
                 select.dataset.userId = account.id;
-                select.append(new Option('Sin permiso', ''), new Option('Solo agregar', 'add'), new Option('Edición total', 'full'));
-                select.value = account.level;
-                label.append(name, select); list.append(label);
+                const sectorOption = new Option('Solo en sector', 'sector');
+                sectorOption.disabled = !hasSectors;
+                select.append(new Option('Sin permiso', ''), new Option('Solo agregar', 'add'), sectorOption, new Option('Edición total', 'full'));
+
+                const sectorWrapper = document.createElement('div');
+                sectorWrapper.className = 'plan-permission-sector-choice';
+                const sectorSelect = document.createElement('select');
+                sectorSelect.className = 'form-select form-select-sm';
+                sectorSelect.dataset.sectorFor = account.id;
+                sectorSelect.setAttribute('aria-label', `Sector permitido para ${account.name}`);
+                for (const sector of sectors) {
+                    sectorSelect.append(new Option(current.kind === 'pdf' ? `${sector.name} · Pág. ${sector.page || 1}` : sector.name, sector.id));
+                }
+                const validAssignedSector = hasSectors && account.level === 'sector' && sectors.some(sector => sector.id === account.sector_id);
+                select.value = account.level === 'sector' ? (validAssignedSector ? 'sector' : '') : account.level;
+                if (validAssignedSector) sectorSelect.value = account.sector_id;
+                else if (hasSectors) sectorSelect.value = sectors[0].id;
+                const syncSectorChoice = () => {
+                    const sectorMode = select.value === 'sector' && hasSectors;
+                    sectorWrapper.hidden = !sectorMode;
+                    sectorSelect.disabled = !sectorMode;
+                    if (sectorMode && !sectorSelect.value && sectors.length) sectorSelect.value = sectors[0].id;
+                };
+                syncSectorChoice();
+                select.addEventListener('change', syncSectorChoice);
+                sectorWrapper.append(sectorSelect);
+                label.append(name, select);
+                row.append(label, sectorWrapper);
+                list.append(row);
             }
-            feedback.textContent = data.users.length ? '' : 'No hay otros trabajadores o administradores activos.';
+            if (!data.users.length) {
+                feedback.textContent = 'No hay otros trabajadores o administradores activos.';
+            } else if (!hasSectors) {
+                feedback.textContent = 'Para otorgar permiso de «Solo en sector», primero crea al menos un sector en el plano.';
+            } else {
+                feedback.textContent = '';
+            }
             save.disabled = false;
             save.onclick = async () => {
                 save.disabled = true; feedback.textContent = 'Aplicando permisos…';
                 try {
-                    const grants = [...list.querySelectorAll('select')].filter(select => select.value)
-                        .map(select => ({user_id: Number(select.dataset.userId), level: select.value}));
+                    const grants = [...list.querySelectorAll('select[data-user-id]')].filter(select => select.value)
+                        .map(select => {
+                            const entry = {user_id: Number(select.dataset.userId), level: select.value};
+                            if (select.value === 'sector') {
+                                entry.sector_id = list.querySelector(`select[data-sector-for="${select.dataset.userId}"]`)?.value || '';
+                            }
+                            return entry;
+                        });
                     await post(current.plan.permissions_url, {grants});
                     permissionDialog.close(); status('Permisos de edición actualizados.');
                 } catch (error) { feedback.textContent = error.message; }
@@ -756,12 +798,15 @@
                 const current = active;
                 const granted = !current.plan.permissions?.can_assign && currentSaved.permissions?.can_assign;
                 const fullEditChanged = current.plan.permissions?.can_change_plan !== currentSaved.permissions?.can_change_plan;
+                const sectorScopeChanged = current.plan.permissions?.allowed_sector_id !== currentSaved.permissions?.allowed_sector_id
+                    || current.plan.permissions?.can_create_sectors !== currentSaved.permissions?.can_create_sectors;
                 if (currentSaved.permissions) {
                     current.plan.permissions = {...currentSaved.permissions};
                     if (granted && !current.plan.is_draft) {
-                        for (const key of ['can_assign', 'can_save_plan', 'can_save_pdf_plan', 'can_change_plan', 'can_change_pdf_plan', 'can_edit_sectors']) current.plan.permissions[key] = false;
+                        for (const key of ['can_assign', 'can_save_plan', 'can_save_pdf_plan', 'can_change_plan', 'can_change_pdf_plan', 'can_edit_sectors', 'can_create_sectors']) current.plan.permissions[key] = false;
+                        current.plan.permissions.allowed_sector_id = null;
                     }
-                    if (fullEditChanged) {
+                    if (fullEditChanged || sectorScopeChanged) {
                         for (const button of current.plan.markers || current.plan.motors) {
                             button.can_edit = current.plan.permissions.can_change_plan;
                         }

@@ -327,6 +327,108 @@ class PlanCollaborationTests(TestCase):
         response = self.post(second['save_project_url'], client=self.other)
         self.assertEqual(response.status_code, 409, response.content[:400])
         self.assertEqual(PdfPlan.objects.get(pk=original['id']).markers.count(), 1)
+
+    def test_sector_permission_requires_sectors_and_restricts_worker_to_granted_sector(self):
+        from .maintenance_alerts import button_name
+        from .models import Motor, PdfMarker
+
+        for kind in ('pdf', 'dxf'):
+            with self.subTest(kind=kind):
+                pdf = kind == 'pdf'
+                related, key = ('markers', 'marker') if pdf else ('motors', 'motor')
+                original = self.original(kind)
+                permission_url = original['permissions_url']
+
+                # Cannot grant 'sector' permission before any sector exists on the plan.
+                listing = self.client.get(permission_url).json()
+                self.assertEqual(listing['sectors'], [])
+                rejected = self.post(permission_url, {
+                    'grants': [{'user_id': self.worker.pk, 'level': 'sector', 'sector_id': str(uuid4())}],
+                })
+                self.assertEqual(rejected.status_code, 400)
+
+                if pdf:
+                    detail = self.client.get(original['detail_url']).json()
+                    width, height = detail['pages'][0]['width'], detail['pages'][0]['height']
+                else:
+                    from xml.etree import ElementTree
+                    left, top, width, height = map(float, ElementTree.fromstring(
+                        Plan.objects.get(pk=original['id']).svg).get('viewBox').split())
+                unit = max(width, height) / 1000
+                cx, cy = width / unit / 2, height / unit / 2
+                sector_a = {'id': str(uuid4()), 'name': 'Sector A', 'page': 1, 'shape': 'rectangle',
+                            'color': '#22c55e', 'x': cx - 80, 'y': cy, 'width': 80, 'height': 80, 'rotation': 0}
+                sector_b = {'id': str(uuid4()), 'name': 'Sector B', 'page': 1, 'shape': 'rectangle',
+                            'color': '#3b82f6', 'x': cx + 80, 'y': cy, 'width': 80, 'height': 80, 'rotation': 0}
+                for sector in (sector_a, sector_b):
+                    self.assertEqual(self.post(original['sectors_url'], {'action': 'save', 'sector': sector}).status_code, 200)
+                self.assertEqual(self.post(original['save_project_url']).status_code, 200)
+
+                # Assign worker strictly to Sector A.
+                assigned = self.post(permission_url, {
+                    'grants': [{'user_id': self.worker.pk, 'level': 'sector', 'sector_id': sector_a['id']}],
+                })
+                self.assertEqual(assigned.status_code, 200, assigned.content[:400])
+                worker_row = next(row for row in assigned.json()['users'] if row['username'] == self.worker.username)
+                self.assertEqual((worker_row['level'], worker_row['sector_id']), ('sector', sector_a['id']))
+
+                draft = self.draft(original, self.other)
+                self.assertTrue(draft['permissions']['can_assign'])
+                self.assertTrue(draft['permissions']['can_save_plan'])
+                self.assertFalse(draft['permissions']['can_edit_sectors'])
+                self.assertFalse(draft['permissions']['can_create_sectors'])
+                self.assertFalse(draft['permissions']['can_change_plan'])
+                self.assertEqual(draft['permissions']['allowed_sector_id'], sector_a['id'])
+
+                # Worker cannot create, edit, or delete sectors.
+                extra_sector = dict(sector_a, id=str(uuid4()), name='Sector no permitido')
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'save', 'sector': extra_sector}, self.other).status_code, 403)
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'save', 'sector': dict(sector_a, name='Alterado'),
+                                                                 'previous': sector_a}, self.other).status_code, 403)
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'delete', 'id': sector_a['id'],
+                                                                 'previous': sector_a}, self.other).status_code, 403)
+
+                def coords(px, py):
+                    if pdf:
+                        return {'page': 1, 'x': px * unit / width, 'y': py * unit / height}
+                    return {'svg_x': left + px * unit, 'svg_y': top + py * unit}
+
+                in_a = coords(sector_a['x'], sector_a['y'])
+                in_b = coords(sector_b['x'], sector_b['y'])
+
+                # Cannot place button without sector or in Sector B.
+                self.assertEqual(self.post(draft['markers_url'], in_a, self.other).status_code, 403)
+                self.assertEqual(self.post(draft['markers_url'], {**in_b, 'sector_id': sector_b['id']}, self.other).status_code, 403)
+                # Cannot place button outside geometry of Sector A even when claiming sector_a['id'].
+                self.assertEqual(self.post(draft['markers_url'], {**in_b, 'sector_id': sector_a['id']}, self.other).status_code, 400)
+
+                # Adding an unnamed button inside Sector A succeeds and defaults name to '' (no forced number).
+                created = self.post(draft['markers_url'], {**in_a, 'sector_id': sector_a['id']}, self.other)
+                self.assertEqual(created.status_code, 201, created.content[:400])
+                created_btn = created.json()[key]
+                self.assertEqual(created_btn['label' if pdf else 'name'], '')
+                self.assertEqual(created_btn['sector_id'], sector_a['id'])
+                model = PdfMarker if pdf else Motor
+                stored_btn = model.objects.get(pk=created_btn['id'])
+                self.assertTrue(button_name(stored_btn).startswith('Botón '))
+
+                # Publishing saves only the new button into the original plan without altering sectors.
+                self.assertEqual(self.post(draft['save_project_url'], client=self.other).status_code, 200)
+                published = self.client.get(original['detail_url']).json()
+                self.assertEqual(published['sectors'], [sector_a, sector_b])
+                self.assertEqual(published[related][-1]['sector_id'], sector_a['id'])
+
+                # Switching worker to Sector B invalidates a previously opened draft for Sector A.
+                old_draft = self.draft(original, self.other)
+                self.assertEqual(self.post(old_draft['markers_url'], {**in_a, 'sector_id': sector_a['id']}, self.other).status_code, 201)
+                self.assertEqual(self.post(permission_url, {
+                    'grants': [{'user_id': self.worker.pk, 'level': 'sector', 'sector_id': sector_b['id']}],
+                }).status_code, 200)
+                self.assertEqual(self.post(old_draft['save_project_url'], client=self.other).status_code, 409)
+
+                # Deleting the granted sector clears the sector grant immediately.
+                self.assertEqual(self.post(original['sectors_url'], {'action': 'delete', 'id': sector_b['id'], 'previous': sector_b}).status_code, 200)
+                self.assertFalse(self.other.get(original['detail_url']).json()['permissions']['can_assign'])
         fresh = self.post(original['draft_url'], {'discard': True}, self.other)
         self.assertEqual(fresh.status_code, 200)
         self.assertEqual(len(fresh.json()['plan']['markers']), 1)
@@ -395,3 +497,105 @@ class PlanCollaborationTests(TestCase):
         recovered = self.client.post(draft['save_project_url'], headers={'X-Project-Sync-Token': token})
         self.assertEqual(recovered.status_code, 200, recovered.content[:400])
         self.assertEqual(PdfPlan.objects.get(pk=original['id']).markers.count(), 1)
+
+    def test_sector_permission_requires_sectors_and_restricts_worker_to_granted_sector(self):
+        from .maintenance_alerts import button_name
+        from .models import Motor, PdfMarker
+
+        for kind in ('pdf', 'dxf'):
+            with self.subTest(kind=kind):
+                pdf = kind == 'pdf'
+                related, key = ('markers', 'marker') if pdf else ('motors', 'motor')
+                original = self.original(kind)
+                permission_url = original['permissions_url']
+
+                # Cannot grant 'sector' permission before any sector exists on the plan.
+                listing = self.client.get(permission_url).json()
+                self.assertEqual(listing['sectors'], [])
+                rejected = self.post(permission_url, {
+                    'grants': [{'user_id': self.worker.pk, 'level': 'sector', 'sector_id': str(uuid4())}],
+                })
+                self.assertEqual(rejected.status_code, 400)
+
+                if pdf:
+                    detail = self.client.get(original['detail_url']).json()
+                    width, height = detail['pages'][0]['width'], detail['pages'][0]['height']
+                else:
+                    from xml.etree import ElementTree
+                    left, top, width, height = map(float, ElementTree.fromstring(
+                        Plan.objects.get(pk=original['id']).svg).get('viewBox').split())
+                unit = max(width, height) / 1000
+                cx, cy = width / unit / 2, height / unit / 2
+                sector_a = {'id': str(uuid4()), 'name': 'Sector A', 'page': 1, 'shape': 'rectangle',
+                            'color': '#22c55e', 'x': cx - 80, 'y': cy, 'width': 80, 'height': 80, 'rotation': 0}
+                sector_b = {'id': str(uuid4()), 'name': 'Sector B', 'page': 1, 'shape': 'rectangle',
+                            'color': '#3b82f6', 'x': cx + 80, 'y': cy, 'width': 80, 'height': 80, 'rotation': 0}
+                for sector in (sector_a, sector_b):
+                    self.assertEqual(self.post(original['sectors_url'], {'action': 'save', 'sector': sector}).status_code, 200)
+                self.assertEqual(self.post(original['save_project_url']).status_code, 200)
+
+                # Assign worker strictly to Sector A.
+                assigned = self.post(permission_url, {
+                    'grants': [{'user_id': self.worker.pk, 'level': 'sector', 'sector_id': sector_a['id']}],
+                })
+                self.assertEqual(assigned.status_code, 200, assigned.content[:400])
+                worker_row = next(row for row in assigned.json()['users'] if row['username'] == self.worker.username)
+                self.assertEqual((worker_row['level'], worker_row['sector_id']), ('sector', sector_a['id']))
+
+                draft = self.draft(original, self.other)
+                self.assertTrue(draft['permissions']['can_assign'])
+                self.assertTrue(draft['permissions']['can_save_plan'])
+                self.assertFalse(draft['permissions']['can_edit_sectors'])
+                self.assertFalse(draft['permissions']['can_create_sectors'])
+                self.assertFalse(draft['permissions']['can_change_plan'])
+                self.assertEqual(draft['permissions']['allowed_sector_id'], sector_a['id'])
+
+                # Worker cannot create, edit, or delete sectors.
+                extra_sector = dict(sector_a, id=str(uuid4()), name='Sector no permitido')
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'save', 'sector': extra_sector}, self.other).status_code, 403)
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'save', 'sector': dict(sector_a, name='Alterado'),
+                                                                 'previous': sector_a}, self.other).status_code, 403)
+                self.assertEqual(self.post(draft['sectors_url'], {'action': 'delete', 'id': sector_a['id'],
+                                                                 'previous': sector_a}, self.other).status_code, 403)
+
+                def coords(px, py):
+                    if pdf:
+                        return {'page': 1, 'x': px * unit / width, 'y': py * unit / height}
+                    return {'svg_x': left + px * unit, 'svg_y': top + py * unit}
+
+                in_a = coords(sector_a['x'], sector_a['y'])
+                in_b = coords(sector_b['x'], sector_b['y'])
+
+                # Cannot place button without sector or in Sector B.
+                self.assertEqual(self.post(draft['markers_url'], in_a, self.other).status_code, 403)
+                self.assertEqual(self.post(draft['markers_url'], {**in_b, 'sector_id': sector_b['id']}, self.other).status_code, 403)
+                # Cannot place button outside geometry of Sector A even when claiming sector_a['id'].
+                self.assertEqual(self.post(draft['markers_url'], {**in_b, 'sector_id': sector_a['id']}, self.other).status_code, 400)
+
+                # Adding an unnamed button inside Sector A succeeds and defaults name to '' (no forced number).
+                created = self.post(draft['markers_url'], {**in_a, 'sector_id': sector_a['id']}, self.other)
+                self.assertEqual(created.status_code, 201, created.content[:400])
+                created_btn = created.json()[key]
+                self.assertEqual(created_btn['label' if pdf else 'name'], '')
+                self.assertEqual(created_btn['sector_id'], sector_a['id'])
+                model = PdfMarker if pdf else Motor
+                stored_btn = model.objects.get(pk=created_btn['id'])
+                self.assertTrue(button_name(stored_btn).startswith('Botón '))
+
+                # Publishing saves only the new button into the original plan without altering sectors.
+                self.assertEqual(self.post(draft['save_project_url'], client=self.other).status_code, 200)
+                published = self.client.get(original['detail_url']).json()
+                self.assertEqual(published['sectors'], [sector_a, sector_b])
+                self.assertEqual(published[related][-1]['sector_id'], sector_a['id'])
+
+                # Switching worker to Sector B invalidates a previously opened draft for Sector A.
+                old_draft = self.draft(original, self.other)
+                self.assertEqual(self.post(old_draft['markers_url'], {**in_a, 'sector_id': sector_a['id']}, self.other).status_code, 201)
+                self.assertEqual(self.post(permission_url, {
+                    'grants': [{'user_id': self.worker.pk, 'level': 'sector', 'sector_id': sector_b['id']}],
+                }).status_code, 200)
+                self.assertEqual(self.post(old_draft['save_project_url'], client=self.other).status_code, 409)
+
+                # Deleting the granted sector clears the sector grant immediately.
+                self.assertEqual(self.post(original['sectors_url'], {'action': 'delete', 'id': sector_b['id'], 'previous': sector_b}).status_code, 200)
+                self.assertFalse(self.other.get(original['detail_url']).json()['permissions']['can_assign'])

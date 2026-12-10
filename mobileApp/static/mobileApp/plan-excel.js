@@ -165,8 +165,11 @@
         node.classList.toggle('text-danger', error);
     }
     function busy(dialog, value) {
+        const lockedSector = dialog === newButtonModal && Boolean(newButton?.context?.plan.permissions?.allowed_sector_id);
         dialog.element.querySelectorAll('button,select,input,textarea').forEach(node => {
-            if (!node.closest('[data-maintenance-assignment]')) node.disabled = value;
+            if (node.closest('[data-maintenance-assignment]')) return;
+            if (!value && node.id === 'newButtonSector' && lockedSector) { node.disabled = true; return; }
+            node.disabled = value;
         });
         const assignment = dialog.element.querySelector('[data-maintenance-assignment]');
         if (assignment) assignment.disabled = value;
@@ -229,7 +232,17 @@
     }
 
     function fillSectors(select, context, selected, choose = false) {
-        const sectors = context.plan.sectors || [];
+        const allSectors = context.plan.sectors || [];
+        const allowedSectorId = select.id === 'newButtonSector' ? context.plan.permissions?.allowed_sector_id : null;
+        const sectors = allowedSectorId ? allSectors.filter(sector => sector.id === allowedSectorId) : allSectors;
+        if (allowedSectorId) {
+            select.replaceChildren(...sectors.map(sector =>
+                new Option(context.kind === 'pdf' ? `${sector.name} · Página ${sector.page}` : sector.name, sector.id)));
+            if (sectors.length) select.value = sectors[0].id;
+            select.disabled = true;
+            return;
+        }
+        select.disabled = false;
         select.replaceChildren(new Option('Sin sector', 'none'), ...sectors.map(sector =>
             new Option(context.kind === 'pdf' ? `${sector.name} · Página ${sector.page}` : sector.name, sector.id)));
         if (choose) select.prepend(new Option('Elige un sector o Sin sector', ''));
@@ -393,7 +406,8 @@
         byId('sheetCategoryMaintenanceFields').hidden = true;
         sheetCategoryMaintenance.set(null);
         message(sheetModal, ''); sheetModal.controller.show(); busy(sheetModal, true);
-        byId('sheetAssignmentName').textContent = marker.label || marker.name || `Botón ${marker.id}`;
+        const items = (kind === 'pdf' ? plan.markers : plan.motors) || [];
+        byId('sheetAssignmentName').textContent = (marker.label || marker.name || '').trim() || `Botón ${items.findIndex(item => item.id === marker.id) + 1}`;
         byId('sheetButtonDescriptionEnabled').checked = marker.show_description === true;
         byId('buttonSectorOptions').hidden = !plan.sectors?.length;
         if (plan.sectors?.length) fillSectors(byId('buttonSector'), assignment, window.planSectors.sectorForButton(marker));

@@ -62,6 +62,10 @@ def check(url, directory):
                         page.locator('#savedPlansContainer').get_by_role('button', name=re.compile('motores_demo')).click()
                     page.wait_for_function('projectWorkspace.active?.plan.is_draft && !projectWorkspace.active.isBusy()')
                     page.locator(f'#btn{prefix}Fullscreen').click()
+                    page.locator('#btnPlanFullscreenMenu').click()
+                    page.locator('#fullscreenPermissions').click()
+                    expect(page.locator('.plan-permission-users label', has_text='worker').locator('select option[value="sector"]')).to_be_disabled()
+                    page.locator('[data-permission-close]').click()
                     viewport = page.locator('#pdfViewport' if pdf else '#dxfViewport')
                     layer = viewport.locator('.plan-sectors-layer')
                     expect(layer).to_be_attached()
@@ -131,6 +135,27 @@ def check(url, directory):
                         tap(-.25, .25)
                     assert created.value.status == 201, created.value.text()
                     assert created.value.json()['marker' if pdf else 'motor']['sector_id'] == polygon['id']
+                    if pdf:
+                        expect(viewport.locator('.pdf-plan-marker').last).to_have_text('')
+                    else:
+                        expect(viewport.locator('.motor-label').last).to_have_text('')
+                    page.wait_for_function('!projectWorkspace.active.isBusy()')
+                    page.locator('#fullscreenAddMarker').click()
+                    page.locator('#newButtonSector').select_option(polygon['id'])
+                    page.locator('#newButtonCategory').select_option(label='Motores')
+                    page.locator('#btnConfirmNewButton').click()
+                    expect(page.locator('#newPlanButton')).to_be_hidden()
+                    expect(viewport).to_have_class(re.compile('placing-marker'))
+                    with page.expect_response('**/markers/') as unnamed_created:
+                        tap(-.25, -.15)
+                    assert unnamed_created.value.status == 201, unnamed_created.value.text()
+                    unnamed_data = unnamed_created.value.json()['marker' if pdf else 'motor']
+                    assert unnamed_data['label' if pdf else 'name'] == ''
+                    expected_number = str(len(page.evaluate('projectWorkspace.active.plan.markers || projectWorkspace.active.plan.motors')))
+                    if pdf:
+                        expect(viewport.locator('.pdf-plan-marker').last).to_have_text(expected_number)
+                    else:
+                        expect(viewport.locator('.motor-label').last).to_have_text(expected_number)
                     page.locator('#btnPlanFullscreenMenu').click()
                     page.locator('#fullscreenSectors').click()
                     page.get_by_role('button', name='Sector exterior', exact=not pdf).click()
@@ -174,14 +199,63 @@ def check(url, directory):
                     page.locator('#planSectorsModal').get_by_role('button', name='Cerrar').click()
                     page.locator('#btnPlanFullscreenMenu').click()
                     page.locator('#fullscreenPermissions').click()
-                    worker = page.locator('.plan-permission-users label', has_text='worker').locator('select')
-                    worker.select_option('add')
+                    worker_row = page.locator('.plan-permission-users .plan-permission-user-row', has_text='worker')
+                    worker = worker_row.locator('select[data-user-id]')
+                    expect(worker.locator('option[value="sector"]')).to_be_enabled()
+                    worker.select_option('sector')
+                    worker_row.locator('[data-sector-for]').select_option(exterior)
                     with page.expect_response('**/permissions/') as permission:
                         page.locator('[data-permission-save]').click()
                     assert permission.value.status == 200
-                    assert next(row for row in permission.value.json()['users'] if row['username'] == 'worker')['level'] == 'add'
+                    worker_grant = next(row for row in permission.value.json()['users'] if row['username'] == 'worker')
+                    assert (worker_grant['level'], worker_grant['sector_id']) == ('sector', exterior)
+                    page.locator('#fullscreenSavePlan').click()
+                    page.wait_for_function('!projectWorkspace.active.plan._projectDirty')
+                    with browser.new_context(viewport={'width': 412, 'height': 915} if touch else {'width': 1360, 'height': 960},
+                                             is_mobile=touch, has_touch=touch) as wctx:
+                        wpage = wctx.new_page()
+                        wpage.on('pageerror', lambda error: errors.append(str(error)))
+                        wpage.goto(url)
+                        login(wpage, '11111111-1', open_import=False)
+                        wpage.wait_for_function('appState.user?.username === "worker"')
+                        plans_list = wpage.request.get(url + 'api/projects/').json()['plans']
+                        row = next(item for item in plans_list if item['kind'] == kind)
+                        assert row['permissions']['allowed_sector_id'] == exterior
+                        assert not row['permissions']['can_create_sectors']
+                        wpage.evaluate("async url => { const r = await fetch(url); const p = await r.json(); await (p.kind==='pdf'?pdfWorkflow:planWorkflow).open(p); }", row['detail_url'])
+                        wpage.wait_for_function('projectWorkspace.active?.plan.is_draft && !projectWorkspace.active.isBusy()')
+                        wpage.locator(f'#btn{prefix}Fullscreen').click()
+                        expect(wpage.locator('#fullscreenCreateSector')).to_be_hidden()
+                        expect(wpage.locator('#fullscreenEditSectors')).to_be_hidden()
+                        wpage.locator('#fullscreenAddMarker').click()
+                        expect(wpage.locator('#newButtonSector')).to_be_disabled()
+                        expect(wpage.locator('#newButtonSector')).to_have_value(exterior)
+                        expect(wpage.locator('#newButtonSector option')).to_have_count(1)
+                        wpage.locator('#newButtonCategory').select_option(label='Motores')
+                        wpage.locator('#btnConfirmNewButton').click()
+                        expect(wpage.locator('#newPlanButton')).to_be_hidden()
+                        wviewport = wpage.locator('#pdfViewport' if pdf else '#dxfViewport')
+                        expect(wviewport).to_have_class(re.compile('placing-marker'))
+                        if pdf:
+                            wpage.wait_for_function('projectWorkspace.active.viewer.pageNumber === 2')
+                        wxy = wviewport.locator('.plan-sectors-layer').evaluate('''(layer, [x,y]) => {
+                            const point = new DOMPoint(x,y).matrixTransform(layer.getScreenCTM());
+                            return [point.x,point.y];
+                        }''', [dimensions['x'] + .75 * dimensions['size'], dimensions['y'] - .25 * dimensions['size']])
+                        outxy = wviewport.locator('.plan-sectors-layer').evaluate('''(layer, [x,y]) => {
+                            const point = new DOMPoint(x,y).matrixTransform(layer.getScreenCTM());
+                            return [point.x,point.y];
+                        }''', [dimensions['x'] - .25 * dimensions['size'], dimensions['y'] + .25 * dimensions['size']])
+                        (wpage.touchscreen.tap if touch else wpage.mouse.click)(*outxy)
+                        expect(wpage.locator('#fullscreenPlanStatus.has-error')).to_contain_text('Sector destino')
+                        with wpage.expect_response('**/markers/') as wcreated:
+                            (wpage.touchscreen.tap if touch else wpage.mouse.click)(*wxy)
+                        assert wcreated.value.status == 201, wcreated.value.text()
+                        assert wcreated.value.json()['marker' if pdf else 'motor']['sector_id'] == exterior
+                        wpage.locator('#fullscreenSavePlan').click()
+                        wpage.wait_for_function('!projectWorkspace.active.plan._projectDirty')
                     assert not errors, errors
-                    print(f'PASS: {kind} exclusive sector placement, reassignment and delegated permission', flush=True)
+                    print(f'PASS: {kind} button numbers only when unnamed, exclusive sector placement, reassignment and sector-only permission', flush=True)
 
 
 if __name__ == '__main__':
