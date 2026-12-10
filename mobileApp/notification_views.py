@@ -1,10 +1,11 @@
 """Compose general announcements and manage the current device's subscription."""
 import json
+from time import sleep
 
 from django import forms
 from django.contrib import messages
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, connection, transaction
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -79,18 +80,38 @@ def compose_announcement(request):
     }, status=400 if form.errors else 200)
 
 
+@transaction.atomic
+def _dismiss_notification(user, notification_id):
+    item = get_object_or_404(MaintenanceNotification.objects.select_for_update(),
+                            pk=notification_id, recipient=user)
+    if not item.can_dismiss:
+        return False
+    item.delete()
+    touch_inboxes([user.pk])
+    return True
+
+
 @require_POST
 @never_cache
-@transaction.atomic
 def dismiss_notification(request, notification_id):
     if not request.user.is_authenticated or not request.user.is_active:
         return HttpResponse(status=403)
-    item = get_object_or_404(MaintenanceNotification.objects.select_for_update(),
-                            pk=notification_id, recipient=request.user)
-    if not item.can_dismiss:
+    for delay in (0, 0.025, 0.075):
+        if delay:
+            sleep(delay)
+        try:
+            dismissed = _dismiss_notification(request.user, notification_id)
+            break
+        except OperationalError as exc:
+            # SQLite cannot upgrade a read transaction while another request writes.
+            if connection.vendor != 'sqlite' or 'locked' not in str(exc).lower():
+                raise
+    else:
+        return HttpResponse('No se pudo eliminar el aviso. Intenta nuevamente.', status=503)
+    if not dismissed:
         return HttpResponse('La mantención debe confirmarse antes de retirar el aviso.', status=403)
-    item.delete()
-    touch_inboxes([request.user.pk])
+    if request.headers.get('Accept') == 'application/json':
+        return HttpResponse(status=204)
     return redirect('notifications')
 
 

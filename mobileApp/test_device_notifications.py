@@ -132,6 +132,26 @@ class DeviceNotificationTests(TestCase):
         self.assertContains(self.worker_client.get(self.inbox), dismiss)
         self.assertRedirects(self.worker_client.post(dismiss, {'csrfmiddlewaretoken': token}), self.inbox)
 
+    def test_inbox_fragment_and_async_dismissal_preserve_permissions_and_revision(self):
+        self.announce(recipients=[self.worker.pk])
+        notice = MaintenanceNotification.objects.get(recipient=self.worker)
+        dismiss = reverse('dismiss_notification', args=[notice.pk])
+        fragment = self.inbox + '?partial=1'
+        self.assertEqual(Client().get(fragment).status_code, 401)
+        self.assertNotContains(self.client.get(fragment), 'Corte eléctrico')
+        page = self.worker_client.get(fragment)
+        self.assertContains(page, 'Corte eléctrico')
+        self.assertNotContains(page, '<html')
+        self.assertIn('no-store', page.headers['Cache-Control'])
+        revision = page.context['inbox_revision']
+        self.assertEqual(self.client.post(dismiss, HTTP_ACCEPT='application/json').status_code, 404)
+        token = self.worker_client.cookies['csrftoken'].value
+        response = self.worker_client.post(dismiss, HTTP_ACCEPT='application/json', HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(response.status_code, 204)
+        self.assertNotContains(self.worker_client.get(fragment), 'Corte eléctrico')
+        self.assertEqual(self.worker_client.get(reverse('notification_changes'), {'revision': revision}).json(),
+                         {'changed': True})
+
     def test_activation_sends_inbox_backlog_once_and_reactivation_only_sends_missed_items(self):
         self.announce(all_users='on')
         old_notice = MaintenanceNotification.objects.get(recipient=self.worker)

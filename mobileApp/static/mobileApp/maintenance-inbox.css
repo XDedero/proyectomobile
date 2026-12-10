@@ -1,0 +1,32 @@
+.inbox-panel {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    border: 0;
+    overscroll-behavior: contain;
+    background: var(--company-soft, #f3f6fb);
+    color: var(--company-ink, #1d2c44);
+}
+.inbox-panel .management-shell { max-width: 1180px; }
+.inbox-panel h1 { font-weight: 750; letter-spacing: -.04em; }
+.inbox-panel .back-link { color: var(--company-ink, #476480); text-decoration: none; }
+.inbox-panel .management-card {
+    min-width: 0;
+    padding: clamp(1rem, 2vw, 1.5rem);
+    border: 1px solid var(--company-border, #e1e8f1);
+    border-radius: 18px;
+    background: var(--company-surface, white);
+}
+.inbox-panel .repair-dialog {
+    width: min(32rem, calc(100% - 2rem));
+    max-height: 85dvh;
+    padding: 1.25rem;
+    border: 1px solid var(--company-border, #d5dce5);
+    border-radius: 1rem;
+}
+.inbox-panel .repair-dialog::backdrop { background: rgb(12 24 38 / 55%); }

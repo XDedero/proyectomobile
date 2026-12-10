@@ -41,6 +41,14 @@ def check(url,directory):
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'Sector toolbar overflows the device'
                     page.locator(f'#btn{prefix}Fullscreen').click()
 
+                    def block_sector_reads(route):
+                        if route.request.method == 'GET':
+                            route.abort()
+                        else:
+                            route.continue_()
+
+                    page.route('**/sectors/', block_sector_reads)
+
                     def copy_source(source):
                         page.locator('#btnPlanFullscreenMenu').click();page.locator('#fullscreenSectors').click()
                         page.locator('#planSectorRows button').filter(has_text=source['name']).click()
@@ -83,6 +91,6 @@ def check(url,directory):
 
 
 if __name__=='__main__':
-    from scripts import plan_collaboration_browser_smoke as harness
-    harness.check=check
-    harness.main()
+    from scripts import browser_smoke
+    browser_smoke.check_browser = check
+    browser_smoke.main(legacy_dxf_count=2)

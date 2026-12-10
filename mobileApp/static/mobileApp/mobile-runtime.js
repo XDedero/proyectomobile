@@ -62,6 +62,13 @@
         if (navigatingBack) return true;
         navigatingBack = true;
         try {
+            const inbox = document.querySelector('#inboxPanel[open]');
+            if (inbox) {
+                const repair = inbox.querySelector('dialog[open]');
+                if (repair) repair.close();
+                else inbox.querySelector('[data-inbox-back]').click();
+                return true;
+            }
             // Registration dialogs can appear above the workbook editor.
             const modals = [...new Set([...openModals, ...document.querySelectorAll('.modal.show')])];
             modals.sort((a, b) => Number(getComputedStyle(b).zIndex) - Number(getComputedStyle(a).zIndex));

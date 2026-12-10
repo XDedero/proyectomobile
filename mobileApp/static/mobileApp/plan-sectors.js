@@ -279,10 +279,12 @@
     }
     async function openList() {
         if(!current||editing||!(await window.workbookEditor.requestClose())) return;
-        const context=current;memberSector=null;status(list,'Cargando sectores…');
+        const context=current;memberSector=null;status(list,'');
         byId('planSectorRows').replaceChildren();byId('planSectorMembers').hidden=true;
         byId('planSectorRows').hidden=false;byId('btnSectorBack').hidden=true;
         byId('btnCreatePlanSector').hidden=!canAdd();list.modal.show();
+        if (Array.isArray(context.plan.sectors)) {renderList();return;}
+        status(list,'Cargando sectores…');
         try {if(await request(context)) {renderList();status(list,'');}}
         catch(error) {if(valid(context)) status(list,error.message);}
     }
@@ -323,19 +325,25 @@
         }
         return SectorGeometry.containsPoint(sector,planPoint(position))?'':`Coloca el botón dentro del sector «${sector.name}».`;
     }
-    async function showMembers(sector) {
-        // Selecting a button from the list opens its page in the viewer.
+    function showMembers(sector) {
         const context=current;
-        if(context.kind==='pdf' && context.viewer.pageNumber!==sector.page) await context.viewer.setPage(sector.page);
         if(!valid(context)) return;
         memberSector=sector;
+        const onSectorPage = action => async () => {
+            try {
+                if (context.kind === 'pdf' && context.viewer.pageNumber !== sector.page) {
+                    await context.viewer.setPage(sector.page);
+                }
+                if (valid(context) && memberSector === sector && list.node.classList.contains('show')) await action();
+            } catch (error) { if (valid(context)) status(list,error.message); }
+        };
         byId('planSectorRows').hidden=true;byId('btnSectorBack').hidden=false;
         const body=byId('planSectorMembers');body.hidden=false;body.replaceChildren();
         const title=document.createElement('h3');title.className='h6 text-break';title.textContent=sector.name;body.append(title);
         if(editable()) {
             const actions=document.createElement('div');actions.className='d-flex gap-2 mb-3';
-            const edit=document.createElement('button');edit.type='button';edit.className='btn btn-outline-primary btn-sm';edit.textContent='Editar sector';edit.onclick=()=>configure(sector);
-            const copy=document.createElement('button');copy.type='button';copy.id='btnCopyPlanSector';copy.className='btn btn-outline-primary btn-sm';copy.textContent='Copiar sector';copy.onclick=()=>copySector(sector);
+            const edit=document.createElement('button');edit.type='button';edit.className='btn btn-outline-primary btn-sm';edit.textContent='Editar sector';edit.onclick=onSectorPage(()=>configure(sector));
+            const copy=document.createElement('button');copy.type='button';copy.id='btnCopyPlanSector';copy.className='btn btn-outline-primary btn-sm';copy.textContent='Copiar sector';copy.onclick=onSectorPage(()=>copySector(sector));
             const remove=document.createElement('button');remove.type='button';remove.className='btn btn-outline-danger btn-sm';remove.textContent='Eliminar sector';
             remove.onclick=async()=>{
                 if(saving || !confirm(`¿Eliminar el sector «${sector.name}»? Sus botones se conservarán.`)) return;
@@ -357,10 +365,10 @@
             count++;
             const row=document.createElement('button');row.type='button';row.className='btn btn-outline-secondary text-start';
             row.textContent=[button.label||button.name||`Botón ${index+1}`,button.category_name,button.sheet_name||button.source_sheet||'Sin hoja'].filter(Boolean).join(' · ');
-            row.onclick=async()=>{await hide(list);if(!valid(context))return;
+            row.onclick=onSectorPage(async()=>{await hide(list);if(!valid(context))return;
                 if(context.kind==='pdf') window.pdfWorkflow.select(button.id,false);
                 else window.planWorkflow.select(button.id,true);
-            };rows.append(row);
+            });rows.append(row);
         }
         const total=document.createElement('p');total.className='small text-muted';total.textContent=`${count} ${count===1?'botón pertenece':'botones pertenecen'} a este sector.`;title.after(total);
         if(!count) rows.textContent='Este sector no tiene botones.';

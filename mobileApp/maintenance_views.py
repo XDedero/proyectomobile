@@ -20,7 +20,7 @@ from .maintenance_reports import (
 from .maintenance_storage import EvidenceDrive, EvidenceUnavailable, prepared_images
 from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotification, MaintenanceSubmission, Motor, PdfMarker, RepairEvidence
 from .pwa import asset_version
-from .tenant_runtime import workspace
+from .tenant_runtime import offline_user_id, workspace
 
 
 def inbox_revision(user):
@@ -41,7 +41,10 @@ def notification_changes(request):
 @require_GET
 @never_cache
 def notifications(request):
+    partial = request.GET.get('partial') == '1'
     if not request.user.is_authenticated or not request.user.is_active:
+        if partial:
+            return HttpResponse(status=401)
         return redirect('index')
     admin = is_administrator(request.user)
     try:
@@ -57,8 +60,8 @@ def notifications(request):
         Prefetch('repair__photos', queryset=RepairEvidence.objects.only('id', 'repair_id', 'maintenance'), to_attr='evidence'))
     open_reports = MaintenanceSubmission.objects.filter(status__in=OPEN_STATUSES)
     page = Paginator(items, 25).get_page(request.GET.get('page'))
-    own_notices = [item for item in page if can_report(request.user) and
-                   item.kind in ACTION_KINDS and not item.button_deleted]
+    own_notices = ([item for item in page if item.kind in ACTION_KINDS and not item.button_deleted]
+                   if can_report(request.user) else [])
     own_keys = {item.maintenance_key for item in own_notices}
     latest = LatestMaintenance.objects.in_bulk({item.maintenance_key for item in page if item.kind == 'confirmed'})
     for item in page:
@@ -87,11 +90,16 @@ def notifications(request):
     if admin:
         pending = pending.filter(maintenance_key__in=authorized_keys).order_by('created_at', 'pk')
         review_page = Paginator(pending, 25).get_page(request.GET.get('revision'))
-    company = workspace.get()
-    return render(request, 'mobileApp/maintenance_inbox.html', {
+    context = {
         'page': page,
         'can_reply': admin, 'inbox_revision': revision,
-        'review_page': review_page, 'asset_version': asset_version(),
+        'review_page': review_page, 'inbox_user_id': offline_user_id(request),
+    }
+    if partial:
+        return render(request, 'mobileApp/maintenance_inbox_content.html', context)
+    company = workspace.get()
+    return render(request, 'mobileApp/maintenance_inbox.html', {
+        **context, 'asset_version': asset_version(),
         **(company.brand if company else brand_context()),
     })
 

@@ -1,6 +1,6 @@
-(() => {
-    const control = document.getElementById('deviceNotifications');
-    if (!control) return;
+document.addEventListener('inbox-device-ready', ({ detail: control }) => {
+    if (!control || control.dataset.ready) return;
+    control.dataset.ready = 'true';
     const button = control.querySelector('button');
     const status = control.querySelector('[role="status"]');
     const csrfToken = control.querySelector('[name="csrfmiddlewaretoken"]').value;
@@ -96,4 +96,4 @@
         }
     });
     prepare();
-})();
+});
