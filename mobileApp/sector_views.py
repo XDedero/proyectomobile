@@ -59,9 +59,6 @@ def plan_sectors(request, kind, plan_id):
                     ).values_list('user_id', flat=True))
                     if revoked:
                         plan.drafts.filter(draft_user_id__in=revoked).update(draft_version=PERMISSION_CHANGED)
-                        PlanEditGrant.objects.filter(
-                            cloud_key=plan.cloud_key, level=PlanEditGrant.Level.SECTOR, sector_id=identifier,
-                        ).delete()
         except (ValidationError, ValueError, TypeError, AttributeError) as exc:
             return error_response(exc)
     return JsonResponse({'sectors': plan.sectors, 'can_edit': can_edit_plan_fully(request.user, plan)})

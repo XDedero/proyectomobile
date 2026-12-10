@@ -41,8 +41,7 @@ def plan_owner_username(plan):
 
 
 def can_delete_plan(user, plan):
-    return bool(user.is_authenticated and user.is_active and (
-        is_administrator(user) or (can_edit_plan(user, plan) and owns_plan(user, plan))))
+    return can_edit_plan_fully(user, plan) and (is_administrator(user) or owns_plan(user, plan))
 
 
 def roles_for(user):
@@ -56,7 +55,7 @@ def has_role_configuration(user):
 
 def prefetch_plan_edit_keys(user):
     profile = application_profile(user)
-    if profile is not None and profile.role == 'worker':
+    if is_administrator(user) or (profile is not None and profile.role == 'worker'):
         # This instance belongs to the current read request. Grant changes are
         # still checked on the next request and before every write.
         user._listed_plan_edit_grants = {
@@ -66,39 +65,38 @@ def prefetch_plan_edit_keys(user):
 
 
 def plan_edit_grant(user, plan):
+    from .accounts import is_primary_administrator
+
     if not user.is_authenticated or not user.is_active:
         return None, ''
     if getattr(plan, 'draft_of_id', None):
         return plan_edit_grant(user, plan.draft_of) if plan.draft_user_id == user.pk else (None, '')
-    if is_administrator(user):
+    admin = is_administrator(user)
+    if is_primary_administrator(user):
         return 'full', ''
     profile = application_profile(user)
-    if profile is not None and profile.role != 'worker':
+    if not admin and profile is not None and profile.role != 'worker':
         return None, ''
     if owns_plan(user, plan):
         return 'full', ''
-    if profile is None:
+    if profile is None and not admin:
         return None, ''
     grants = getattr(user, '_listed_plan_edit_grants', None)
     entry = (grants.get(plan.cloud_key) if grants is not None else
              user.plan_edit_grants.filter(cloud_key=plan.cloud_key).values_list('level', 'sector_id').first())
-    if not entry:
-        return None, ''
-    level, sector_id = entry
+    level, sector_id = entry or (None, '')
     if level == 'sector':
         sector_ids = {row.get('id') for row in (getattr(plan, 'sectors', None) or []) if isinstance(row, dict)}
         if not sector_id or sector_id not in sector_ids:
             return None, ''
         return 'sector', sector_id
+    if admin:
+        return 'full', ''
     return level, ''
 
 
 def plan_edit_level(user, plan):
     return plan_edit_grant(user, plan)[0]
-
-
-def plan_allowed_sector_id(user, plan):
-    return plan_edit_grant(user, plan)[1]
 
 
 def can_edit_plan(user, plan):
@@ -174,14 +172,13 @@ def workbook_plans(document):
 def can_edit_workbook(user, document, *, plans=None):
     if not user.is_authenticated or not user.is_active:
         return False
-    if is_administrator(user):
-        return True
     profile = application_profile(user)
-    if profile is not None and profile.role != 'worker':
+    admin = is_administrator(user)
+    if not admin and profile is not None and profile.role != 'worker':
         return False
     if plans is None:
         plans = workbook_plans(document)
-    return all(can_edit_plan_fully(user, plan) for plan in plans) if plans else document.updated_by_id == user.pk
+    return all(can_edit_plan_fully(user, plan) for plan in plans) if plans else admin or document.updated_by_id == user.pk
 
 
 def can_export_workbook(user, plans):

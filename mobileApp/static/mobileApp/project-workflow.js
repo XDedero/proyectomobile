@@ -203,7 +203,7 @@
         const permissions = rights(kind);
         return active?.kind === kind && active.plan.is_draft === true && permissions.can_assign === true && permissions[kind === 'pdf' ? 'can_save_pdf_plan' : 'can_save_plan'] === true && (Boolean(window.relOffline) || !active.plan.saved_at || !window.relOffline?.offline);
     }
-    function canDelete(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan)[kind === 'pdf' ? 'can_delete_pdf_plan' : 'can_delete_plan'] || appState.user?.permissions?.can_administer); }
+    function canDelete(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan)[kind === 'pdf' ? 'can_delete_pdf_plan' : 'can_delete_plan']); }
     function canDeleteMarker() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_delete_pdf_marker' : 'can_delete_cad_marker']); }
     function isBusy() { return saving || deleting || active?.plan.cloud_status === 'pending' || Boolean(active?.isBusy?.()); }
     function update() {

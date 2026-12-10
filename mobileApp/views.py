@@ -436,12 +436,13 @@ def cad_world_position(plan, sx, sy, *, sector_id=None, current=None):
 def create_cad_marker(request, plan_id):
     from .pdf_views import error_response
     from .dxf_service import MAX_MOTORS
+    from .plan_drafts import lock_plan_for_button_creation
     from .plan_workbook import initialize_button, new_button_options, WorkbookConflict
     from .maintenance import new_schedule
     from .sectors import SectorPermissionDenied, check_sector_permission
     try:
         with transaction.atomic():
-            plan = get_object_or_404(Plan.objects.select_for_update(), pk=plan_id)
+            plan = lock_plan_for_button_creation(Plan.objects.all(), plan_id)
             data, category, origin, upload = new_button_options(request, plan)
             sx, sy = data.get('svg_x'), data.get('svg_y')
             raw_name = data.get('name', '')

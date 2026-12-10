@@ -498,6 +498,90 @@ class PlanCollaborationTests(TestCase):
         self.assertEqual(recovered.status_code, 200, recovered.content[:400])
         self.assertEqual(PdfPlan.objects.get(pk=original['id']).markers.count(), 1)
 
+    def test_sector_grant_limits_secondary_admin_and_publishes_only_new_buttons(self):
+        from xml.etree import ElementTree
+
+        admin = Client()
+        admin.force_login(self.other_admin)
+        primary = Client()
+        primary.force_login(self.admin)
+        for kind, model, related, key in (('pdf', PdfPlan, 'markers', 'marker'), ('dxf', Plan, 'motors', 'motor')):
+            with self.subTest(kind=kind):
+                original = self.original(kind)
+                plan = model.objects.get(pk=original['id'])
+                if kind == 'pdf':
+                    left, top, width, height = 0, 0, plan.pages[0]['width'], plan.pages[0]['height']
+                else:
+                    left, top, width, height = map(float, ElementTree.fromstring(plan.svg).attrib['viewBox'].split())
+                unit = max(width, height) / 1000
+                sector = {'id': str(uuid4()), 'name': 'Sector autorizado', 'page': 1, 'shape': 'rectangle',
+                          'color': '#22c55e', 'x': width / unit * .25, 'y': height / unit * .5,
+                          'width': 60, 'height': 60, 'rotation': 0}
+                other_sector = dict(sector, id=str(uuid4()), name='Otro sector', x=width / unit * .75)
+                for item in (sector, other_sector):
+                    self.assertEqual(self.post(original['sectors_url'], {'action': 'save', 'sector': item}).status_code, 200)
+                inside = {'page': 1, 'x': .25, 'y': .5} if kind == 'pdf' else {'svg_x': left + width * .25, 'svg_y': top + height * .5}
+                outside = dict(inside, **({'x': .75} if kind == 'pdf' else {'svg_x': left + width * .75}))
+                existing = self.post(original['markers_url'], {**inside, 'sector_id': sector['id']}).json()[key]
+                self.assertEqual(self.post(original['save_project_url']).status_code, 200)
+                old_draft = self.draft(original, admin)
+                self.assertTrue(old_draft['permissions']['can_change_plan'])
+                grant = {'user_id': self.other_admin.pk, 'level': 'sector', 'sector_id': sector['id']}
+                response = self.post(original['permissions_url'], {'grants': [grant]}, primary if kind == 'dxf' else self.client)
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertEqual(self.post(old_draft['save_project_url'], client=admin).status_code, 409)
+                draft = self.draft(original, admin)
+                self.assertEqual(draft['permissions']['allowed_sector_id'], sector['id'])
+                self.assertFalse(draft['permissions']['can_change_plan'])
+                self.assertFalse(draft['permissions']['can_delete_plan'])
+
+                def create(position, **extra):
+                    return self.post(draft['markers_url'], {**position, **extra}, admin)
+
+                for invalid in ({}, {'sector_id': ''}, {'sector_id': None}, {'sector_id': other_sector['id']}):
+                    self.assertEqual(create(inside, **invalid).status_code, 403)
+                self.assertEqual(create(outside, sector_id=sector['id']).status_code, 400)
+                self.assertEqual(self.post(original['markers_url'], {**inside, 'sector_id': sector['id']}, admin).status_code, 403)
+                self.assertEqual(self.post(original['save_project_url'], client=admin).status_code, 403)
+                self.assertEqual(self.post(original['delete_url'], client=admin).status_code, 403)
+
+                added = create(inside, sector_id=sector['id'])
+                self.assertEqual(added.status_code, 201, added.content)
+                new_button = added.json()[key]
+                private_existing = next(button for button in draft[related] if button['sector_id'] == sector['id'])
+                for button in (private_existing, new_button):
+                    self.assertFalse(button['can_edit'])
+                    self.assertEqual(self.post(button['details_url'], {'name': 'No permitido'}, admin).status_code, 403)
+                    move_url = reverse('update_marker' if kind == 'pdf' else 'move_cad_marker', args=[button['id']])
+                    for target in (sector['id'], other_sector['id'], None):
+                        self.assertEqual(self.post(move_url, {**outside, 'sector_id': target}, admin).status_code, 403)
+
+                private_buttons = getattr(model.objects.get(pk=draft['id']), related)
+                position_field = 'x' if kind == 'pdf' else 'svg_x'
+                private_buttons.filter(pk=new_button['id']).update(**{position_field: outside[position_field]})
+                self.assertEqual(self.post(draft['save_project_url'], client=admin).status_code, 400)
+                private_buttons.filter(pk=new_button['id']).update(**{position_field: inside[position_field]})
+                name_field = 'label' if kind == 'pdf' else 'name'
+                private_buttons.filter(pk=private_existing['id']).update(**{name_field: 'Cambio de un borrador anterior'})
+                saved = self.post(draft['save_project_url'], client=admin)
+                self.assertEqual(saved.status_code, 200, saved.content)
+                plan.refresh_from_db()
+                published = getattr(plan, related)
+                self.assertEqual(getattr(published.get(pk=existing['id']), name_field), existing[name_field])
+                new_published = published.filter(sector_id=sector['id']).exclude(pk=existing['id']).get()
+                self.assertTrue(plan.workbook.plan_sheets.filter(name=new_published.sheet_name).exists())
+                for current in (saved.json()['plan'], saved.json()['published_plan']):
+                    workbook = admin.get(current['workbook']['metadata_url']).json()
+                    self.assertFalse(workbook['can_edit'])
+                    self.assertEqual(self.post(workbook['save_url'], client=admin).status_code, 403)
+                if kind == 'pdf':
+                    cloud = {'id': 'test-pdf', 'projectKey': plan.cloud_key, 'name': plan.name}
+                    with patch('mobileApp.cloud_projects.list_cloud_projects', return_value=[cloud]), patch('mobileApp.cloud_projects.drive_command') as drive:
+                        self.assertEqual(self.post(reverse('delete_cloud_project', args=['test-pdf']), client=admin).status_code, 403)
+                        drive.assert_not_called()
+                self.assertEqual(self.post(original['sectors_url'], {'action': 'delete', 'id': sector['id'], 'previous': sector}).status_code, 200)
+                self.assertFalse(admin.get(original['detail_url']).json()['permissions']['can_assign'])
+
     def test_sector_permission_requires_sectors_and_restricts_worker_to_granted_sector(self):
         from .maintenance_alerts import button_name
         from .models import Motor, PdfMarker

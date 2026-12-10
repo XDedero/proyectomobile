@@ -98,17 +98,24 @@ class SectorPermissionDenied(ValidationError):
 
 
 def check_sector_permission(user, plan, sector_id):
-    from .authorization import plan_allowed_sector_id
+    from .authorization import plan_edit_grant
 
-    allowed = plan_allowed_sector_id(user, plan)
-    if not allowed:
+    level, allowed = plan_edit_grant(user, plan)
+    if level in ('add', 'full'):
         return
+    if level != 'sector':
+        raise SectorPermissionDenied('Tu permiso sobre este plano no incluye esta acción.')
+    if not plan.draft_of_id:
+        raise SectorPermissionDenied('Abre el plano en edición para agregar botones en tu sector.')
+    from .plan_drafts import PERMISSION_CHANGED
+    if plan.draft_version == PERMISSION_CHANGED:
+        raise SectorPermissionDenied('Tu permiso sobre este plano cambió. Reabre el plano para trabajar con el permiso actual.')
     try:
         requested = str(UUID(sector_id)) if sector_id else ''
     except (ValueError, TypeError, AttributeError):
         requested = ''
     if requested != allowed:
-        sector = next((row for row in (getattr(plan, 'sectors', None) or []) if row.get('id') == allowed), None)
+        sector = next((row for row in (plan.draft_of.sectors or []) if row.get('id') == allowed), None)
         name = sector['name'] if sector else allowed
         raise SectorPermissionDenied(f'Solo tienes permiso para agregar botones en el sector «{name}».')
 

@@ -5,7 +5,7 @@ from django.db.models import Q
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods, require_POST
 
-from .authorization import api_permissions, can_manage_plan_permissions
+from .authorization import api_permissions, can_manage_plan_permissions, plan_owner_username
 from .models import PlanEditGrant
 from .pdf_views import error_response, json_body, pdf_data
 from .project_views import get_plan
@@ -40,7 +40,9 @@ def plan_edit_permissions(request, kind, plan_id):
         return error_response('Solo el dueño del plano o el administrador principal puede gestionar estos permisos.', 403)
     users = get_user_model().objects.filter(is_active=True).filter(
         Q(app_profile__role__in=['worker', 'administrator']) | Q(is_superuser=True, app_profile__isnull=True)
-    ).exclude(pk=request.user.pk).order_by('first_name', 'last_name', 'username').distinct()
+    ).exclude(pk=request.user.pk).exclude(username=plan_owner_username(plan)).exclude(
+        app_profile__is_primary_administrator=True,
+    ).order_by('first_name', 'last_name', 'username').distinct()
     available_sectors = {row['id']: row for row in (plan.sectors or []) if isinstance(row, dict) and 'id' in row}
     draft = plan.drafts.filter(draft_user=request.user).first()
     if draft:
@@ -67,6 +69,8 @@ def plan_edit_permissions(request, kind, plan_id):
                     or (old_level == PlanEditGrant.Level.SECTOR and requested[pk][0] == PlanEditGrant.Level.SECTOR
                         and requested[pk][1] != old_sector)
                 ]
+                reduced.extend(pk for pk, (level, _) in requested.items()
+                               if level == PlanEditGrant.Level.SECTOR and pk not in previous)
                 plan.drafts.filter(draft_user_id__in=reduced).update(draft_version=PERMISSION_CHANGED)
                 grants.exclude(user_id__in=requested).delete()
                 for user_id, (level, sector_id) in requested.items():

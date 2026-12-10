@@ -274,12 +274,13 @@ def validated_marker(plan, data, *, partial=False):
 @api_permissions(allow_add=True)
 def create_marker(request, plan_id):
     from .maintenance import new_schedule
+    from .plan_drafts import lock_plan_for_button_creation
     from .plan_workbook import initialize_button, new_button_options, WorkbookConflict
     from .sectors import SectorPermissionDenied, check_sector_permission, validate_button_sector
 
     try:
         with transaction.atomic():
-            plan = get_object_or_404(PdfPlan.objects.select_for_update(), pk=plan_id)
+            plan = lock_plan_for_button_creation(PdfPlan.objects.all(), plan_id)
             values, category, origin, upload = new_button_options(request, plan)
             data = validated_marker(plan, values)
             check_sector_permission(request.user, plan, values.get('sector_id'))

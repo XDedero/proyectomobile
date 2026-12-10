@@ -312,17 +312,26 @@ def open_cloud_project(request, pdf_id):
 @require_POST
 @api_permissions()
 def delete_cloud_project(request, pdf_id):
+    from .accounts import is_primary_administrator
+    from .authorization import application_profile, owns_plan
     from .cloud_projects import CloudUnavailable, drive_command, list_cloud_projects, project_title, supabase_query
+    from .models import PlanEditGrant
 
     try:
         project = next((item for item in list_cloud_projects() if item['id'] == pdf_id), None)
         if not project:
             return error_response('El proyecto ya no está en la nube.', status=404)
-        if not is_administrator(request.user):
-            from django.db.models import Q
-            from .authorization import application_profile
+        from django.db.models import Q
+        originals = PdfPlan.objects.filter(Q(cloud_origin=pdf_id) | Q(cloud_key=project.get('projectKey')), draft_of__isnull=True)
+        if is_administrator(request.user):
+            if not is_primary_administrator(request.user):
+                copies = list(originals.only('cloud_key', 'owner_username', 'cloud_origin', 'imported_by_id', 'draft_of_id'))
+                cloud_keys = {project.get('projectKey')} | {copy.cloud_key for copy in copies}
+                owned = {copy.cloud_key for copy in copies if owns_plan(request.user, copy)}
+                if request.user.plan_edit_grants.filter(cloud_key__in=cloud_keys - owned, level=PlanEditGrant.Level.SECTOR).exists():
+                    return error_response('Tu permiso de sector no permite eliminar el plano.', 403)
+        else:
             profile = application_profile(request.user)
-            originals = PdfPlan.objects.filter(Q(cloud_origin=pdf_id) | Q(cloud_key=project.get('projectKey')))
             if profile is None or profile.role != 'worker' or not any(can_delete_plan(request.user, plan) for plan in originals):
                 return error_response('Solo puede eliminar de la nube los proyectos que usted creó.', status=403)
         excel_id = project['excelId']
@@ -356,6 +365,7 @@ def delete_cloud_project(request, pdf_id):
 @require_POST
 @api_permissions(allow_add=True)
 def save_project(request, kind, plan_id):
+    from .authorization import plan_edit_level
     from .cloud_projects import CloudUnavailable
 
     started = perf_counter()
@@ -372,13 +382,16 @@ def save_project(request, kind, plan_id):
             offline_sync = False
     try:
         with transaction.atomic():
+            if not working:
+                plan = get_object_or_404(type(plan).objects.select_for_update(), pk=plan.pk)
+                if plan_edit_level(request.user, plan) not in ('add', 'full'):
+                    return error_response('Abre el plano en edición para guardar los cambios permitidos.', 403)
             sync_token = request.headers.get('X-Project-Sync-Token')
             if sync_token is not None:
                 receipt, created = project_sync_receipt(request.user, sync_token)
                 if not created:
                     return sync_response(receipt)
             if working:
-                working = get_object_or_404(type(working).objects.select_for_update(), pk=working.pk)
                 from .plan_drafts import publish_draft
                 plan = publish_draft(working, request.user)
             saved, layout_changed = persist_project(kind, plan, request.user, check_conflict=bool(working is not None or offline_sync))

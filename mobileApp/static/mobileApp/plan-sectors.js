@@ -309,6 +309,11 @@
         return button.sector_id ?? SectorGeometry.sectorAt(current.plan.sectors||[],planPoint(button))?.id ?? '';
     }
     function placementError(sectorId, position) {
+        const allowed = current?.plan.permissions?.allowed_sector_id;
+        if (allowed && sectorId !== allowed) {
+            const sector = current.plan.sectors?.find(item => item.id === allowed);
+            return sector ? `Coloca el botón dentro del sector «${sector.name}».` : 'El sector asignado ya no está disponible.';
+        }
         if(!sectorId) return '';
         const sector=current?.plan.sectors?.find(item=>item.id===sectorId);
         const d=dimensions();
