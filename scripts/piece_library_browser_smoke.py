@@ -25,6 +25,10 @@ def check_browser(url, directory):
     workbook.create_sheet('Inspección')['B2'] = 'Hoja seleccionada'
     multiple_sheets = directory / 'equipo-multihoja.xlsx'
     workbook.save(multiple_sheets)
+    workbook.active['B2'] = 'Serie 00078 desde el plano'
+    workbook.remove(workbook['Inspección'])
+    button_file = directory / 'ficha-del-boton.xlsx'
+    workbook.save(button_file)
     workbook.close()
     errors = []
     mobile = '--webkit' in sys.argv
@@ -126,6 +130,18 @@ def check_browser(url, directory):
         expect(page.locator('#workbookEditorSheet')).to_have_value('Motores-Ficha importada')
         page.locator('#workbookEditorClose').click()
 
+        menu(page, 'add')
+        page.locator('#newButtonName').fill('Equipo para catálogo')
+        page.locator('#newButtonCategory').select_option(label='Motores')
+        page.locator('#newButtonOrigin').select_option('upload')
+        page.locator('#newButtonFile').set_input_files(button_file)
+        page.locator('#btnConfirmNewButton').click()
+        expect(page.locator('#fullscreenAddMarker')).to_have_attribute('aria-pressed', 'true')
+        with page.expect_response('**/markers/') as added_button:
+            page.mouse.click(box['x'] + box['width'] * .65, box['y'] + box['height'] * .4)
+        assert added_button.value.status == 201, added_button.value.text()
+        assert added_button.value.json()['marker']['workbook']['preferred_sheet'] == 'Datos'
+
         with page.expect_response('**/api/projects/pdf/*/save/') as saved:
             page.locator('#fullscreenSavePlan').click()
         assert saved.value.ok, saved.value.text()
@@ -133,7 +149,7 @@ def check_browser(url, directory):
         page.reload()
         page.wait_for_function('appState.authReady && appState.user')
         published = page.request.get(urljoin(url, plan['detail_url'])).json()
-        marker, = published['markers']
+        marker = published['markers'][0]
         assert marker['sheet_name'] == 'Motores-Ficha importada', marker
         response = page.request.get(urljoin(url, marker['workbook']['download_url']))
         workbook = load_workbook(BytesIO(response.body()), read_only=True)
@@ -141,8 +157,25 @@ def check_browser(url, directory):
             assert workbook[marker['sheet_name']]['B2'].value == '00123'
         finally:
             workbook.close()
+
+        page.locator('#btnSavedMotors').click()
+        page.locator('#btnImportMotorRecord').click()
+        page.locator('#pieceCreateFromPlan').click()
+        page.locator('#pieceCreatePlan').select_option(label=f"{published['name']} · PDF")
+        page.locator('#pieceCreatePlanButton').select_option(label='2. Equipo para catálogo · Pág. 1')
+        expect(page.locator('#pieceCreateName')).to_have_value('Equipo para catálogo')
+        with page.expect_response('**/api/piece-library/register/') as from_button:
+            page.locator('#pieceCreateSavePlanButton').click()
+        assert from_button.value.status == 201, from_button.value.text()
+        catalog_card = page.locator('#savedMotorsList article', has_text='Equipo para catálogo')
+        catalog_card.get_by_role('button', name='Ver ficha').click()
+        expect(page.locator('#workbookEditorSheet')).to_have_value('Datos')
+        page.locator('#workbookEditorAddress').fill('B2')
+        page.locator('#workbookEditorGo').click()
+        expect(page.locator('#workbookEditorFormula')).to_have_value('Serie 00078 desde el plano')
+        page.locator('#workbookEditorClose').click()
         assert not errors, errors
-        print('PASS: manually entered data and file imports persist in the catalog and can be assigned to PDF buttons')
+        print('PASS: catalog imports, assignment and saving a selected plan button all preserve the worksheet data')
 
 
 if __name__ == '__main__':

@@ -1,4 +1,5 @@
 from io import BytesIO
+from datetime import datetime
 import json
 from pathlib import Path
 import tempfile
@@ -59,6 +60,93 @@ class PieceCatalogTests(TestCase):
         self.assertEqual(again.status_code,409)
         other=self.post('register_piece', {'workbook_id':original.pk,'revision':original.revision,'sheet':'Tercera','name':'Otra pieza','category_id':str(self.category.pk)})
         self.assertEqual(other.status_code,201,other.content)
+
+    def test_register_button_from_a_saved_plan_and_reuse_its_exact_cells(self):
+        from openpyxl.styles import Font
+        from openpyxl.utils.datetime import MAC_EPOCH
+        from openpyxl.workbook.defined_name import DefinedName
+
+        self.register_selected('A otra pieza del catálogo')
+        content = BytesIO()
+        workbook = Workbook()
+        workbook.epoch = MAC_EPOCH
+        workbook.active.title = 'Principal'
+        workbook.active['B2'] = 'Ficha de otro equipo'
+        source = workbook.create_sheet('Datos')
+        source['B2'] = '00123'
+        source['B3'] = ' Línea 1\nLínea 2 '
+        source['B4'] = '=IF(TRUE,"Datos!A1",Datos!C4)'
+        source['C4'] = 18.25
+        source['B5'] = datetime(2025, 3, 16, 9, 45)
+        source['B5'].number_format = 'yyyy-mm-dd hh:mm'
+        source['B2'].font = Font(bold=True, color='A03C22')
+        source['B6'] = '=Tasa*2'
+        workbook.defined_names.add(DefinedName('Tasa', attr_text="'Datos'!$C$4"))
+        workbook.save(content)
+        workbook.close()
+
+        original = self.client.post(reverse('import_pdf'), {'file': pdf_upload()}).json()
+        added = self.client.post(original['markers_url'], {
+            'file': SimpleUploadedFile('boton.xlsx', content.getvalue()),
+            'placement': json.dumps({'origin': 'upload', 'label': 'Motor con ficha', 'category_id': str(self.category.pk),
+                                     'page': 1, 'x': .3, 'y': .4}),
+        })
+        self.assertEqual(added.status_code, 201, added.content)
+        button = added.json()['marker']
+        self.assertEqual(self.client.post(button['assign_url'], json.dumps({'action': 'select_source', 'source_sheet': 'Datos',
+            'source_workbook_id': button['workbook']['id']}), content_type='application/json').status_code, 200)
+        self.assertEqual(self.client.post(original['save_project_url']).status_code, 200)
+        original_document = WorkbookDocument.objects.get(pk=button['workbook']['id'])
+        source_snapshot = bytes(original_document.content)
+        source_url = reverse('piece_source_buttons', args=['pdf', original['id']])
+        options = self.client.get(reverse('piece_source_plans')).json()['plans']
+        self.assertIn(source_url, [plan['buttons_url'] for plan in options])
+        self.assertEqual(self.client.get(source_url).json()['buttons'], [{'id': button['id'], 'name': 'Motor con ficha',
+            'category_id': str(self.category.pk), 'number': 1, 'page': 1}])
+        registration = {'plan_kind': 'pdf', 'plan_id': original['id'], 'plan_button_id': button['id'],
+                        'name': 'Z motor desde el plano', 'category_id': str(self.category.pk)}
+        denied_user = get_user_model().objects.create_user('piece-reader')
+        self.client.force_login(denied_user)
+        self.assertEqual(self.client.get(reverse('piece_source_plans')).json()['plans'], [])
+        self.assertEqual(self.client.get(source_url).status_code, 403)
+        self.assertEqual(self.post('register_piece', registration).status_code, 403)
+        self.client.force_login(self.user)
+        registered = self.post('register_piece', registration)
+        self.assertEqual(registered.status_code, 201, registered.content)
+        piece = SavedPiece.objects.get(pk=registered.json()['piece']['id'])
+        original_document.refresh_from_db()
+        self.assertEqual(bytes(original_document.content), source_snapshot)
+
+        def assert_ficha(document, sheet_name):
+            book = load_workbook(BytesIO(bytes(document.content)))
+            self.addCleanup(book.close)
+            sheet = book[sheet_name]
+            self.assertEqual(sheet['B2'].value, '00123')
+            self.assertEqual(sheet['B2'].data_type, 's')
+            self.assertTrue(sheet['B2'].font.bold)
+            self.assertEqual(sheet['B2'].font.color.rgb, '00A03C22')
+            self.assertEqual(sheet['B3'].value, ' Línea 1\nLínea 2 ')
+            reference = 'Datos!C4' if sheet_name == 'Datos' else f"'{sheet_name}'!C4"
+            self.assertEqual(sheet['B4'].value, f'=IF(TRUE,"Datos!A1",{reference})')
+            self.assertEqual(sheet['C4'].value, 18.25)
+            self.assertEqual(sheet['B5'].value, datetime(2025, 3, 16, 9, 45))
+            self.assertEqual(sheet['B5'].number_format, 'yyyy-mm-dd hh:mm')
+            self.assertEqual(sheet['B6'].value, '=Tasa*2')
+            rate = sheet.defined_names.get('Tasa') or book.defined_names['Tasa']
+            self.assertEqual(list(rate.destinations), [(sheet_name, '$C$4')])
+
+        assert_ficha(piece.workbook, 'Datos')
+        target = self.client.post(reverse('import_pdf'), {'file': pdf_upload()}).json()
+        self.assertEqual(self.client.post(target['save_project_url']).status_code, 200)
+        self.assertEqual(self.post('register_piece', {**registration, 'plan_id': target['id']}).status_code, 404)
+        new = self.client.post(target['markers_url'], json.dumps({'origin': 'piece', 'category_id': str(self.category.pk),
+            'saved_piece_id': piece.pk, 'page': 1, 'x': .3, 'y': .4}), content_type='application/json')
+        self.assertEqual(new.status_code, 201, new.content)
+        selected = new.json()['marker']['workbook']['preferred_sheet']
+        assert_ficha(WorkbookDocument.objects.get(pk=new.json()['marker']['workbook']['id']), selected)
+        self.assertEqual(self.client.post(target['save_project_url']).status_code, 200)
+        published = PdfPlan.objects.get(pk=target['id'])
+        assert_ficha(published.workbook, published.markers.get().sheet_name)
 
     def test_catalog_combines_selected_sheets_and_retries_without_duplicates(self):
         from . import piece_service
