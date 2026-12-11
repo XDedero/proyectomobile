@@ -62,6 +62,166 @@ class PlanCollaborationTests(TestCase):
     def grant(self, original, ids):
         return self.post(original['permissions_url'], {'user_ids': ids})
 
+    def test_live_workbook_merges_distinct_cells_and_preserves_conflicts(self):
+        plan = self.original('pdf', saved=False)
+        self.assertFalse(plan['auto_save'])
+        book_before = self.client.get(plan['workbook']['metadata_url']).json()
+        # With auto_save disabled, live headers are rejected.
+        self.assertEqual(self.client.post(book_before['save_url'], {
+            'revision': book_before['revision'], 'edits': [],
+        }, content_type='application/json', headers={
+            'X-Live-Plan': 'pdf/' + plan['cloud_key'], 'X-Live-Token': str(uuid4())}).status_code, 409)
+        plan = self.post(plan['auto_save_url'], {'auto_save': True}).json()['plan']
+        self.assertTrue(plan['auto_save'])
+        self.post(plan['permissions_url'], {'grants': [{'user_id': self.worker.pk, 'level': 'full'}]})
+        book = self.client.get(plan['workbook']['metadata_url']).json()
+        sheet = book['sheets'][0]['name']
+
+        def write_cell(client, col, value):
+            return client.post(book['save_url'], {
+                'revision': book['revision'], 'edits': [
+                    {'sheet': sheet, 'row': 20, 'col': col, 'value': value, 'previous': None}],
+            }, content_type='application/json', headers={
+                'X-Live-Plan': 'pdf/' + plan['cloud_key'], 'X-Live-Token': str(uuid4())})
+
+        self.assertEqual(write_cell(self.client, 1, 'Primera').status_code, 200)
+        self.assertEqual(write_cell(self.other, 2, 'Segunda').status_code, 200)
+        self.assertEqual(write_cell(self.other, 1, 'Conflicto').status_code, 409)
+        content = PdfPlan.objects.get(pk=plan['id']).workbook.content
+        with BytesIO(content) as stream:
+            wb = load_workbook(stream)
+            self.assertEqual([wb[sheet].cell(20, col).value for col in (1, 2)], ['Primera', 'Segunda'])
+            wb.close()
+
+    def test_live_edits_share_stable_ids_and_retry_once(self):
+        from .live_plans import backup
+        from .models import LivePlanState
+        for kind in ('pdf', 'dxf'):
+            with self.subTest(kind=kind):
+                plan = self.original(kind, saved=False)
+                self.assertFalse(plan['auto_save'])
+                plan = self.post(plan['auto_save_url'], {'auto_save': True}).json()['plan']
+                self.assertTrue(plan['auto_save'])
+                self.post(plan['permissions_url'], {'grants': [{'user_id': self.worker.pk, 'level': 'full'}]})
+                clients = (self.client, self.other)
+                marker_ids = []
+                url = reverse('live_plan_changes', args=[kind, plan['id']])
+                for client in clients:
+                    headers = {'X-Live-Plan': kind + '/' + plan['cloud_key'], 'X-Live-Token': str(uuid4())}
+                    point = {'x': .4, 'y': .6, 'page': 1} if kind == 'pdf' else {'svg_x': 30, 'svg_y': 30}
+                    def add():
+                        return client.post(plan['markers_url'], point, content_type='application/json', headers=headers)
+                    result = add()
+                    self.assertEqual(result.status_code, 201, result.content)
+                    marker_ids.append(result.json()['marker' if kind == 'pdf' else 'motor']['id'])
+                    self.assertTrue(add().json()['already_applied'])
+                shared = self.other.get(url).json()
+                ids = {m['id'] for m in shared['plan']['markers' if kind == 'pdf' else 'motors']}
+                self.assertTrue(set(marker_ids) <= ids)
+                self.assertEqual(self.other.get(url, {'since': shared['revision']}).status_code, 204)
+                state = LivePlanState.objects.get(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan['id']})
+                backup(state.pk)
+                state.refresh_from_db()
+                self.assertEqual(state.archived_revision, state.revision)
+                self.assertTrue(SavedProject.objects.filter(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan['id']}).exists())
+
+    def test_auto_save_opt_in_permissions_draft_promotion_and_disable_flush(self):
+        from .models import LivePlanState, PlanEditGrant
+        for kind, model, related in [('pdf', PdfPlan, 'markers'), ('dxf', Plan, 'motors')]:
+            with self.subTest(kind=kind):
+                original = self.original(kind, saved=False)
+                self.assertFalse(original['auto_save'])
+                self.assertTrue(original['permissions']['can_toggle_auto_save'])
+                self.assertFalse(SavedProject.objects.filter(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': original['id']}).exists())
+                self.assertFalse(LivePlanState.objects.filter(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': original['id']}).exists())
+
+                # Grant full to worker and confirm worker still cannot toggle auto_save, while secondary admin can.
+                self.post(original['permissions_url'], {'grants': [{'user_id': self.worker.pk, 'level': 'full'}]})
+                worker_view = self.other.get(original['detail_url']).json()
+                self.assertFalse(worker_view['permissions']['can_toggle_auto_save'])
+                self.assertEqual(self.post(original['auto_save_url'], {'auto_save': True}, self.other).status_code, 403)
+                viewer_client = Client()
+                viewer_client.force_login(self.viewer)
+                self.assertEqual(self.post(original['auto_save_url'], {'auto_save': True}, viewer_client).status_code, 403)
+
+                # Sector-restricted secondary admin also cannot toggle auto_save.
+                if kind == 'pdf':
+                    detail = self.client.get(original['detail_url']).json()
+                    width, height = detail['pages'][0]['width'], detail['pages'][0]['height']
+                    left, top = 0.0, 0.0
+                else:
+                    from xml.etree import ElementTree
+                    left, top, width, height = map(float, ElementTree.fromstring(
+                        Plan.objects.get(pk=original['id']).svg).get('viewBox').split())
+                unit = max(width, height) / 1000
+                cx, cy = width / unit / 2, height / unit / 2
+                sector = {'id': str(uuid4()), 'name': 'Zona', 'page': 1, 'shape': 'rectangle',
+                          'color': '#22c55e', 'x': cx, 'y': cy, 'width': 200, 'height': 200, 'rotation': 0}
+                self.assertEqual(self.post(original['sectors_url'], {'action': 'save', 'sector': sector}).status_code, 200)
+                PlanEditGrant.objects.update_or_create(
+                    cloud_key=original['cloud_key'], user=self.other_admin,
+                    defaults={'level': 'sector', 'sector_id': sector['id']},
+                )
+                sec_admin = Client()
+                sec_admin.force_login(self.other_admin)
+                self.assertFalse(sec_admin.get(original['detail_url']).json()['permissions']['can_toggle_auto_save'])
+                self.assertEqual(self.post(original['auto_save_url'], {'auto_save': True}, sec_admin).status_code, 403)
+
+                # Dirty manual draft promotes cleanly when enabling auto_save=True.
+                draft = self.draft(original)
+                point = (
+                    {'x': cx * unit / width, 'y': cy * unit / height, 'page': 1, 'label': 'Desde borrador'}
+                    if kind == 'pdf' else {'svg_x': left + cx * unit, 'svg_y': top + cy * unit, 'name': 'Desde borrador'}
+                )
+                self.assertEqual(self.post(draft['markers_url'], point).status_code, 201)
+                enabled = self.post(draft['auto_save_url'], {'auto_save': True})
+                self.assertEqual(enabled.status_code, 200, enabled.content[:400])
+                live_plan = enabled.json()['plan']
+                self.assertTrue(live_plan['auto_save'])
+                self.assertFalse(live_plan['is_draft'])
+                self.assertEqual(len(live_plan[related]), len(original[related]) + 1)
+                self.assertTrue(SavedProject.objects.filter(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': original['id']}).exists())
+                # Draft was deleted cleanly for caller; edit_plan_draft returns published plan when auto_save=True.
+                self.assertFalse(model.objects.filter(pk=draft['id']).exists())
+                no_draft = self.post(live_plan['draft_url']).json()['plan']
+                self.assertFalse(no_draft['is_draft'])
+                self.assertEqual(no_draft['id'], original['id'])
+
+                # Sector-restricted worker can add inside their sector directly on live auto_save=True plan.
+                self.post(original['permissions_url'], {'grants': [{'user_id': self.worker.pk, 'level': 'sector', 'sector_id': sector['id']}]})
+                changes_url = reverse('live_plan_changes', args=[kind, original['id']])
+                v1 = self.other.get(changes_url).json()
+                self.assertEqual(v1['plan']['permissions']['allowed_sector_id'], sector['id'])
+                self.assertEqual(self.other.get(changes_url, {'since': v1['revision']}).status_code, 204)
+                add_in_sector = self.post(live_plan['markers_url'], {**point, 'sector_id': sector['id']}, self.other)
+                self.assertEqual(add_in_sector.status_code, 201, add_in_sector.content[:400])
+
+                # Live poll sees unarchived button immediately; permission change invalidates ETag for 200 refresh.
+                v2 = self.client.get(changes_url, {'since': v1['revision']}).json()
+                self.assertGreater(len(v2['plan'][related]), len(live_plan[related]))
+                self.post(original['permissions_url'], {'grants': [{'user_id': self.worker.pk, 'level': 'full'}]})
+                v3 = self.other.get(changes_url, {'since': v1['revision']})
+                self.assertEqual(v3.status_code, 200)
+                self.assertIsNone(v3.json()['plan']['permissions']['allowed_sector_id'])
+
+                # Disabling auto_save flushes pending backup synchronously, creates manual draft, and rejects X-Live-Plan.
+                PlanEditGrant.objects.filter(cloud_key=original['cloud_key'], user=self.other_admin).delete()
+                disabled = self.post(live_plan['auto_save_url'], {'auto_save': False}, sec_admin)
+                self.assertEqual(disabled.status_code, 200, disabled.content[:400])
+                payload = disabled.json()
+                self.assertFalse(payload['auto_save'])
+                self.assertTrue(payload['plan']['is_draft'])
+                self.assertFalse(payload['published_plan']['auto_save'])
+                state = LivePlanState.objects.get(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': original['id']})
+                self.assertEqual(state.archived_revision, state.revision)
+                self.assertEqual(
+                    self.other.post(live_plan['markers_url'], point, content_type='application/json',
+                                    headers={'X-Live-Plan': f'{kind}/{original["cloud_key"]}', 'X-Live-Token': str(uuid4())}).status_code,
+                    409,
+                )
+                ver = self.client.get(live_plan['version_url']).json()
+                self.assertFalse(ver['auto_save'])
+
     def test_add_button_and_excel_changes_are_private_until_explicit_save_in_both_formats(self):
         for kind, model, related in [('pdf', PdfPlan, 'markers'), ('dxf', Plan, 'motors')]:
             with self.subTest(kind=kind):

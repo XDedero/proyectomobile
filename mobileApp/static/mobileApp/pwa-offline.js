@@ -107,7 +107,7 @@
         else get('meta','session').then(row=>{account=row?.user||null;emit();}).catch(()=>{});
     });
     const key=url=>`${account.id}|${new URL(url,location.href).href}`;
-    const eligible=path=>/^\/api\/(?:plans\/(?:\d+\/(?:drawing\.svg)?)?|pdf\/plans\/(?:\d+\/(?:source\.pdf)?)?|pdf\/workbooks\/(?:\d+\/(?:metadata\/|cells\/|download\/))?|projects\/|projects\/(?:pdf|dxf)\/\d+\/(?:sectors\/|version\/)|buttons\/(?:pdf|dxf)\/\d+\/details\/)$/u.test(path);
+    const eligible=path=>/^\/api\/(?:plans\/(?:\d+\/(?:drawing\.svg)?)?|pdf\/plans\/(?:\d+\/(?:source\.pdf)?)?|pdf\/workbooks\/(?:\d+\/(?:metadata\/|cells\/|download\/))?|projects\/|projects\/(?:pdf|dxf)\/\d+\/(?:sectors\/|version\/)|buttons\/(?:pdf|dxf)\/-?\d+\/details\/)$/u.test(path);
     const proxyUnavailable=response=>[500,502,503,504].includes(response.status)&&!response.headers.has('X-Reloncavi-User');
     const pending=async()=>account?(await all('outbox')).filter(row=>row.user===account.id):[];
     const isProject=row=>row.kind==='project'||row.kind==='project-save';
@@ -344,6 +344,23 @@
     async function offlineRead(owner,url) {
         const saved=await downloadedFile(owner,url);
         const row=saved||await get('reads',owner+'|'+url.href);
+        if(!row && account?.id===owner) {
+            const tempMatch=/^\/api\/buttons\/(pdf|dxf)\/(-\d+)\/details\/$/.exec(url.pathname);
+            const activePlan=window.projectWorkspace?.active?.plan;
+            if(tempMatch && activePlan?.kind===tempMatch[1]) {
+                const btn=(activePlan.markers||activePlan.motors||[]).find(item=>item.id===Number(tempMatch[2]));
+                if(btn) {
+                    return offlineResponse({
+                        name:btn.label||btn.name||'', color:btn.button_color||'',
+                        can_edit:Boolean(btn.can_edit), show_description:Boolean(btn.show_description),
+                        maintenance:btn.maintenance||null, maintenance_required:Boolean(btn.maintenance_required),
+                        descriptions:btn.descriptions||[], latest_maintenance:null,
+                        maintenance_defects:btn.maintenance_defects||[],
+                        defect_recipient_options:[], locked_repairs:[],
+                    });
+                }
+            }
+        }
         if(!row||account?.id!==owner) return null;
         let response=new Response(row.body,{headers:{
             'Content-Type':row.type||row.body.type,'X-Reloncavi-Offline':'1',
@@ -354,13 +371,22 @@
             const data=await response.clone().json();
             if(data.is_draft) return null;
             if(planDetail) {
-                // Offline copies are confirmed snapshots, never editing sessions.
-                data.permissions={...data.permissions};
-                for(const key of new Set([...Object.keys(data.permissions),'can_assign','can_change_excel','can_save_plan','can_save_pdf_plan','can_copy_button'])) {
-                    if(key.startsWith('can_') && !['can_view','can_export'].includes(key)) data.permissions[key]=false;
+                if(data.auto_save!==true) {
+                    // Offline copies of manual plans are confirmed read-only snapshots.
+                    data.permissions={...data.permissions};
+                    for(const key of new Set([...Object.keys(data.permissions),'can_assign','can_change_excel','can_save_plan','can_save_pdf_plan','can_copy_button'])) {
+                        if(key.startsWith('can_') && !['can_view','can_export'].includes(key)) data.permissions[key]=false;
+                    }
                 }
                 response=offlineResponse(data);
-            } else response=offlineResponse({...data,can_edit:false,can_export:data.can_export===true});
+            } else {
+                const activePlan=window.projectWorkspace?.active?.plan;
+                const allowLiveBook=Boolean(activePlan?.auto_save===true && (
+                    activePlan.workbook?.id===data.id || activePlan.listing?.id===data.id ||
+                    (activePlan.markers||activePlan.motors||[]).some(button=>(button.workbook||button.excel)?.id===data.id)
+                ));
+                response=offlineResponse(allowLiveBook ? data : {...data,can_edit:false,can_export:data.can_export===true});
+            }
         }
         return overlay(url,response);
     }
@@ -369,7 +395,12 @@
         const rows=await pending();
         const sectorRows=rows.filter(row=>row.kind==='sector' && (url.pathname===row.url || url.pathname===row.detail));
         const workbook=rows.find(row=>row.kind==='workbook' && url.pathname===row.metadataUrl);
-        if(!sectorRows.length&&!workbook) return response;
+        const livePlanRows=rows.filter(row=>row.kind==='live' && (url.pathname===row.projectDetail || url.pathname===row.url))
+            .sort((a,b)=>a.time-b.time||(a.seq||0)-(b.seq||0));
+        const liveWorkbookRows=rows.filter(row=>row.kind==='live' && row.metadataUrl
+            && (url.pathname===row.metadataUrl || url.pathname===row.metadataUrl.replace('metadata/','cells/')))
+            .sort((a,b)=>a.time-b.time||(a.seq||0)-(b.seq||0));
+        if(!sectorRows.length&&!workbook&&!livePlanRows.length&&!liveWorkbookRows.length) return response;
         const data=await response.json();
         if(Array.isArray(data.sectors)) {
             for(const row of sectorRows) {
@@ -380,10 +411,260 @@
             }
         }
         if(workbook) data.offline_pending=true;
+        for(const row of liveWorkbookRows) {
+            if(url.pathname===row.metadataUrl) data.offline_pending=true;
+            else if(url.pathname===row.metadataUrl.replace('metadata/','cells/')) {
+                const body=row.payload?await row.payload.text().then(JSON.parse).catch(()=>({})):{};
+                for(const edit of body.edits||[]) {
+                    if(edit.sheet!==url.searchParams.get('sheet')) continue;
+                    const firstRow=Number(url.searchParams.get('row')),firstCol=Number(url.searchParams.get('col'));
+                    if(edit.row<firstRow||edit.row>=firstRow+Number(url.searchParams.get('rows'))||edit.col<firstCol||edit.col>=firstCol+Number(url.searchParams.get('cols'))) continue;
+                    let cell=data.cells?.find(item=>item.row===edit.row&&item.col===edit.col);
+                    if(!cell) {cell={row:edit.row,col:edit.col};(data.cells||=[]).push(cell);}
+                    cell.value=edit.value;cell.display=edit.value==null?'':String(edit.value);
+                }
+            }
+        }
+        for(const row of livePlanRows) {
+            const body=row.bodyData || (row.contentType?.includes('json') && row.payload ? await row.payload.text().then(JSON.parse).catch(()=>({})) : {});
+            if(row.url.endsWith('/sectors/') && Array.isArray(data.sectors)) {
+                const id=body.sector?.id||body.id;
+                data.sectors=data.sectors.filter(sector=>sector.id!==id);
+                if(body.action==='save') data.sectors.push(body.sector);
+                else clearSectorAssignments(data,id);
+                continue;
+            }
+            if(!data.detail_url) continue;
+            const listKey=data.kind==='pdf'?'markers':'motors';
+            const buttons=data[listKey];
+            if(!Array.isArray(buttons)) continue;
+            if(row.url===data.update_url && typeof body.name==='string') {
+                data.name=body.name.trim()||data.name;
+            } else if(row.url===data.display_url && body.button_id!=null) {
+                const button=buttons.find(item=>item.id===body.button_id);
+                if(button && 'button_scale' in body) button.button_scale=body.button_scale;
+            } else if(row.url===data.markers_url && row.tempButtonId!=null) {
+                if(!buttons.some(item=>item.id===row.tempButtonId)) {
+                    buttons.push(buildSyntheticButton(data,row.tempButtonId,body));
+                }
+            } else {
+                const detailMatch=/^\/api\/buttons\/(pdf|dxf)\/(-?\d+)\/details\/$/.exec(row.url);
+                if(detailMatch) {
+                    const targetId=Number(detailMatch[2]);
+                    const idx=buttons.findIndex(item=>item.id===targetId);
+                    if(idx>=0) buttons[idx]=applyButtonDetails(buttons[idx],body,data.kind==='pdf');
+                } else {
+                    const marker=buttons.find(m=>m.update_url===row.url||m.move_url===row.url||m.delete_url===row.url);
+                    if(marker) {
+                        if(row.url===marker.delete_url) data[listKey]=buttons.filter(m=>m.id!==marker.id);
+                        else Object.assign(marker,shiftButtonFields(marker,body));
+                    }
+                }
+            }
+        }
         return offlineResponse(data);
     }
     function clearSectorAssignments(data,id) {
         for(const button of data.markers||data.motors||[]) if(button.sector_id===id) button.sector_id='';
+    }
+    const livePaths = /^\/api\/(?:projects\/(?:pdf|dxf)\/\d+\/(?:sectors|display|listing|workbook)|buttons\/(?:pdf|dxf)\/-?\d+\/details|(?:pdf\/)?plans\/\d+\/(?:update|markers)|motors\/-?\d+\/(?:position|delete|excel)|pdf\/markers\/-?\d+(?:\/(?:delete|workbook))?|pdf\/workbooks\/\d+\/save)\/$/;
+    let liveSending = 0;
+    let localWrites = Promise.resolve();
+    function withOutboxLock(task) {
+        if (navigator.locks) return navigator.locks.request('reloncavi-outbox', task);
+        const result = localWrites.then(task);
+        localWrites = result.catch(() => {});
+        return result;
+    }
+
+    function isInspectRequest(options) {
+        const body=options?.body;
+        if(body instanceof FormData) return body.get('action')==='inspect';
+        if(typeof body==='string') {
+            try {return JSON.parse(body)?.action==='inspect';} catch {return false;}
+        }
+        return false;
+    }
+
+    function parseRequestBody(options) {
+        const body=options?.body;
+        if(!body) return {};
+        if(typeof body==='string') {
+            try {return JSON.parse(body)||{};} catch {return {};}
+        }
+        if(body instanceof FormData) {
+            const placement=body.get('placement');
+            if(typeof placement==='string') {
+                try {return JSON.parse(placement)||{};} catch {}
+            }
+            const data={};
+            for(const [k,v] of body.entries()) if(typeof v==='string') data[k]=v;
+            return data;
+        }
+        return {};
+    }
+
+    function shiftButtonFields(button, body) {
+        const shifted={...button, ...body};
+        if(Array.isArray(button.svg_bounds) && Number.isFinite(body.svg_x) && Number.isFinite(body.svg_y)) {
+            shifted.svg_bounds=[...button.svg_bounds];
+            shifted.svg_bounds[0]+=body.svg_x-button.svg_x;
+            shifted.svg_bounds[1]+=body.svg_y-button.svg_y;
+        }
+        return shifted;
+    }
+
+    function applyButtonDetails(button, body, pdf) {
+        const updated={...button};
+        if('name' in body) {
+            if(pdf) updated.label=String(body.name||'').trim();
+            else updated.name=String(body.name||'').trim();
+        }
+        if('color' in body) updated.button_color=body.color||'';
+        if('show_description' in body) updated.show_description=Boolean(body.show_description);
+        if('descriptions' in body) updated.descriptions=body.descriptions;
+        if('maintenance' in body) updated.maintenance=body.maintenance;
+        if('maintenance_defects' in body) updated.maintenance_defects=body.maintenance_defects;
+        if('has_maintenance_defects' in body) updated.has_maintenance_defects=Boolean(body.has_maintenance_defects);
+        else if(Array.isArray(body.maintenance_defects)) updated.has_maintenance_defects=Boolean(body.maintenance_defects.length);
+        return updated;
+    }
+
+    function buildSyntheticButton(plan, tempId, body) {
+        const pdf=plan.kind==='pdf';
+        const categories=plan.button_categories||[];
+        const category=categories.find(item=>String(item.id)===String(body.category_id));
+        const base={
+            id:tempId, sector_id:body.sector_id??'', category_id:body.category_id||null,
+            category_name:category?.name||'', button_color:body.button_color||'', button_scale:1,
+            show_description:Boolean(body.show_description), descriptions:body.descriptions||null,
+            maintenance:body.maintenance||null, maintenance_required:Boolean(category?.maintenance_required),
+            maintenance_defects:[], has_area:false, area_shape:'ellipse',
+            area_radius_x:null, area_radius_y:null, area_color:'rgba(59, 130, 246, 0.25)',
+            can_edit:Boolean(plan.permissions?.can_change_plan),
+            details_url:`/api/buttons/${plan.kind}/${tempId}/details/`,
+        };
+        if(pdf) {
+            return {
+                ...base, page:Number(body.page)||1, x:body.x??0.5, y:body.y??0.5,
+                label:body.label||body.name||'', workbook:null,
+                update_url:`/api/pdf/markers/${tempId}/`, delete_url:`/api/pdf/markers/${tempId}/delete/`,
+                assign_url:`/api/pdf/markers/${tempId}/workbook/`,
+            };
+        }
+        const sx=body.svg_x??0, sy=body.svg_y??0;
+        return {
+            ...base, name:body.name||body.label||'', x:sx, y:sy, z:0, svg_x:sx, svg_y:sy,
+            svg_bounds:[sx,sy,0,0], excel:null,
+            move_url:`/api/motors/${tempId}/position/`, delete_url:`/api/motors/${tempId}/delete/`,
+            assign_url:`/api/motors/${tempId}/excel/`,
+        };
+    }
+
+    async function sendLive(row, csrf) {
+        if (appState.user?.id !== row.user || (account && account.id !== row.user)) throw new Error('Cambió la cuenta activa.');
+        const headers = new Headers({
+            'X-CSRFToken': csrf, 'X-Reloncavi-Expected-User': String(row.user),
+            'X-Live-Plan': row.planKey, 'X-Live-Token': row.token,
+        });
+        if (row.contentType) headers.set('Content-Type',row.contentType);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20000);
+        try {
+            const response = await nativeFetch(row.url, {method:'POST', credentials:'same-origin', headers,
+                body:row.payload, signal:controller.signal});
+            if (response.ok && response.headers.get('X-Live-Applied') !== row.token) {
+                throw new Error('No se recibió la confirmación del guardado.');
+            }
+            return response;
+        } finally { clearTimeout(timer); }
+    }
+
+    async function queuedResponse(row, plan, options) {
+        const body = parseRequestBody(options);
+        const message = 'Cambio guardado en este dispositivo. Pendiente de sincronizar.';
+        window.projectWorkspace?.reportStatus(message);
+        if (row.url === plan.sectors_url) {
+            const sectors = (plan.sectors || []).filter(s => s.id !== (body.sector?.id || body.id));
+            if (body.action === 'save') sectors.push(body.sector);
+            return offlineResponse({sectors, offline_pending:true});
+        }
+        if (row.url === plan.markers_url) {
+            const tempId = -(Date.now() * 1000 + (++seq % 1000));
+            row.tempButtonId = tempId;
+            row.bodyData = body;
+            await put('outbox', row);
+            const created = buildSyntheticButton(plan, tempId, body);
+            return new Response(JSON.stringify(plan.kind === 'pdf' ? {marker:created} : {motor:created}),
+                {status:201, headers:{'Content-Type':'application/json','X-Reloncavi-Offline':'1'}});
+        }
+        const marker = plan.markers?.find(m => m.update_url === row.url || m.delete_url === row.url);
+        if (marker) return offlineResponse(row.url === marker.delete_url ? {deleted:true} : {marker:{...marker,...body}});
+        if (row.url === plan.update_url) return offlineResponse({...plan,...body});
+        if (row.url === plan.display_url) {
+            return offlineResponse('button_scale' in body
+                ? {button_scale:body.button_scale, offline_pending:true}
+                : {display_settings:body.display_settings||plan.display_settings, offline_pending:true});
+        }
+        const buttons = plan.markers || plan.motors || [];
+        const detailMatch = buttons.find(b => b.details_url === row.url);
+        if (detailMatch) {
+            const updated = applyButtonDetails(detailMatch, body, plan.kind === 'pdf');
+            return offlineResponse({
+                name:updated.label ?? updated.name ?? '',
+                color:updated.button_color ?? '',
+                show_description:Boolean(updated.show_description),
+                descriptions:updated.descriptions || [],
+                maintenance:updated.maintenance || null,
+                maintenance_required:Boolean(updated.maintenance_required),
+                maintenance_defects:updated.maintenance_defects || [],
+                defect_recipient_options:[], locked_repairs:[],
+                can_edit:true, button:updated, offline_pending:true,
+            });
+        }
+        const motor = plan.motors?.find(m => m.move_url === row.url || m.delete_url === row.url);
+        if (motor) {
+            if (row.url === motor.delete_url) return offlineResponse({deleted:true});
+            return offlineResponse({motor:shiftButtonFields(motor, body)});
+        }
+        const editor = window.workbookEditor;
+        if (editor?.visible && row.url === editor.metadata?.save_url && !body.operations) {
+            row.metadataUrl = editor.metadata.metadata_url || row.url.replace(/\/save\/$/, '/metadata/');
+            await put('outbox', row);
+            return offlineResponse({...editor.metadata, offline_pending:true});
+        }
+        await remove('outbox', row.key);
+        return new Response(JSON.stringify({error:'Esta acción requiere conexión para aplicarse.'}), {status:423, headers:{'Content-Type':'application/json'}});
+    }
+
+    async function liveRequest(url, options, plan) {
+        await ready;
+        const owner = unavailable ? appState.user?.id : projectOwner();
+        const request = new Request(url,options);
+        const token = newToken();
+        const row = {key:owner+'|live|'+token, user:owner, token, kind:'live', time:Date.now(), seq:++seq,
+            url:url.pathname, projectDetail:plan.detail_url, planKey:plan.kind+'/'+plan.cloud_key,
+            metadataUrl:url.pathname.endsWith('/save/') ? url.pathname.replace(/\/save\/$/, '/metadata/') : null,
+            contentType:request.headers.get('Content-Type'), payload:request.body ? await request.blob() : null};
+        if (unavailable && navigator.onLine) return sendLive(row,csrfToken());
+        return withOutboxLock(async () => {
+            const waiting = (await pending()).some(item=>item.kind==='live' && item.planKey===row.planKey && !item.conflict);
+            await put('outbox',row);
+            liveSending++;
+            try {
+                if (!waiting && navigator.onLine) {
+                    let response;
+                    try { response = await sendLive(row,csrfToken()); } catch (_) {}
+                    if (response && response.status < 500 && ![401,408,429].includes(response.status)) {
+                        await remove('outbox',row.key);
+                        return response;
+                    }
+                }
+                disconnected=true;
+                plan._queuedOfflineSave = true;
+                return await queuedResponse(row,plan,options);
+            } finally { liveSending--; emit(); }
+        });
     }
     window.fetch=async (input,options={})=>{
         const url=new URL(input instanceof Request?input.url:input,location.href);
@@ -395,6 +676,13 @@
             const headers=new Headers(options.headers||(input instanceof Request?input.headers:undefined));
             headers.set('X-Reloncavi-Expected-User',String(expectedUser));
             options={...options,headers};
+        }
+        const plan = window.projectWorkspace?.active?.plan;
+        const editor = window.workbookEditor;
+        const standaloneBook = url.pathname.includes('/workbooks/') && (editor?.pieceEdit || editor?.context === 'piece-import');
+        if (method === 'POST' && plan?.auto_save === true && plan.cloud_key && !plan.is_draft && !standaloneBook
+                && !isInspectRequest(options) && livePaths.test(url.pathname)) {
+            return liveRequest(url,options,plan);
         }
         const send=async()=>{
             const response=await nativeFetch(input,options);
@@ -474,6 +762,7 @@
     function transportFailure(error) {return error instanceof TypeError||error?.name==='NetworkError'||Boolean(error?.isNetworkError)||!navigator.onLine||(disconnected&&!error?.status);}
     const enqueue=(...args)=>navigator.locks?navigator.locks.request('reloncavi-outbox',()=>queue(...args)):queue(...args);
     async function sectorRequest(context,body,send) {
+        if (context.plan.auto_save === true && context.plan.cloud_key && !context.plan.is_draft) return send();
         const draftPlan=Boolean(context.plan.is_draft);
         const rows=await pending();
         const alreadyQueued=rows.some(row=>row.url===context.plan.sectors_url && row.kind==='sector');
@@ -490,11 +779,12 @@
     }
     async function workbookRequest(metadata,body,send) {
         const plan=window.projectWorkspace?.active?.plan;
+        if (plan?.auto_save === true && plan.cloud_key && !plan.is_draft && !metadata.is_draft) return send();
         const draftPlan=Boolean(metadata.is_draft&&plan?.is_draft);
         if(metadata.is_draft&&!draftPlan) {
             try {return await send();} catch(error) {
                 if(!transportFailure(error)) throw error;
-                throw new Error('Se requiere conexión para editar este Excel. Sus cambios siguen abiertos; el plano se confirma con Guardar plano.');
+                throw new Error('Se requiere conexión para editar este Excel. Sus cambios siguen abiertos.');
             }
         }
         const url=metadata.save_url||`/api/pdf/workbooks/${metadata.id}/save/`;
@@ -598,6 +888,22 @@
         }
         return nativeFetch(targetUrl,{method:'POST',credentials:'same-origin',headers,body:JSON.stringify(mutation.data||{})});
     }
+    async function resolvePendingLiveButton(planKey, tempId, serverButton) {
+        const token=`/${tempId}/`, next=`/${serverButton.id}/`;
+        for(const item of await pending()) {
+            if(item.kind!=='live'||item.planKey!==planKey) continue;
+            let updated=null;
+            if(item.url.includes(token)) updated={...item,url:item.url.replaceAll(token,next)};
+            if(item.contentType?.includes('json')&&item.payload) {
+                const payload=await item.payload.text().then(JSON.parse).catch(()=>null);
+                if(payload&&payload.button_id===tempId) {
+                    payload.button_id=serverButton.id;
+                    updated={...(updated||item),payload:new Blob([JSON.stringify(payload)],{type:item.contentType})};
+                }
+            }
+            if(updated) await put('outbox',updated);
+        }
+    }
     async function sync() {
         if(syncing||!navigator.onLine) return;
         await ready;
@@ -616,6 +922,21 @@
                 if(account?.id!==owner) break;
                 const currentRow=await get('outbox',row.key);
                 if(!currentRow) continue;
+                if (row.kind === 'live') {
+                    const response = await sendLive(currentRow,data.csrf_token);
+                    if (response.ok) {
+                        const result = currentRow.tempButtonId ? await response.json().catch(()=>null) : null;
+                        if (currentRow.tempButtonId && (result?.marker || result?.motor)) {
+                            await resolvePendingLiveButton(currentRow.planKey, currentRow.tempButtonId, result.marker || result.motor);
+                        }
+                        await remove('outbox',currentRow.key);
+                        window.dispatchEvent(new CustomEvent('live-plan-synced',{detail:currentRow.projectDetail}));
+                    } else if ([400,403,404,409,413,422].includes(response.status)) {
+                        const result = await response.json().catch(()=>({}));
+                        await put('outbox',{...currentRow,conflict:result.error || 'Revisa este cambio pendiente.'});
+                    } else { disconnected=true; return; }
+                    continue;
+                }
                 if(row.kind==='plan-mutation') {
                     if(missingDrafts.has(row.projectDetail)) { await remove('outbox',row.key); continue; }
                     const headers=new Headers({'X-CSRFToken':data.csrf_token,'X-Reloncavi-Expected-User':String(owner)});
@@ -703,8 +1024,15 @@
         } finally {syncing=false;emit();}
     }
     async function draftsFor(metadata) {
-        const url=metadata.save_url||`/api/pdf/workbooks/${metadata.id}/save/`;
-        return (await pending()).find(row=>row.url===url);
+        const url=metadata.save_url||('/api/pdf/workbooks/'+metadata.id+'/save/');
+        const rows=(await pending()).filter(row=>row.url===url);
+        const cells=new Map();
+        for(const row of rows.sort((a,b)=>a.time-b.time||a.seq-b.seq)) {
+            const body=row.kind==='live' ? JSON.parse(await row.payload.text()) : row.body;
+            for(const edit of body?.edits||[]) cells.set(JSON.stringify([edit.sheet,edit.row,edit.col]),edit);
+        }
+        return cells.size ? {body:{edits:[...cells.values()]}} : null;
+
     }
     async function checkedDownload(url,owner,{optionalExport=false}={}) {
         const target=new URL(url,location.href);
@@ -737,9 +1065,9 @@
         if(!size) throw new Error('El archivo descargado está vacío.');
         return new Blob(chunks,{type:response.headers.get('Content-Type')||''});
     }
-    const savedPlan=plan=>Boolean(plan.saved_at||plan.cloud_origin);
+    const savedPlan=plan=>Boolean(plan.saved_at||plan.cloud_origin||plan.auto_save);
     const copyKey=(owner,plan)=>[owner,plan.kind,plan.cloud_origin||plan.cloud_key||plan.id].join('|');
-    const copyRevision=plan=>JSON.stringify([plan.id,plan.project_version,plan.workbook?.revision,plan.permissions?.can_export]);
+    const copyRevision=plan=>JSON.stringify([plan.id,plan.project_version,plan.workbook?.revision,plan.permissions?.can_export,Boolean(plan.auto_save),plan._liveRevision||'']);
     const copiesInProgress=new Map();
 
     async function currentCopy(owner,plan) {
@@ -840,12 +1168,13 @@
     }
     window.relOffline={
         nativeFetch,sectorRequest,workbookRequest,draftsFor,planSource,keepPlan,downloadedPlans,clearDownloadedPlan,
-        createProjectDraft,updateProjectDraft,queuePlanMutation,queueProjectSave,projectUnavailable,isProject,newToken,
+        createProjectDraft,updateProjectDraft:(row,fields)=>withOutboxLock(()=>updateProjectDraft(row,fields)),queuePlanMutation,queueProjectSave,projectUnavailable,isProject,newToken,
         async discardProject(row) {
             if(projectOwner()!==row.user||syncing) return;
             await remove('outbox',row.key);
             emit();
         },
+        get liveSending(){return liveSending > 0;},
         get offline(){return disconnected||!navigator.onLine;},
         get unavailable(){return unavailable;},get syncing(){return syncing;},
         async state(){
@@ -853,7 +1182,7 @@
             const rows=await pending();
             return {user:account,count:rows.length,rows,syncing,unavailable};
         },
-        sync:async()=>navigator.locks?navigator.locks.request('reloncavi-outbox',sync):sync(),
+        sync:()=>withOutboxLock(sync),
         async exportDrafts(){return JSON.stringify({app:'Reloncaví',exported:new Date().toISOString(),changes:(await pending()).filter(row=>!isProject(row))},null,2);},
         async discard(){for(const row of (await pending()).filter(row=>!isProject(row))) await remove('outbox',row.key);emit();},
         async canLogout(){

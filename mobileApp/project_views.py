@@ -56,6 +56,9 @@ def project_plan_data(kind, plan, document, *, detail=True):
         saved = None
     return {
         'owner_name': owner_name,
+        'auto_save': bool(original.auto_save),
+        'auto_save_url': reverse('plan_auto_save', args=[kind, plan.pk]),
+        'live_changes_url': reverse('live_plan_changes', args=[kind, original.pk]),
         'sectors': plan.sectors,
         'sectors_url': reverse('plan_sectors', args=[kind, plan.pk]),
         'display_settings': clean_display(plan.display_settings),
@@ -132,6 +135,7 @@ def public_cloud_error(message):
 def local_copy_data(kind, plan, user):
     return {
         'plan_id': plan.pk, 'kind': kind, 'name': plan.name,
+        'auto_save': bool(plan.auto_save),
         'permissions': capabilities(user, plan),
         'cloud_key': plan.cloud_key, 'cloud_origin': getattr(plan, 'cloud_origin', ''),
         'detail_url': reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[plan.pk]),
@@ -164,9 +168,9 @@ def saved_projects(request):
         'id', 'cad_plan_id', 'pdf_plan_id', 'saved_at',
         'cloud_status', 'cloud_error', 'cloud_stage', 'cloud_progress',
         'cad_plan__id', 'cad_plan__name', 'cad_plan__cloud_key', 'cad_plan__imported_by_id',
-        'cad_plan__owner_username', 'cad_plan__draft_of_id',
+        'cad_plan__owner_username', 'cad_plan__draft_of_id', 'cad_plan__auto_save',
         'pdf_plan__id', 'pdf_plan__name', 'pdf_plan__cloud_key', 'pdf_plan__cloud_origin', 'pdf_plan__imported_by_id',
-        'pdf_plan__owner_username', 'pdf_plan__draft_of_id',
+        'pdf_plan__owner_username', 'pdf_plan__draft_of_id', 'pdf_plan__auto_save',
     )
     if mine:
         from django.db.models import Q
@@ -192,6 +196,8 @@ def saved_projects(request):
         for kind, state in availability.items():
             selected |= Q(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': state['id']})
         projects = projects.filter(selected)
+    from .live_plans import resume_backups
+    resume_backups()
     retry_cloud_registrations(projects.values('pk') if status_only else None)
     from .authorization import prefetch_plan_edit_keys
     prefetch_plan_edit_keys(request.user)
@@ -204,7 +210,7 @@ def saved_projects(request):
 
 def cached_projects(user):
     plans = PdfPlan.objects.exclude(cloud_origin='').filter(saved_project__isnull=True, draft_of__isnull=True).only(
-        'id', 'name', 'cloud_key', 'cloud_origin', 'owner_username', 'imported_by_id', 'imported_at', 'draft_of_id')
+        'id', 'name', 'auto_save', 'cloud_key', 'cloud_origin', 'owner_username', 'imported_by_id', 'imported_at', 'draft_of_id')
     return [{**local_copy_data('pdf', plan, user), 'date': plan.imported_at.isoformat(),
              'export_url': reverse('download_project', args=['pdf', plan.pk])} for plan in plans if can_access_plan(user, plan)]
 
@@ -300,7 +306,9 @@ def open_cloud_project(request, pdf_id):
             if requested_key:
                 cached = next((p for p in PdfPlan.objects.filter(cloud_key=requested_key, draft_of__isnull=True)
                                if can_access_plan(request.user, p)), None)
-        if cached:
+        if cached and cached.auto_save:
+            plan, warning = cached, ''
+        elif cached:
             plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
         else:
             plan, warning = restore(pdf_id, request.user, merge_duplicates=True)
@@ -402,6 +410,11 @@ def save_project(request, kind, plan_id):
                 from .plan_drafts import publish_draft
                 plan = publish_draft(working, request.user)
             saved, layout_changed = persist_project(kind, plan, request.user, check_conflict=bool(working is not None or offline_sync))
+            from django.db.models import F
+            from .models import LivePlanState
+            LivePlanState.objects.filter(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan.pk}).update(
+                archived_revision=F('revision'),
+            )
             if working:
                 from .plan_drafts import copy_document, copy_markers
                 documents = {}
@@ -441,15 +454,16 @@ def save_project(request, kind, plan_id):
     return response
 
 
-def persist_project(kind, plan, user, *, check_conflict=False):
+def persist_project(kind, plan, user, *, check_conflict=False, live=False):
     from .cloud_save import merge_only_additions, remote_changed_since_base
     from .plan_workbook import materialize_button_sources, organize_project_sheets
     from .terminal_monitor import is_monitor_enabled, queue_saved_project_sync
 
     layout_changed = materialize_button_sources(plan, user)
-    layout_changed = organize_project_sheets(plan, user) or layout_changed
+    if not live:
+        layout_changed = organize_project_sheets(plan, user) or layout_changed
     content = export_project(kind, plan)
-    if kind == 'pdf' and is_monitor_enabled():
+    if not live and kind == 'pdf' and is_monitor_enabled():
         if merge_only_additions(plan, user, content):
             layout_changed = True
             content = export_project(kind, plan)
@@ -709,7 +723,10 @@ def project_version(request, kind, plan_id):
     known = request.GET.get('version', current)
     stale = bool(known and current and known != current)
     result = {'stale': stale, 'remote': False, 'latest_version': current,
+              'auto_save': bool(plan.auto_save),
               'refresh_url': reverse('refresh_project', args=[kind, plan.pk]), 'verified': True}
+    if plan.auto_save and hasattr(plan, 'live_state'):
+        return JsonResponse(result)
     pending_upload = bool(saved and saved['cloud_status'] in ('pending', 'uploaded'))
     if kind == 'pdf' and plan.cloud_origin and plan.cloud_workbook_version and not pending_upload:
         try:

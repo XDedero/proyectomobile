@@ -74,7 +74,7 @@
         $('pwaUpdate').disabled=checkingUpdate||acceptingUpdate;
         $('pwaConflicts').replaceChildren();
         for(const row of changes.filter(row=>row.conflict)) {
-            const label=row.kind==='sector'?'Sector':row.kind==='plan-mutation'?'Plano':'Excel';
+            const label=row.kind==='sector'?'Sector':row.kind==='plan-mutation'?'Plano':row.kind==='live'?'Auto guardado':'Excel';
             const item=document.createElement('li');item.textContent=`${label}: ${row.conflict} Exporta el borrador para revisarlo antes de descartarlo.`;$('pwaConflicts').append(item);
         }
     }
