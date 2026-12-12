@@ -381,9 +381,16 @@
             setBusy(true);
             let marker;
             try {
-                ({ marker } = options
-                    ? await window.planExcel.createButton(target.markers_url, position, options)
-                    : await post(target.markers_url, position));
+                const runCreate = () => (options
+                    ? window.planExcel.createButton(target.markers_url, position, options)
+                    : post(target.markers_url, position));
+                const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+                ({ marker } = tracker
+                    ? await tracker(target, {
+                        label: options?.file ? 'Subiendo botón con Excel a la nube…' : 'Subiendo botón a la nube…',
+                        doneLabel: options?.file ? 'Botón con Excel subido a la nube' : 'Botón subido a la nube',
+                    }, runCreate)
+                    : await runCreate());
             } catch (error) {
                 if (!isCurrent() || !target.is_draft || !window.relOffline?.projectUnavailable(error) || ['copy', 'piece', 'sheet'].includes(options?.origin)) {
                     throw error;
@@ -654,8 +661,13 @@
         const file = event.target.files[0];
         event.target.value = '';
         if (!file) return;
-        markerAction(async (marker) => upload(marker.assign_url, await window.workbookFields.normalizeButtonUpload(file)),
-            'Ficha asignada. Se incluye al guardar el plano.', true);
+        markerAction(async (marker) => {
+            const prepared = await window.workbookFields.normalizeButtonUpload(file);
+            const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+            return tracker
+                ? tracker(plan, { label: 'Subiendo Excel del botón a la nube…', doneLabel: 'Excel del botón subido a la nube' }, () => upload(marker.assign_url, prepared))
+                : upload(marker.assign_url, prepared);
+        }, 'Ficha asignada. Se incluye al guardar el plano.', true);
     });
     byId('btnPdfUnlinkWorkbook').addEventListener('click', () => markerAction(
         (marker) => post(marker.update_url, { workbook_id: null }), 'Nueva ficha vacía asignada al botón.', true,

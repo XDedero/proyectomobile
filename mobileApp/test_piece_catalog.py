@@ -84,10 +84,28 @@ class PieceCatalogTests(TestCase):
         workbook.defined_names.add(DefinedName('Tasa', attr_text="'Datos'!$C$4"))
         workbook.save(content)
         workbook.close()
+        import re as _re
+        from zipfile import ZipFile
+        cached_stream = BytesIO()
+        with ZipFile(BytesIO(content.getvalue())) as src_zip, ZipFile(cached_stream, 'w') as dst_zip:
+            for info in src_zip.infolist():
+                payload = src_zip.read(info.filename)
+                if info.filename == 'xl/worksheets/sheet2.xml':
+                    payload = _re.sub(
+                        rb'<c r="B4"([^>]*)><f>.*?</f>(?:<v\s*/>)?</c>',
+                        rb'<c r="B4" t="str"\1><f>IF(TRUE,"Datos!A1",Datos!C4)</f><v>Datos!A1</v></c>',
+                        payload,
+                    )
+                    payload = _re.sub(
+                        rb'<c r="B6"([^>]*)><f>.*?</f>(?:<v\s*/>)?</c>',
+                        rb'<c r="B6"\1><f>Tasa*2</f><v>36.5</v></c>',
+                        payload,
+                    )
+                dst_zip.writestr(info, payload)
 
         original = self.client.post(reverse('import_pdf'), {'file': pdf_upload()}).json()
         added = self.client.post(original['markers_url'], {
-            'file': SimpleUploadedFile('boton.xlsx', content.getvalue()),
+            'file': SimpleUploadedFile('boton.xlsx', cached_stream.getvalue()),
             'placement': json.dumps({'origin': 'upload', 'label': 'Motor con ficha', 'category_id': str(self.category.pk),
                                      'page': 1, 'x': .3, 'y': .4}),
         })
@@ -126,12 +144,11 @@ class PieceCatalogTests(TestCase):
             self.assertTrue(sheet['B2'].font.bold)
             self.assertEqual(sheet['B2'].font.color.rgb, '00A03C22')
             self.assertEqual(sheet['B3'].value, ' Línea 1\nLínea 2 ')
-            reference = 'Datos!C4' if sheet_name == 'Datos' else f"'{sheet_name}'!C4"
-            self.assertEqual(sheet['B4'].value, f'=IF(TRUE,"Datos!A1",{reference})')
+            self.assertEqual(sheet['B4'].value, 'Datos!A1')
             self.assertEqual(sheet['C4'].value, 18.25)
             self.assertEqual(sheet['B5'].value, datetime(2025, 3, 16, 9, 45))
             self.assertEqual(sheet['B5'].number_format, 'yyyy-mm-dd hh:mm')
-            self.assertEqual(sheet['B6'].value, '=Tasa*2')
+            self.assertEqual(sheet['B6'].value, 36.5)
             rate = sheet.defined_names.get('Tasa') or book.defined_names['Tasa']
             self.assertEqual(list(rate.destinations), [(sheet_name, '$C$4')])
 

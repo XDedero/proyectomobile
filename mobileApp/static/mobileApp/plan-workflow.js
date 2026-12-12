@@ -244,7 +244,13 @@
         const currentRevision = revision;
         try {
             setBusy(true, 'Validando y guardando el Excel del motor…');
-            const { motor } = await request(assignment.url, file);
+            const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+            const { motor } = tracker
+                ? await tracker(appState.currentPlan, {
+                    label: 'Subiendo Excel del botón a la nube…',
+                    doneLabel: 'Excel del botón subido a la nube',
+                }, () => request(assignment.url, file))
+                : await request(assignment.url, file);
             if (currentRevision !== revision || appState.currentPlan?.id !== assignment.planId) return;
             const currentMotor = appState.currentPlan.motors.find((item) => item.id === assignment.motorId);
             Object.assign(currentMotor, motor);
@@ -353,9 +359,16 @@
             await waitForPlacementPaint();
             if (!isCurrent()) return;
             setBusy(true);
-            const { motor } = options
-                ? await window.planExcel.createButton(plan.markers_url, position, options)
-                : await request(plan.markers_url, null, position);
+            const runCreate = () => (options
+                ? window.planExcel.createButton(plan.markers_url, position, options)
+                : request(plan.markers_url, null, position));
+            const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+            const { motor } = tracker
+                ? await tracker(plan, {
+                    label: options?.file ? 'Subiendo botón con Excel a la nube…' : 'Subiendo botón a la nube…',
+                    doneLabel: options?.file ? 'Botón con Excel subido a la nube' : 'Botón subido a la nube',
+                }, runCreate)
+                : await runCreate();
             if (!isCurrent()) return;
             if (!motor?.id) throw new Error('No se recibió la confirmación del botón.');
             viewer.setPendingMarker(null);

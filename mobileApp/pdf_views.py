@@ -10,7 +10,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import transaction
-from django.http import FileResponse, JsonResponse
+from django.http import FileResponse, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
@@ -377,6 +377,24 @@ def upload_workbook(request):
     except ValidationError as exc:
         return error_response(exc)
     return JsonResponse({'workbook': workbook_data(document)}, status=201)
+
+
+@require_POST
+@api_permissions()
+def convert_xls(request):
+    from .xls_converter import xls_to_xlsx
+
+    upload = request.FILES.get('file')
+    if not upload:
+        return error_response('Seleccione un archivo .xls.')
+    try:
+        converted = xls_to_xlsx(upload)
+    except ValidationError as exc:
+        return error_response(exc)
+    return HttpResponse(
+        converted,
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
 
 
 @require_POST

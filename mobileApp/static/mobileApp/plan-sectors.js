@@ -350,7 +350,9 @@
                 if(saving || !confirm(`¿Eliminar el sector «${sector.name}»? Sus botones se conservarán.`)) return;
                 saving=true;remove.disabled=true;
                 try {
-                    if(await request(context,{action:'delete',id:sector.id,previous:sector})) {
+                    const tracker=window.projectWorkspace?.trackAutoSaveUpload;
+                    const run=()=>request(context,{action:'delete',id:sector.id,previous:sector});
+                    if(await (tracker ? tracker(context.plan,{label:'Actualizando sectores en la nube…',doneLabel:'Sectores actualizados en la nube'},run) : run())) {
                         window.projectWorkspace.dirty();byId('btnSectorBack').click();
                     }
                 } catch(error){status(list,error.message);}
@@ -438,7 +440,9 @@
         if(!sector) {syncFields();return;}
         saving=true;dock.querySelectorAll('button,input,select').forEach(node=>{node.disabled=true;});
         try {
-            if(await request(draft.context,{action:'save',sector,previous:draft.previous})) {
+            const tracker=window.projectWorkspace?.trackAutoSaveUpload;
+            const run=()=>request(draft.context,{action:'save',sector,previous:draft.previous});
+            if(await (tracker ? tracker(draft.context.plan,{label:'Subiendo sector a la nube…',doneLabel:'Sector subido a la nube'},run) : run())) {
                 window.projectWorkspace.dirty();
                 if (finish) stopEditing();
                 else if (editing === draft) draft.previous = clone(sector);

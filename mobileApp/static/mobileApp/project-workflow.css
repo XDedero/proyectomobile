@@ -24,6 +24,19 @@
 .project-upload-progress[data-state="partial"] { color: #713f12; border-color: #e4c27a; background: #fffbeb; }
 .project-upload-progress[data-state="error"] { color: #991b1b; border-color: #e9a6a6; background: #fff1f2; }
 .plan-fullscreen > .project-upload-progress { width: auto; margin: 0; border-radius: 0; border-width: 1px 0 0; }
+.autosave-upload-bar { position: fixed; left: 50%; top: max(10px, calc(env(safe-area-inset-top) + 8px)); transform: translateX(-50%); z-index: 1058; width: min(360px, calc(100vw - 24px)); padding: 9px 12px; border: 1px solid var(--company-border, #b8cce5); border-radius: 12px; background: var(--company-surface, #fffffff5); color: var(--company-ink, #163862); box-shadow: 0 10px 28px rgba(15, 23, 42, .22); font-size: .78rem; backdrop-filter: blur(6px); }
+.autosave-upload-bar[hidden] { display: none; }
+.autosave-upload-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-weight: 600; }
+.autosave-upload-timer { flex-shrink: 0; font-variant-numeric: tabular-nums; font-size: .75rem; padding: 1px 7px; border-radius: 999px; background: rgba(37, 99, 235, .12); color: #1d4ed8; }
+.autosave-upload-progress { display: block; width: 100%; height: 8px; margin: 6px 0 4px; accent-color: var(--company-primary, #2563eb); }
+.autosave-upload-detail { display: block; font-size: .72rem; color: var(--company-muted, #475569); overflow-wrap: anywhere; }
+.autosave-upload-bar[data-state="done"] { border-color: #86cba2; background: #edf9f1; color: #14532d; }
+.autosave-upload-bar[data-state="done"] .autosave-upload-timer { background: #dcfce7; color: #15803d; }
+.autosave-upload-bar[data-state="done"] .autosave-upload-progress { accent-color: #16a34a; }
+.autosave-upload-bar[data-state="offline"] { border-color: #eab308; background: #fef9c3; color: #854d0e; }
+.autosave-upload-bar[data-state="offline"] .autosave-upload-timer { background: #fef08a; color: #854d0e; }
+.autosave-upload-bar[data-state="error"] { border-color: #e9a6a6; background: #fff1f2; color: #991b1b; }
+.autosave-upload-bar[data-state="error"] .autosave-upload-timer { background: #fee2e2; color: #b91c1c; }
 .project-actions .btn { min-height: 38px; font-size: .75rem; }
 .excel-choice-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .excel-choice-actions > button { flex: 1; min-width: 110px; min-height: 44px; font-size: .83rem; }

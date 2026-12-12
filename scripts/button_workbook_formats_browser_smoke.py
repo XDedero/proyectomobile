@@ -69,8 +69,8 @@ def check(url, directory):
             sheet = book['Inspección']
             assert sheet['A2'].value == '00123' and sheet['D2'].value.year == 2024, extension
             assert 'A1:D1' in sheet.merged_cells, extension
-            if extension not in {'xls', 'xlsb'}:  # The fixture writer for these formats emits cached values.
-                assert sheet['C2'].value == '=B2*2', (extension, sheet['C2'].value)
+            assert sheet['C2'].value == 4, (extension, sheet['C2'].value)
+            assert sheet['C2'].data_type != 'f', (extension, sheet['C2'].data_type)
             book.close()
 
         def published_value(detail_url):
@@ -129,6 +129,29 @@ def check(url, directory):
         page.locator('#btnConfirmButtonWorkbook').click()
         expect(page.locator('#workbookEditorSheet')).to_have_value('Inspección')
         page.wait_for_function('!workbookEditor.busy')
+        page.locator('#workbookEditorClose').click()
+
+        # Verify rich BIFF8 .xls renders 4-sided borders, embedded chart, and static cached value without formula notice
+        from scripts.xls_fixture import build_rich_biff8_xls
+        rich_xls = directory / 'ficha_rica.xls'
+        rich_xls.write_bytes(build_rich_biff8_xls())
+        page.locator('#fullscreenAddMarker').click()
+        page.locator('#newButtonCategory').select_option(label='Motores')
+        page.locator('#newButtonOrigin').select_option('upload')
+        page.locator('#newButtonFile').set_input_files(rich_xls)
+        page.locator('#btnConfirmNewButton').click()
+        page.wait_for_function('projectWorkspace.active.viewer.placing')
+        with page.expect_response('**/markers/') as created_rich:
+            page.mouse.click(box['x'] + box['width'] * .65, box['y'] + box['height'] * .45)
+        assert created_rich.value.ok, created_rich.value.text()
+        page.locator('#pdfMarkerList button').last.click()
+        expect(page.locator('#workbookEditorSheet')).to_have_value('Ficha')
+        page.wait_for_function('!workbookEditor.busy && document.querySelectorAll(".wbe-borders-layer line").length >= 4')
+        expect(page.locator('#workbookEditorViewport .wbe-sheet-chart')).to_be_visible()
+        expect(page.locator('#workbookEditorCalculationNotice')).to_be_hidden()
+        page.locator('#workbookEditorAddress').fill('C2')
+        page.locator('#workbookEditorGo').click()
+        expect(page.locator('#workbookEditorFormula')).to_have_value('30')
         page.locator('#workbookEditorClose').click()
         page.locator('#btnExitPlanFullscreen').click()
 

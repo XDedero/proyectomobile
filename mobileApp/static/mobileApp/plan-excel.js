@@ -435,7 +435,13 @@
         if (!valid(context)) return;
         busy(sheetModal, true); message(sheetModal, 'Vinculando hoja…');
         try {
-            await request(context.marker.assign_url, values, file);
+            const tracker = window.projectWorkspace?.trackAutoSaveUpload;
+            await (tracker
+                ? tracker(context.plan, {
+                    label: file ? 'Subiendo Excel del botón a la nube…' : 'Actualizando ficha del botón en la nube…',
+                    doneLabel: file ? 'Excel del botón subido a la nube' : 'Ficha del botón subida a la nube',
+                }, () => request(context.marker.assign_url, values, file))
+                : request(context.marker.assign_url, values, file));
             const plan = await request(context.plan.detail_url);
             if (!valid(context)) return;
             await hide(sheetModal);

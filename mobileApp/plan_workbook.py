@@ -794,7 +794,7 @@ def add_listing(plan, user, upload=None, selected=None):
     from .button_import import inspect_button_file
     document = ensure_workbook(plan, user)
     if upload:
-        content, source = inspect_button_file(upload, selected, allow_default=True)
+        content, source = inspect_button_file(upload, selected, allow_default=True, flatten_formulas=False)
     else:
         content = listing_template(markers(plan).count())
         source = sheet_names(content)[0]

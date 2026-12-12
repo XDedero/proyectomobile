@@ -1,0 +1,133 @@
+"""Check auto-save upload progress timer (auto_save only) and connection signal meter levels."""
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import plan_collaboration_browser_smoke as harness
+from scripts.browser_smoke import login
+from scripts.generate_pdf_demo import generate as generate_pdf
+from playwright.sync_api import expect, sync_playwright
+
+
+def check(url, directory):
+    generate_pdf(directory)
+    pdf = directory / 'plano_pdf_configurable.pdf'
+    from openpyxl import Workbook
+    xlsx_path = directory / 'ficha_motor.xlsx'
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Datos'
+    ws['A1'] = 'Motor'
+    ws['B1'] = 10
+    ws['C1'] = '=B1*2'
+    wb.save(xlsx_path)
+    wb.close()
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel='chrome', headless=True)
+        context = browser.new_context(viewport={'width': 1360, 'height': 900})
+        page = context.new_page()
+        errors = []
+        page.on('pageerror', lambda exc: errors.append(str(exc)))
+
+        page.goto(url)
+        login(page, 'admin', open_import=False)
+        page.wait_for_function('appState.user && window.projectWorkspace && window.appSignalMeter')
+
+        # 1. Connection signal meter checks: 3 (green), 2 (yellow), 1 (red), 0 (black + red slash)
+        meter = page.locator('#viewMainMenu [data-signal-meter]')
+        expect(meter).to_be_visible()
+        page.evaluate('() => window.appSignalMeter.probe()')
+        page.wait_for_function('window.appSignalMeter.level === 3')
+        expect(meter).to_have_attribute('data-level', '3')
+
+        # Simulated 500ms latency -> level 2 (yellow)
+        def route_delay(delay_sec):
+            def handler(route):
+                time.sleep(delay_sec)
+                route.fulfill(status=204, body='')
+            return handler
+
+        page.route('**/healthz/', route_delay(0.5))
+        page.evaluate('() => window.appSignalMeter.probe()')
+        page.wait_for_function('window.appSignalMeter.level === 2')
+        expect(meter).to_have_attribute('data-level', '2')
+        page.unroute('**/healthz/')
+
+        # Simulated 1200ms latency -> level 1 (red)
+        page.route('**/healthz/', route_delay(1.2))
+        page.evaluate('() => window.appSignalMeter.probe()')
+        page.wait_for_function('window.appSignalMeter.level === 1')
+        expect(meter).to_have_attribute('data-level', '1')
+        page.unroute('**/healthz/')
+
+        # Simulated connection failure -> level 0 (black + red slash)
+        page.route('**/healthz/', lambda route: route.abort())
+        page.evaluate('() => window.appSignalMeter.probe()')
+        page.wait_for_function('window.appSignalMeter.level === 0')
+        expect(meter).to_have_attribute('data-level', '0')
+        expect(meter.locator('.sig-slash')).to_be_visible()
+        page.unroute('**/healthz/')
+
+        page.evaluate('() => window.appSignalMeter.probe()')
+        page.wait_for_function('window.appSignalMeter.level === 3')
+
+        # 2. Import PDF -> manual mode (auto_save=False) must NOT show #autoSaveUploadBar
+        page.locator('#btnGoToPdfSection').click()
+        with page.expect_response('**/api/pdf/plans/import/') as imported:
+            page.locator('#pdfFileInput').set_input_files(pdf)
+        assert imported.value.ok
+        page.wait_for_function("projectWorkspace.active?.kind === 'pdf' && !projectWorkspace.active.isBusy()")
+
+        page.locator('#btnPdfFullscreen').click()
+        expect(page.locator('[data-signal-meter].is-fullscreen')).to_be_visible()
+        page.locator('#btnExitPlanFullscreen').click()
+
+        page.locator('#btnPdfAddMarker').click()
+        page.locator('#newButtonCategory').select_option(label='Motores')
+        page.locator('#newButtonOrigin').select_option('upload')
+        page.locator('#newButtonFile').set_input_files(xlsx_path)
+        page.locator('#btnConfirmNewButton').click()
+        page.wait_for_function('projectWorkspace.active.viewer.placing')
+        box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
+        with page.expect_response('**/markers/') as created_manual:
+            page.mouse.click(box['x'] + box['width'] * .3, box['y'] + box['height'] * .3)
+        assert created_manual.value.ok
+        expect(page.locator('#autoSaveUploadBar')).to_be_hidden()
+
+        # 3. Enable auto_save -> adding button with Excel and saving sector MUST show #autoSaveUploadBar with timer and auto-hide
+        page.locator('#pdfAutoSaveToggle').check()
+        page.wait_for_function('projectWorkspace.active.plan.auto_save === true && !projectWorkspace.active.plan.is_draft')
+
+        page.locator('#btnPdfAddMarker').click()
+        page.locator('#newButtonCategory').select_option(label='Motores')
+        page.locator('#newButtonOrigin').select_option('upload')
+        page.locator('#newButtonFile').set_input_files(xlsx_path)
+        page.locator('#btnConfirmNewButton').click()
+        page.wait_for_function('projectWorkspace.active.viewer.placing')
+        with page.expect_response('**/markers/') as created_live:
+            page.mouse.click(box['x'] + box['width'] * .6, box['y'] + box['height'] * .4)
+        assert created_live.value.ok
+        bar = page.locator('#autoSaveUploadBar')
+        expect(bar).to_be_visible()
+        expect(bar).to_have_attribute('data-state', 'done', timeout=15000)
+        expect(bar.locator('.autosave-upload-timer')).to_contain_text('s')
+        expect(bar).to_be_hidden(timeout=8000)
+
+        # Create sector in auto_save mode -> #autoSaveUploadBar appears and completes
+        page.locator('#btnPdfCreateSector').click()
+        page.locator('#sectorName').fill('Zona Bombas')
+        page.locator('#sectorShape').select_option('rectangle')
+        page.locator('#btnStartSectorDrawing').click()
+        expect(bar).to_be_visible()
+        expect(bar).to_have_attribute('data-state', 'done', timeout=15000)
+        expect(bar).to_be_hidden(timeout=8000)
+
+        assert not errors, errors
+        print('PASS: signal meter levels (3,2,1,0) and auto-save-only timed upload bar')
+
+
+if __name__ == '__main__':
+    harness.check = check
+    harness.main()

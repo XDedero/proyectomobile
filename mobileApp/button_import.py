@@ -4,6 +4,8 @@ import csv
 from io import BytesIO, StringIO
 from pathlib import Path
 import re
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile, ZIP_DEFLATED
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -11,6 +13,88 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.utils.exceptions import IllegalCharacterError
 
 MAX_CSV_CELLS = 500_000
+_XML_PREFIX = r'(?:[A-Za-z_][\w.-]*:)?'
+_CELL_XML = re.compile(r'<(?P<tag>' + _XML_PREFIX + r'c)\b(?P<attrs>[^>]*?)(?:\s*/>|>(?P<body>.*?)</(?P=tag)\s*>)', re.S)
+_FORMULA_XML = re.compile(r'<(?P<tag>' + _XML_PREFIX + r'f)\b[^>]*(?:\s*/>|>.*?</(?P=tag)\s*>)', re.S)
+_VALUE_XML = re.compile(r'<(?P<tag>' + _XML_PREFIX + r'v)\b[^>]*(?:\s*/>|>(?P<body>.*?)</(?P=tag)\s*>)', re.S)
+_TYPE_ATTR = re.compile(r'\s+t\s*=\s*([\'"])(.*?)\1')
+
+
+def _strip_sheet_formulas(payload):
+    if b'<f' not in payload and b':f' not in payload:
+        return payload
+    xml = payload.decode('utf-8')
+
+    def replace_cell(match):
+        body = match['body']
+        if not body or not _FORMULA_XML.search(body):
+            return match[0]
+        prefix = match['tag'][:-1]
+        attrs = match['attrs']
+        t_match = _TYPE_ATTR.search(attrs)
+        cell_type = t_match.group(2) if t_match else None
+        cleaned_body = _FORMULA_XML.sub('', body)
+        v_match = _VALUE_XML.search(cleaned_body)
+        v_body = v_match.group('body') if v_match else None
+
+        if v_match is None or v_body is None or v_body == '':
+            if v_match is not None:
+                cleaned_body = cleaned_body[:v_match.start()] + cleaned_body[v_match.end():]
+            attrs = _TYPE_ATTR.sub('', attrs)
+        elif cell_type == 'str':
+            attrs = _TYPE_ATTR.sub(' t="inlineStr"', attrs)
+            inline = f'<{prefix}is><{prefix}t xml:space="preserve">{v_body}</{prefix}t></{prefix}is>'
+            cleaned_body = cleaned_body[:v_match.start()] + inline + cleaned_body[v_match.end():]
+
+        if not cleaned_body:
+            return f'<{match["tag"]}{attrs}/>'
+        return f'<{match["tag"]}{attrs}>{cleaned_body}</{match["tag"]}>'
+
+    updated = _CELL_XML.sub(replace_cell, xml)
+    return updated.encode('utf-8')
+
+
+def flatten_xlsx_formulas(content):
+    """Strip formula tags while retaining Excel's cached static values and all styles/drawings."""
+    raw = bytes(content)
+    with ZipFile(BytesIO(raw)) as archive:
+        names = archive.namelist()
+        parts = {name: archive.read(name) for name in names}
+
+    changed = False
+    for name in list(names):
+        if name.startswith('xl/worksheets/') and name.endswith('.xml'):
+            stripped = _strip_sheet_formulas(parts[name])
+            if stripped != parts[name]:
+                parts[name] = stripped
+                changed = True
+
+    if 'xl/calcChain.xml' in parts:
+        parts.pop('xl/calcChain.xml')
+        names = [n for n in names if n != 'xl/calcChain.xml']
+        changed = True
+        rels_path = 'xl/_rels/workbook.xml.rels'
+        if rels_path in parts:
+            rels_root = ET.fromstring(parts[rels_path])
+            for rel in list(rels_root):
+                if (rel.get('Type') or '').endswith('/calcChain') or 'calcChain.xml' in (rel.get('Target') or ''):
+                    rels_root.remove(rel)
+            parts[rels_path] = ET.tostring(rels_root, encoding='utf-8', xml_declaration=True)
+        ct_path = '[Content_Types].xml'
+        if ct_path in parts:
+            ct_root = ET.fromstring(parts[ct_path])
+            for item in list(ct_root):
+                if item.get('PartName') == '/xl/calcChain.xml':
+                    ct_root.remove(item)
+            parts[ct_path] = ET.tostring(ct_root, encoding='utf-8', xml_declaration=True)
+
+    if not changed:
+        return raw
+    output = BytesIO()
+    with ZipFile(output, 'w', compression=ZIP_DEFLATED) as out_zip:
+        for name in names:
+            out_zip.writestr(name, parts[name])
+    return output.getvalue()
 
 
 def csv_workbook(upload):
@@ -61,15 +145,21 @@ def csv_workbook(upload):
     return output.getvalue()
 
 
-def inspect_button_file(upload, selected=None, *, preview=False, allow_default=False):
+def inspect_button_file(upload, selected=None, *, preview=False, allow_default=False, flatten_formulas=True):
     from .views import validate_excel
 
-    if Path(upload.name).suffix.lower() == '.csv':
+    suffix = Path(upload.name).suffix.lower()
+    if suffix == '.csv':
         content = csv_workbook(upload)
+    elif suffix == '.xls':
+        from .xls_converter import xls_to_xlsx
+        content = xls_to_xlsx(upload)
     else:
         validate_excel(upload)
         from .workbook_service import sanitize_col_level
         content = sanitize_col_level(upload.read())
+        if flatten_formulas:
+            content = flatten_xlsx_formulas(content)
     workbook = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
     try:
         sheets = [sheet.title for sheet in workbook.worksheets if sheet.sheet_state == 'visible']

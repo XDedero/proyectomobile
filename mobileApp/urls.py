@@ -93,6 +93,7 @@ urlpatterns = [
     path('api/pdf/markers/<int:marker_id>/workbook/', pdf_views.assign_marker_workbook, name='assign_marker_workbook'),
     path('api/pdf/workbooks/', pdf_views.list_workbooks, name='list_workbooks'),
     path('api/pdf/workbooks/upload/', pdf_views.upload_workbook, name='upload_workbook'),
+    path('api/pdf/workbooks/convert-xls/', pdf_views.convert_xls, name='convert_xls'),
     path('api/pdf/workbooks/<int:workbook_id>/metadata/', pdf_views.workbook_metadata, name='workbook_metadata'),
     path('api/pdf/workbooks/<int:workbook_id>/cells/', pdf_views.workbook_cells, name='workbook_cells'),
     path('api/pdf/workbooks/<int:workbook_id>/save/', pdf_views.workbook_save, name='workbook_save'),

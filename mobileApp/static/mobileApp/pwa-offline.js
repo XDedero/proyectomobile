@@ -657,11 +657,22 @@
                     try { response = await sendLive(row,csrfToken()); } catch (_) {}
                     if (response && response.status < 500 && ![401,408,429].includes(response.status)) {
                         await remove('outbox',row.key);
+                        window.dispatchEvent(new CustomEvent('live-operation-response', {
+                            detail: {
+                                url: url.pathname,
+                                revision: Number(response.headers.get('X-Live-Revision')) || 0,
+                                offline: false,
+                                ok: response.ok,
+                            },
+                        }));
                         return response;
                     }
                 }
                 disconnected=true;
                 plan._queuedOfflineSave = true;
+                window.dispatchEvent(new CustomEvent('live-operation-response', {
+                    detail: { url: url.pathname, revision: 0, offline: true, ok: true },
+                }));
                 return await queuedResponse(row,plan,options);
             } finally { liveSending--; emit(); }
         });

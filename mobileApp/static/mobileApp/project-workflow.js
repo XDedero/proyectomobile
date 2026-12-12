@@ -145,6 +145,160 @@
     const uploadStages = { queued: 'Guardado en este dispositivo. Esperando turno para subir…', preparing: 'Preparando los archivos para la nube…',
         pdf: 'Subiendo el PDF a la nube…', excel: 'Subiendo el Excel y sus hojas a la nube…',
         database: 'Guardando el plano, las hojas y los botones en la base de datos…', confirming: 'Confirmando el guardado completo…' };
+    const autoSaveBar = document.createElement('aside');
+    autoSaveBar.id = 'autoSaveUploadBar';
+    autoSaveBar.className = 'autosave-upload-bar';
+    autoSaveBar.hidden = true;
+    autoSaveBar.setAttribute('role', 'status');
+    autoSaveBar.setAttribute('aria-live', 'polite');
+    autoSaveBar.innerHTML = `<div class="autosave-upload-head"><span class="autosave-upload-label"></span><span class="autosave-upload-timer">0,0 s</span></div>
+        <progress class="autosave-upload-progress" max="100" value="15"></progress>
+        <small class="autosave-upload-detail"></small>`;
+    document.body.append(autoSaveBar);
+    const autoSaveLabel = autoSaveBar.querySelector('.autosave-upload-label');
+    const autoSaveTimerEl = autoSaveBar.querySelector('.autosave-upload-timer');
+    const autoSaveProgressEl = autoSaveBar.querySelector('.autosave-upload-progress');
+    const autoSaveDetailEl = autoSaveBar.querySelector('.autosave-upload-detail');
+    let autoSaveJobId = 0, autoSaveTickTimer = null, autoSaveHideTimer = null;
+    const formatElapsed = (ms) => `${(Math.max(0, ms) / 1000).toFixed(1).replace('.', ',')} s`;
+    function clearAutoSaveTimers() {
+        clearInterval(autoSaveTickTimer); autoSaveTickTimer = null;
+        clearTimeout(autoSaveHideTimer); autoSaveHideTimer = null;
+    }
+    function hideAutoSaveBar() {
+        autoSaveJobId++;
+        clearAutoSaveTimers();
+        autoSaveBar.hidden = true;
+        delete autoSaveBar.dataset.state;
+    }
+    async function awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel) {
+        const kind = plan.kind;
+        const originalId = plan.original_plan_id || plan.id;
+        const statusUrl = `/api/projects/?status=1&${encodeURIComponent(kind)}=${encodeURIComponent(originalId)}`;
+        const deadline = Date.now() + 120_000;
+        let uploadedSince = 0;
+        while (autoSaveJobId === jobId && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 400));
+            if (autoSaveJobId !== jobId || active?.plan?.auto_save !== true || absolute) return;
+            try {
+                const data = await request(statusUrl);
+                if (autoSaveJobId !== jobId) return;
+                const saved = (data.plans || []).find(item => item.kind === kind && item.plan_id === originalId);
+                if (!saved) {
+                    if (!targetRevision && performance.now() - startedAt > 1200) {
+                        clearAutoSaveTimers();
+                        const elapsed = formatElapsed(performance.now() - startedAt);
+                        autoSaveBar.dataset.state = 'done';
+                        autoSaveTimerEl.textContent = elapsed;
+                        autoSaveProgressEl.value = 100;
+                        autoSaveLabel.textContent = doneLabel;
+                        autoSaveDetailEl.textContent = `${doneLabel} en ${elapsed}`;
+                        autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 4000);
+                        return;
+                    }
+                    continue;
+                }
+                if (saved.cloud_status === 'error') {
+                    clearAutoSaveTimers();
+                    const elapsed = formatElapsed(performance.now() - startedAt);
+                    autoSaveBar.dataset.state = 'error';
+                    autoSaveTimerEl.textContent = elapsed;
+                    autoSaveProgressEl.value = 100;
+                    autoSaveDetailEl.textContent = saved.cloud_error || 'Error al subir a la nube.';
+                    autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 6000);
+                    return;
+                }
+                const archived = Number(saved.live_archived_revision || 0);
+                if (targetRevision && archived < targetRevision) {
+                    autoSaveProgressEl.value = 35;
+                    autoSaveDetailEl.textContent = 'Preparando archivos para la nube…';
+                    continue;
+                }
+                if (saved.cloud_status === 'pending') {
+                    autoSaveProgressEl.value = Math.max(40, Math.min(95, saved.cloud_progress || 45));
+                    autoSaveDetailEl.textContent = uploadStages[saved.cloud_stage] || 'Subiendo a la nube…';
+                    continue;
+                }
+                if (saved.cloud_status === 'uploaded' || saved.cloud_status === 'partial') {
+                    uploadedSince ||= Date.now();
+                    autoSaveProgressEl.value = 95;
+                    autoSaveDetailEl.textContent = 'Confirmando registro en la nube…';
+                    if (Date.now() - uploadedSince < 8000) continue;
+                }
+                clearAutoSaveTimers();
+                const elapsed = formatElapsed(performance.now() - startedAt);
+                autoSaveBar.dataset.state = 'done';
+                autoSaveTimerEl.textContent = elapsed;
+                autoSaveProgressEl.value = 100;
+                autoSaveLabel.textContent = doneLabel;
+                autoSaveDetailEl.textContent = `${doneLabel} en ${elapsed}`;
+                autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 4000);
+                return;
+            } catch (_) {
+                if (window.relOffline?.offline) {
+                    clearAutoSaveTimers();
+                    autoSaveBar.dataset.state = 'offline';
+                    autoSaveDetailEl.textContent = 'Sin conexión · Pendiente de subir a la nube';
+                    autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 4000);
+                    return;
+                }
+            }
+        }
+        if (autoSaveJobId === jobId) hideAutoSaveBar();
+    }
+    async function trackAutoSaveUpload(plan, { label = 'Subiendo cambios a la nube…', doneLabel = 'Subido a la nube' } = {}, task) {
+        if (!plan || plan.auto_save !== true) return await task();
+        const jobId = ++autoSaveJobId;
+        clearAutoSaveTimers();
+        const startedAt = performance.now();
+        let targetRevision = 0, wasOffline = false;
+        const onLiveResponse = (event) => {
+            if (event.detail?.offline) wasOffline = true;
+            if (event.detail?.revision) targetRevision = Math.max(targetRevision, event.detail.revision);
+        };
+        window.addEventListener('live-operation-response', onLiveResponse);
+        if (!absolute) {
+            autoSaveBar.hidden = false;
+            autoSaveBar.dataset.state = 'uploading';
+            autoSaveLabel.textContent = label;
+            autoSaveTimerEl.textContent = '0,0 s';
+            autoSaveProgressEl.value = 15;
+            autoSaveDetailEl.textContent = 'Enviando cambios…';
+            autoSaveTickTimer = setInterval(() => {
+                if (autoSaveJobId === jobId) autoSaveTimerEl.textContent = formatElapsed(performance.now() - startedAt);
+            }, 100);
+        }
+        try {
+            const result = await task();
+            if (autoSaveJobId !== jobId) return result;
+            if (wasOffline || window.relOffline?.offline) {
+                clearAutoSaveTimers();
+                autoSaveBar.dataset.state = 'offline';
+                autoSaveTimerEl.textContent = formatElapsed(performance.now() - startedAt);
+                autoSaveProgressEl.value = 100;
+                autoSaveDetailEl.textContent = 'Sin conexión · Pendiente de subir a la nube';
+                autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 4000);
+                return result;
+            }
+            autoSaveProgressEl.value = 30;
+            autoSaveDetailEl.textContent = 'Subiendo a la nube…';
+            awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel);
+            return result;
+        } catch (error) {
+            if (autoSaveJobId === jobId) {
+                clearAutoSaveTimers();
+                const elapsed = formatElapsed(performance.now() - startedAt);
+                autoSaveBar.dataset.state = 'error';
+                autoSaveTimerEl.textContent = elapsed;
+                autoSaveProgressEl.value = 100;
+                autoSaveDetailEl.textContent = error?.message || 'Error al guardar.';
+                autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 6000);
+            }
+            throw error;
+        } finally {
+            window.removeEventListener('live-operation-response', onLiveResponse);
+        }
+    }
     for (const [id, anchor] of [['pdfProjectUploadProgress', 'pdfProjectSaveStatus'], ['cadProjectUploadProgress', 'cadProjectSaveStatus'], ['fullscreenUploadProgress', 'fullscreenPlanStatus']]) {
         const element = document.createElement('section');
         element.id = id; element.className = 'project-upload-progress'; element.hidden = true;
@@ -155,7 +309,7 @@
         const plan = active?.plan, pending = saving || plan?.cloud_status === 'pending';
         for (const id of ['pdfProjectUploadProgress', 'cadProjectUploadProgress', 'fullscreenUploadProgress']) {
             const element = byId(id);
-            element.hidden = !plan || (id === 'fullscreenUploadProgress' ? !full : id.startsWith('pdf') !== (active.kind === 'pdf')) ||
+            element.hidden = !plan || plan.auto_save === true || (id === 'fullscreenUploadProgress' ? !full : id.startsWith('pdf') !== (active.kind === 'pdf')) ||
                 (!saving && !plan._saveRequestError && !['pending', 'uploaded', 'synced', 'partial', 'error'].includes(plan.cloud_status));
             if (element.hidden) continue;
             const state = saving ? 'pending' : plan._saveRequestError ? 'error' : plan.cloud_status;
@@ -307,6 +461,7 @@
     }
     function deactivate(kind) {
         if (active?.kind !== kind) return;
+        hideAutoSaveBar();
         exitFullscreen();
         active = null;
         selection(null);
@@ -522,6 +677,7 @@
                 keepOnDevice(data.plan);
                 status('Auto guardado activado. Los cambios se guardan y comparten en tiempo real.');
             } else {
+                hideAutoSaveBar();
                 if (data.published_plan) {
                     window.planVersions?.remember?.(data.published_plan);
                     keepOnDevice(data.published_plan);
@@ -818,6 +974,7 @@
     }
     async function enterAbsolute() {
         if (!full || !active || isBusy() || window.planSectors?.editing) return;
+        hideAutoSaveBar();
         await active.setMode('explore');
         window.planSectors?.leaveSelection();
         absolute = true;
@@ -1472,11 +1629,12 @@
     document.addEventListener('workbook:saved', dirty);
     window.projectWorkspace = {
         get active() { return active; }, get full() { return full; }, get absolute() { return absolute; }, get selected() { return selectedActions; },
-        preparePlan,
+        preparePlan, trackAutoSaveUpload,
         activate, deactivate, selection, dirty, update, saveActive, toggleAutoSave, exportActive, listSaved, showSaved, exitFullscreen, deletePlan, modeChanged, keepOnDevice,
         reportStatus(message, error = false) { status(message, error); },
         reportError(message) { status(message, true); },
         reset() {
+            hideAutoSaveBar();
             permissionDialog.close();
             libraryRequestVersion += 1;
             libraryLoading = false;
