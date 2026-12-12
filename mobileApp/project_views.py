@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 from uuid import UUID
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -470,6 +471,19 @@ def save_project(request, kind, plan_id):
     return response
 
 
+def _cleanup_replaced_content(reference_name):
+    from django.core.files.storage import default_storage
+    if not reference_name or any(
+        model.objects.filter(content=reference_name).exists()
+        for model in (WorkbookDocument, SavedProject)
+    ):
+        return
+    try:
+        default_storage.delete(reference_name)
+    except OSError:
+        pass
+
+
 def persist_project(kind, plan, user, *, check_conflict=False, live=False):
     from .cloud_save import merge_only_additions, remote_changed_since_base
     from .plan_workbook import materialize_button_sources, organize_project_sheets
@@ -478,20 +492,25 @@ def persist_project(kind, plan, user, *, check_conflict=False, live=False):
     layout_changed = materialize_button_sources(plan, user)
     if not live:
         layout_changed = organize_project_sheets(plan, user) or layout_changed
-    content = export_project(kind, plan)
+    lightweight = bool(getattr(settings, 'PLANOS_CLOUD_MODE', False) and getattr(plan, 'source', None))
+    content = export_project(kind, plan, include_source=not lightweight)
     if not live and kind == 'pdf' and is_monitor_enabled():
         if merge_only_additions(plan, user, content):
             layout_changed = True
-            content = export_project(kind, plan)
+            content = export_project(kind, plan, include_source=not lightweight)
         elif check_conflict and remote_changed_since_base(plan, content):
             raise ValidationError(
                 'Otro usuario guardó cambios más recientes en la nube para este plano. Revisa o exporta tu borrador antes de continuar para no perder el trabajo del otro usuario.',
                 code='draft_conflict',
             )
+    lookup = {'pdf_plan' if kind == 'pdf' else 'cad_plan': plan}
+    previous_ref = SavedProject.objects.filter(**lookup).values_list('content', flat=True).first()
     saved, _ = SavedProject.objects.update_or_create(
-        **{'pdf_plan' if kind == 'pdf' else 'cad_plan': plan},
+        **lookup,
         defaults={'name': plan.name, 'content': content, 'saved_by': user},
     )
+    if isinstance(previous_ref, str) and previous_ref and previous_ref != saved.__dict__.get('content'):
+        transaction.on_commit(lambda ref=previous_ref: _cleanup_replaced_content(ref))
     queue_saved_project_sync(kind, plan, content, saved.saved_at,
                              content_reference=saved.__dict__['content'])
     return saved, layout_changed
@@ -570,12 +589,23 @@ def download_saved_project(request, saved_id):
     if not can_access_plan(request.user, plan) or not can_access_plan(request.user, plan, 'can_export'):
         return error_response('Su rol no permite exportar este plano.', 403)
     try:
-        reference = saved.__dict__['content']
-        if reference:
-            from .file_content import open_content
-            return FileResponse(open_content(reference), as_attachment=True,
-                                filename=Path(saved.name).stem + '.planproj', content_type='application/zip')
         kind = 'pdf' if saved.pdf_plan_id else 'dxf'
+        reference = saved.__dict__['content']
+        if reference and not getattr(settings, 'PLANOS_CLOUD_MODE', False):
+            from zipfile import BadZipFile, ZipFile
+            from .file_content import open_content
+            stream = open_content(reference)
+            try:
+                has_source = False
+                with ZipFile(stream) as archive:
+                    has_source = f'plan/source.{kind}' in archive.namelist()
+                if has_source:
+                    stream.seek(0)
+                    return FileResponse(stream, as_attachment=True,
+                                        filename=Path(saved.name).stem + '.planproj', content_type='application/zip')
+            except (BadZipFile, OSError):
+                pass
+            stream.close()
         return project_file(export_project(kind, plan), saved.name)
     except (ValidationError, OSError) as exc:
         return error_response(exc)

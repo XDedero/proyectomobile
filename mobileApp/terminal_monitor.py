@@ -4,6 +4,7 @@ realizan mientras se prueba la aplicación (Planos, Botones, Área Circular,
 Tablas Excel/CSV, y sincronización con Supabase Cloud y Google Drive).
 """
 
+import hashlib
 import json
 import os
 import queue
@@ -694,9 +695,10 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     if not is_monitor_enabled():
         return
     from .cloud_projects import (CloudUnavailable, drive_pair_checksums, drive_pair_version,
-                                 manifest_metadata, shared_publish_target, snapshot_identity, workbook_version)
+                                 manifest_metadata, project_title, shared_publish_target, snapshot_identity, workbook_version)
     from .cloud_save import capture_base_state
     from .file_content import read_content
+    from .project_service import open_plan_source, plan_model
     from .tenant_runtime import workspace
 
     plan_pk, plan_name = plan.pk, plan.name
@@ -746,50 +748,94 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         try:
             if not SavedProject.objects.filter(**target).exists():
                 return
+            current_shared = shared
+            current_pdf_id = pdf_id
+            current_previous_workbook_version = previous_workbook_version
+            current_has_snapshot = has_snapshot
+            if kind == 'pdf':
+                latest = PdfPlan.objects.filter(pk=plan_pk).values(
+                    'cloud_origin', 'cloud_workbook_version', 'cloud_snapshot',
+                ).first()
+                if latest:
+                    current_pdf_id = latest['cloud_origin'] or ''
+                    current_shared = bool(current_pdf_id)
+                    current_previous_workbook_version = latest['cloud_workbook_version'] or ''
+                    current_has_snapshot = bool(latest['cloud_snapshot'])
             # Queued saves retain only a small immutable reference, not every
             # multi-megabyte archive or its loaded model instances in RAM.
             with ZipFile(BytesIO(read_content(content_reference))) as archive:
                 manifest = json.loads(archive.read('manifest.json'))
-                source = archive.read(f'plan/source.{kind}')
+                source_member = f'plan/source.{kind}'
+                if source_member in archive.namelist():
+                    source = archive.read(source_member)
+                else:
+                    with open_plan_source(kind, plan_model(kind).objects.get(pk=plan_pk)) as stream:
+                        source = stream.read()
                 key = assoc_key
                 workbook_content = archive.read('workbooks/w1.xlsx')
                 pdf_options, workbook_options = {}, {}
                 progress('preparing', 10)
-                if shared:
-                    if not pdf_id:
+                if current_shared:
+                    if not current_pdf_id:
                         raise CloudUnavailable('Vuelve a abrir la versión de la nube para vincular el Excel original.')
-                    remote = shared_publish_target(plan_pk, pdf_id, source)
+                    remote = shared_publish_target(plan_pk, current_pdf_id, source)
                     key = remote['projectKey']
                     if not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', key):
                         raise CloudUnavailable('El proyecto original tiene una asociación no válida en la nube.')
-                    pdf_options['drive_target'] = {'id': pdf_id, 'modifiedTime': remote['pdfVersion'], 'force': True}
+                    pdf_options['drive_target'] = {'id': current_pdf_id, 'modifiedTime': remote['pdfVersion'], 'force': True}
                     if remote.get('excelId'):
                         workbook_options['drive_target'] = {'id': remote['excelId'], 'modifiedTime': remote['date'], 'force': True}
                     else:
                         workbook_options['drive_target'] = {
-                            'missing': True, 'previous_id': previous_workbook_version.partition(':')[0], 'force': True,
+                            'missing': True, 'previous_id': current_previous_workbook_version.partition(':')[0], 'force': True,
                         }
-                progress('pdf', 20)
-                # Only the two independent file transfers overlap. SQL, version
-                # checks, receipts and the outer publication queue stay ordered.
-                from .tenant_runtime import capture_workspace
-                with ThreadPoolExecutor(max_workers=2, thread_name_prefix='project-upload') as uploads:
-                    pdf_job = uploads.submit(capture_workspace(_sync_pdf_plan_worker), plan_pk, plan_name, source, pages,
-                        f'{basename}.pdf', key, register=False, **pdf_options) if kind == 'pdf' else None
-                    book_job = uploads.submit(capture_workspace(_sync_workbook_worker), *workbook_args, workbook_content, key,
-                        f'{basename}.xlsx', manifest, source, register=False, **workbook_options)
-                    pdf = pdf_job.result() if pdf_job else None
-                    if kind == 'pdf' and not pdf:
-                        raise RuntimeError('No se pudo subir el PDF.')
-                    pdf_reused = bool(pdf and pdf.get('action') == 'reused')
-                    progress('excel', 50)
-                    book = book_job.result()
+                source_sha256 = hashlib.sha256(source).hexdigest()
+                can_reuse_pdf = bool(
+                    kind == 'pdf'
+                    and current_shared
+                    and remote.get('id')
+                    and remote.get('pdfChecksum')
+                    and str(remote['pdfChecksum']).lower() == source_sha256
+                    and project_title(remote.get('name', '')).casefold() == title.casefold()
+                )
+                if can_reuse_pdf:
+                    progress('excel', 45)
+                    pdf = {
+                        'drive_file_id': remote['id'],
+                        'name': remote['name'],
+                        'modified_time': remote['pdfVersion'],
+                        'drive_version': remote.get('pdfRevision'),
+                        'sha256_checksum': remote['pdfChecksum'],
+                        'action': 'reused',
+                    }
+                    pdf_reused = True
+                    book = _sync_workbook_worker(
+                        *workbook_args, workbook_content, key, f'{basename}.xlsx',
+                        manifest, source, register=False, **workbook_options,
+                    )
+                else:
+                    progress('pdf', 20)
+                    # Only the two independent file transfers overlap. SQL, version
+                    # checks, receipts and the outer publication queue stay ordered.
+                    from .tenant_runtime import capture_workspace
+                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='project-upload') as uploads:
+                        pdf_job = uploads.submit(capture_workspace(_sync_pdf_plan_worker), plan_pk, plan_name, source, pages,
+                            f'{basename}.pdf', key, register=False, **pdf_options) if kind == 'pdf' else None
+                        book_job = uploads.submit(capture_workspace(_sync_workbook_worker), *workbook_args, workbook_content, key,
+                            f'{basename}.xlsx', manifest, source, register=False, **workbook_options)
+                        pdf = pdf_job.result() if pdf_job else None
+                        if kind == 'pdf' and not pdf:
+                            raise RuntimeError('No se pudo subir el PDF.')
+                        pdf_reused = bool(pdf and pdf.get('action') == 'reused')
+                        progress('excel', 50)
+                        book = book_job.result()
                 if not book:
                     raise RuntimeError('No se pudo subir el Excel.')
                 if kind == 'pdf':
-                    if not shared:
+                    if not current_shared:
                         remote = {'id': pdf['drive_file_id'], 'excelId': book['drive_file_id'], 'projectKey': key}
-                    remote.update(excelId=book['drive_file_id'], name=f'{basename}.pdf', pdfVersion=pdf['modified_time'],
+                    pdf_name = pdf['name'] if pdf_reused and pdf.get('name') else f'{basename}.pdf'
+                    remote.update(excelId=book['drive_file_id'], name=pdf_name, pdfVersion=pdf['modified_time'],
                                   excelName=f'{basename}.xlsx', date=book['modified_time'])
                     remote.pop('pdfHash', None)
                     for field, attr, record in [
@@ -805,7 +851,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     local = PdfPlan.objects.filter(pk=plan_pk)
                     local.update(cloud_origin=pdf['drive_file_id'], cloud_workbook_version=workbook_version(remote),
                                  owner_username=manifest.get('owner_username', ''), cloud_base_state=base_state)
-                    if has_snapshot and not PdfPlan.objects.exclude(pk=plan_pk).filter(cloud_snapshot=identity).exists():
+                    if current_has_snapshot and not PdfPlan.objects.exclude(pk=plan_pk).filter(cloud_snapshot=identity).exists():
                         local.update(cloud_snapshot=identity)
                 sql = _register_pdf_record(pdf, plan_pk, plan_name, source, pages, key, pdf_options.get('drive_target'), sql_only=True) if kind == 'pdf' else ''
                 sql += _register_workbook_record(book, *workbook_args, workbook_content, key,

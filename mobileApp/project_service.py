@@ -67,7 +67,7 @@ def open_plan_source(kind, plan):
     raise ValidationError('El archivo original del plano no está disponible y no hay una copia válida en el proyecto guardado. Vuelva a importar el plano.', code='plan_source_missing')
 
 
-def export_project(kind, plan, *, source=None):
+def export_project(kind, plan, *, source=None, include_source=True):
     from .display_settings import clean_display
     from .button_descriptions import TemplateReader, snapshot_details
     from .maintenance import export_schedule
@@ -108,15 +108,20 @@ def export_project(kind, plan, *, source=None):
     }
     manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode('utf-8')
     content = bytes(document.content)
-    if source is None:
-        with open_plan_source(kind, plan) as stream:
-            source = stream.read()
-    if len(markers) > MAX_PLAN_BUTTONS or len(manifest_bytes) > 8 * 1024 * 1024 or len(source) + len(content) + len(manifest_bytes) > MAX_PROJECT_UNPACKED:
+    if include_source:
+        if source is None:
+            with open_plan_source(kind, plan) as stream:
+                source = stream.read()
+        unpacked_size = len(source) + len(content) + len(manifest_bytes)
+    else:
+        unpacked_size = len(content) + len(manifest_bytes)
+    if len(markers) > MAX_PLAN_BUTTONS or len(manifest_bytes) > 8 * 1024 * 1024 or unpacked_size > MAX_PROJECT_UNPACKED:
         raise ValidationError('El proyecto supera el tamaño transportable permitido.')
     output = BytesIO()
     with ZipFile(output, 'w', compression=ZIP_DEFLATED) as archive:
         archive.writestr('manifest.json', manifest_bytes)
-        archive.writestr(manifest['source'], source)
+        if include_source:
+            archive.writestr(manifest['source'], source)
         archive.writestr('workbooks/w1.xlsx', content)
     result = output.getvalue()
     if len(result) > MAX_PROJECT_BYTES:

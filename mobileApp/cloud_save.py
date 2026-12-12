@@ -76,13 +76,22 @@ def _sheet_hashes(content, rows):
     return result
 
 
-def capture_base_state(plan, content=None):
+def _read_pdf_source(plan, archive=None, source=None):
+    if source is not None:
+        return source
+    if archive is not None and 'plan/source.pdf' in archive.namelist():
+        return archive.read('plan/source.pdf')
+    with open_plan_source('pdf', plan) as stream:
+        return stream.read()
+
+
+def capture_base_state(plan, content=None, *, source=None):
     if content is None:
-        content = export_project('pdf', plan)
+        content = export_project('pdf', plan, source=source, include_source=source is None)
     with ZipFile(BytesIO(content)) as archive:
         manifest = json.loads(archive.read('manifest.json'))
         workbook = archive.read('workbooks/w1.xlsx')
-        source_hash = _digest(archive.read('plan/source.pdf'))
+        source_hash = _digest(_read_pdf_source(plan, archive, source))
     rows = list(plan.workbook.plan_sheets.all())
     by_name = {row.name: str(row.pk) for row in rows}
     hashes = _sheet_hashes(workbook, rows)
@@ -121,10 +130,9 @@ def remote_changed_since_base(plan, content=None):
         return False
     if content is not None:
         with ZipFile(BytesIO(content)) as archive:
-            source = archive.read('plan/source.pdf')
+            source = _read_pdf_source(plan, archive)
     else:
-        with open_plan_source('pdf', plan) as stream:
-            source = stream.read()
+        source = _read_pdf_source(plan)
     try:
         target = shared_publish_target(plan.pk, plan.cloud_origin, source)
     except CloudUnavailable:
@@ -159,7 +167,7 @@ def merge_only_additions(plan, user, content=None):
     if not additions:
         return False
     with ZipFile(BytesIO(content)) as archive:
-        source = archive.read('plan/source.pdf')
+        source = _read_pdf_source(plan, archive)
     target = shared_publish_target(plan.pk, plan.cloud_origin, source)
     if not target.get('excelId'):
         return False

@@ -358,10 +358,19 @@
             color: source?.button_color || options?.button_color || defaultPlanButtonColor, scale: source?.button_scale ?? 1});
         status.textContent = 'Confirmando el botón…';
         if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Confirmando el botón…');
+        const setAddButtonLoading = (active) => {
+            for (const button of [document.getElementById('btnAddCadMarker'), document.getElementById('fullscreenAddMarker')]) {
+                if (!button) continue;
+                button.classList.toggle('is-loading-button', active);
+                if (active) button.setAttribute('aria-busy', 'true');
+                else button.removeAttribute('aria-busy');
+            }
+        };
         try {
             await waitForPlacementPaint();
             if (!isCurrent()) return;
             setBusy(true);
+            setAddButtonLoading(true);
             const runCreate = () => (options
                 ? window.planExcel.createButton(plan.markers_url, position, options)
                 : request(plan.markers_url, null, position));
@@ -398,6 +407,7 @@
                 showError(error.message);
             }
         } finally {
+            setAddButtonLoading(false);
             if (isCurrent()) {
                 viewer.setPendingMarker(null);
                 setBusy(false);

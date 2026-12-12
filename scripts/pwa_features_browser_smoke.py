@@ -73,7 +73,15 @@ def check(url, directory):
         page.evaluate('() => window.appSignalMeter.probe()')
         page.wait_for_function('window.appSignalMeter.level === 3')
 
-        # 2. Import PDF -> manual mode (auto_save=False) must NOT show #autoSaveUploadBar
+        # Real server API response must recover meter immediately if it had fallen to level 0
+        page.evaluate('() => window.appSignalMeter.applyLevel(0, null)')
+        expect(meter).to_have_attribute('data-level', '0')
+        page.evaluate("() => fetch('/api/projects/?status=1', { credentials: 'same-origin' })")
+        page.wait_for_function('window.appSignalMeter.level === 3')
+        expect(meter).to_have_attribute('data-level', '3')
+
+        # 2. Import PDF -> manual mode (auto_save=False) must NOT show #autoSaveUploadBar,
+        #    but MUST show loading state on the pending button/add trigger while saving
         page.locator('#btnGoToPdfSection').click()
         with page.expect_response('**/api/pdf/plans/import/') as imported:
             page.locator('#pdfFileInput').set_input_files(pdf)
@@ -91,9 +99,18 @@ def check(url, directory):
         page.locator('#btnConfirmNewButton').click()
         page.wait_for_function('projectWorkspace.active.viewer.placing')
         box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
-        with page.expect_response('**/markers/') as created_manual:
-            page.mouse.click(box['x'] + box['width'] * .3, box['y'] + box['height'] * .3)
-        assert created_manual.value.ok
+
+        def slow_marker_create(route):
+            time.sleep(0.35)
+            route.continue_()
+
+        page.route('**/markers/', slow_marker_create)
+        page.mouse.click(box['x'] + box['width'] * .3, box['y'] + box['height'] * .3)
+        expect(page.locator('#pdfViewport .plan-pin-pending')).to_be_visible()
+        expect(page.locator('#btnPdfAddMarker')).to_have_attribute('aria-busy', 'true')
+        expect(page.locator('#autoSaveUploadBar')).to_be_hidden()
+        page.wait_for_function("() => !document.querySelector('#pdfViewport .plan-pin-pending') && !document.querySelector('#btnPdfAddMarker').hasAttribute('aria-busy')")
+        page.unroute('**/markers/')
         expect(page.locator('#autoSaveUploadBar')).to_be_hidden()
 
         # 3. Enable auto_save -> adding button with Excel and saving sector MUST show #autoSaveUploadBar BELOW the button with timer and auto-hide

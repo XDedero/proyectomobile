@@ -3,6 +3,8 @@
     let currentLevel = navigator.onLine ? 3 : 0;
     let lastLatencyMs = null;
     let probing = null;
+    let lastReachableAt = 0;
+    let consecutiveTimeouts = 0;
     const meters = [];
 
     const LABELS = {
@@ -79,38 +81,65 @@
         }
     }
 
+    function levelForLatency(rtt) {
+        const effectiveType = navigator.connection?.effectiveType || '';
+        if (rtt >= 1000 || ((effectiveType === 'slow-2g' || effectiveType === '2g') && rtt >= 700)) return 1;
+        if (rtt >= 450 || (effectiveType === '3g' && rtt >= 300)) return 2;
+        return 3;
+    }
+
+    function markReachable(latencyMs) {
+        lastReachableAt = Date.now();
+        consecutiveTimeouts = 0;
+        if (typeof latencyMs === 'number' && Number.isFinite(latencyMs)) {
+            applyLevel(levelForLatency(latencyMs), Math.round(latencyMs));
+        } else if (currentLevel === 0) {
+            applyLevel(3, lastLatencyMs);
+        }
+    }
+
     async function probe() {
         if (probing) return probing;
         probing = (async () => {
             if (!navigator.onLine) {
+                consecutiveTimeouts = 0;
                 applyLevel(0, null);
                 return 0;
             }
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 4500);
+            let timedOut = false;
+            const timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+            }, 10_000);
             const started = performance.now();
             try {
                 const response = await fetch('/healthz/', {
                     method: 'GET',
                     cache: 'no-store',
-                    credentials: 'omit',
+                    credentials: 'same-origin',
                     signal: controller.signal,
                 });
                 if (!response.ok || response.status >= 500) {
+                    consecutiveTimeouts = 0;
                     applyLevel(0, null);
                     return 0;
                 }
                 const rtt = Math.round(performance.now() - started);
-                const effectiveType = navigator.connection?.effectiveType || '';
-                let nextLevel = 3;
-                if (rtt >= 1000 || ((effectiveType === 'slow-2g' || effectiveType === '2g') && rtt >= 700)) {
-                    nextLevel = 1;
-                } else if (rtt >= 350 || (effectiveType === '3g' && rtt >= 250)) {
-                    nextLevel = 2;
-                }
+                const nextLevel = levelForLatency(rtt);
+                lastReachableAt = Date.now();
+                consecutiveTimeouts = 0;
                 applyLevel(nextLevel, rtt);
                 return nextLevel;
             } catch (_) {
+                if (timedOut && navigator.onLine) {
+                    consecutiveTimeouts += 1;
+                    if (consecutiveTimeouts < 2 || (Date.now() - lastReachableAt) < 25_000) {
+                        applyLevel(1, 10_000);
+                        return 1;
+                    }
+                }
+                consecutiveTimeouts = 0;
                 applyLevel(0, null);
                 return 0;
             } finally {
@@ -126,14 +155,29 @@
     probe();
 
     window.addEventListener('online', () => probe());
-    window.addEventListener('offline', () => applyLevel(0, null));
+    window.addEventListener('offline', () => {
+        consecutiveTimeouts = 0;
+        applyLevel(0, null);
+    });
+    window.addEventListener('app-server-reachable', (event) => {
+        markReachable(event.detail?.latencyMs);
+    });
+    window.addEventListener('live-operation-response', (event) => {
+        if (!event.detail?.offline && event.detail?.ok !== false) {
+            markReachable(event.detail?.latencyMs);
+        }
+    });
     let lastOffline = Boolean(window.relOffline?.offline);
     window.addEventListener('pwa-state-changed', () => {
         const nextOffline = Boolean(window.relOffline?.offline);
         if (nextOffline === lastOffline) return;
         lastOffline = nextOffline;
-        if (nextOffline) applyLevel(0, null);
-        else probe();
+        if (!navigator.onLine) {
+            consecutiveTimeouts = 0;
+            applyLevel(0, null);
+        } else {
+            probe();
+        }
     });
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden) probe();

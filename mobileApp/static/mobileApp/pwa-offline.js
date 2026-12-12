@@ -654,15 +654,22 @@
             try {
                 if (!waiting && navigator.onLine) {
                     let response;
+                    const liveStarted = performance.now();
                     try { response = await sendLive(row,csrfToken()); } catch (_) {}
                     if (response && response.status < 500 && ![401,408,429].includes(response.status)) {
                         await remove('outbox',row.key);
+                        disconnected=false;
+                        const latencyMs = Math.round(performance.now() - liveStarted);
+                        window.dispatchEvent(new CustomEvent('app-server-reachable', {
+                            detail: { latencyMs, status: response.status },
+                        }));
                         window.dispatchEvent(new CustomEvent('live-operation-response', {
                             detail: {
                                 url: url.pathname,
                                 revision: Number(response.headers.get('X-Live-Revision')) || 0,
                                 offline: false,
                                 ok: response.ok,
+                                latencyMs,
                             },
                         }));
                         return response;
@@ -709,9 +716,16 @@
         const statusOnly=url.pathname==='/api/projects/'&&url.searchParams.get('status')==='1';
         if(!navigator.onLine && !auth && method!=='GET') throw new TypeError('Esta acción requiere conexión. Los sectores y las celdas de Excel pueden conservarse como borradores.');
         if(!auth && (method!=='GET'||statusOnly||!eligible(url.pathname))) {
+            const started = performance.now();
             try {
                 const response=await send();
                 if(url.pathname.startsWith('/api/')) {disconnected=proxyUnavailable(response);emit();}
+                if(url.pathname!=='/healthz/' && !proxyUnavailable(response) && response.status < 500 && !response.headers.get('X-Reloncavi-Offline')) {
+                    disconnected=false;
+                    window.dispatchEvent(new CustomEvent('app-server-reachable', {
+                        detail: { latencyMs: Math.round(performance.now() - started), status: response.status },
+                    }));
+                }
                 return response;
             } catch(error) {
                 if(error.name!=='AbortError' && !error.status && url.pathname.startsWith('/api/')) {disconnected=true;emit();}
@@ -726,6 +740,7 @@
         await ready;
         const owner=account?.id;
         let response;
+        const mainStarted = performance.now();
         try {
             response=await (sessionRequest||send());
             if(proxyUnavailable(response)) throw new TypeError('La aplicación está temporalmente sin conexión.');
@@ -742,6 +757,11 @@
             throw error;
         }
         disconnected=false;
+        if(url.pathname!=='/healthz/' && !response.headers.get('X-Reloncavi-Offline') && response.status < 500) {
+            window.dispatchEvent(new CustomEvent('app-server-reachable', {
+                detail: { latencyMs: Math.round(performance.now() - mainStarted), status: response.status },
+            }));
+        }
         if(auth && response.ok) await rememberSession(response).catch(()=>{unavailable=true;emit();});
         else if(account && owner===account.id) {
             if([401,403,404].includes(response.status)) {

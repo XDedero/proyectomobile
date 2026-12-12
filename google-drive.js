@@ -426,8 +426,13 @@ const GoogleDriveService = {
         if (existing && target.mimeType === 'application/pdf' && existing.sha256Checksum
                 && typeof Buffer !== 'undefined' && typeof require === 'function' && Buffer.isBuffer(content)
                 && existing.sha256Checksum.toLowerCase() === require('node:crypto').createHash('sha256').update(content).digest('hex')) {
+            const stripPdfStamp = (value) => String(value || '')
+                .replace(/\.pdf$/i, '')
+                .replace(/\s*-\s*\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$/, '')
+                .trim()
+                .toLowerCase();
             let file = existing;
-            if (existing.name !== metadata.name) {
+            if (stripPdfStamp(existing.name) !== stripPdfStamp(metadata.name)) {
                 const params = new URLSearchParams({fields: this.FILE_FIELDS});
                 const response = await this._fetchWithAuth(`${this.BASE_URL}/files/${encodeURIComponent(existing.id)}?${params}`, {
                     method: 'PATCH', headers: {'Content-Type': 'application/json'},

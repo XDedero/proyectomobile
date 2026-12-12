@@ -1,5 +1,7 @@
+import hashlib
 from io import BytesIO
 import json
+from pathlib import Path
 import re
 import tempfile
 from unittest.mock import patch
@@ -223,3 +225,150 @@ class XlsAndButtonImportTests(TestCase):
         SavedProject.objects.update_or_create(pdf_plan_id=plan['id'], defaults={'name': plan['name'], 'content': b'zip'})
         status_data = self.client.get(f"{reverse('saved_projects')}?status=1&pdf={plan['id']}").json()
         self.assertEqual(status_data['plans'][0]['live_revision'], int(res['X-Live-Revision']))
+
+    def test_pdf_not_reuploaded_when_drive_checksum_matches_in_manual_and_autosave(self):
+        from . import cloud_projects, live_plans, terminal_monitor as monitor
+
+        self.client.force_login(self.owner)
+        upload = pdf_upload()
+        source_bytes = upload.read()
+        source_sha = hashlib.sha256(source_bytes).hexdigest()
+        plan = plan_fixture(self.client, 'pdf', SimpleUploadedFile('Planta_Norte.pdf', source_bytes, content_type='application/pdf')).json()
+        base_title = Path(plan['name']).stem
+        remote_state = {
+            'id': 'drive-pdf-1', 'excelId': 'drive-xlsx-1', 'projectKey': plan['cloud_key'],
+            'name': f'{base_title} - 2026-12-12_12-00-00.pdf', 'excelName': f'{base_title}.xlsx',
+            'pdfVersion': '2026-12-12T12:00:00Z', 'date': '2026-12-12T12:00:01Z',
+            'pdfRevision': '1', 'excelRevision': '1', 'pdfChecksum': source_sha, 'excelChecksum': 'b' * 64,
+        }
+
+        def fake_excel_worker(*args, **kwargs):
+            next_rev = str(int(remote_state['excelRevision']) + 1)
+            next_sha = hashlib.sha256(args[4]).hexdigest()
+            remote_state['excelRevision'] = next_rev
+            remote_state['excelChecksum'] = next_sha
+            remote_state['date'] = f'2026-12-12T12:00:0{next_rev}Z'
+            return {
+                'drive_file_id': 'drive-xlsx-1', 'modified_time': remote_state['date'],
+                'drive_version': next_rev, 'sha256_checksum': next_sha, 'supabase_ok': True,
+            }
+
+        from django.db.models.query import QuerySet
+        stages_seen = []
+        orig_update = QuerySet.update
+
+        def record_update(qs, **kwargs):
+            if qs.model is SavedProject and 'cloud_stage' in kwargs:
+                stages_seen.append(kwargs['cloud_stage'])
+            return orig_update(qs, **kwargs)
+
+        with (
+            patch.object(cloud_projects, 'shared_publish_target', side_effect=lambda *a, **kw: dict(remote_state)),
+            patch.object(cloud_projects, 'cloud_project_reference', return_value=None),
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task') as queue,
+            patch.object(monitor, '_sync_pdf_plan_worker', return_value={
+                'drive_file_id': 'drive-pdf-1', 'modified_time': '2026-12-12T12:00:00Z',
+                'drive_version': '1', 'sha256_checksum': source_sha, 'supabase_ok': True,
+            }) as pdf_worker,
+            patch.object(monitor, '_sync_workbook_worker', side_effect=fake_excel_worker) as excel_worker,
+            patch.object(monitor, 'run_supabase_sql_sync', return_value=True),
+        ):
+            # Back-to-back saves coalesce: superseded T1 skips and T2 uploads PDF only once
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
+                self.assertEqual(self.client.post(plan['markers_url'], json.dumps({'page': 1, 'x': .2, 'y': .2}), content_type='application/json').status_code, 201)
+                self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
+            self.assertEqual(queue.call_count, 2)
+            queue.call_args_list[0].args[0]()
+            self.assertEqual(pdf_worker.call_count, 0)
+            queue.call_args_list[1].args[0]()
+            self.assertEqual(pdf_worker.call_count, 1)
+            self.assertEqual(excel_worker.call_count, 1)
+
+            pdf_worker.reset_mock()
+            excel_worker.reset_mock()
+            queue.reset_mock()
+
+            # Manual save after adding a button must NOT re-upload the PDF or emit cloud_stage='pdf'
+            self.assertEqual(self.client.post(plan['markers_url'], json.dumps({'page': 1, 'x': .3, 'y': .3}), content_type='application/json').status_code, 201)
+            with patch.object(QuerySet, 'update', record_update):
+                with self.captureOnCommitCallbacks(execute=True):
+                    self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
+                queue.call_args.args[0]()
+            pdf_worker.assert_not_called()
+            self.assertNotIn('pdf', stages_seen)
+            self.assertEqual(excel_worker.call_count, 1)
+            saved = SavedProject.objects.get(pdf_plan_id=plan['id'])
+            self.assertEqual(saved.cloud_status, 'synced')
+
+            # Auto-save mode after adding a button must NOT re-upload the PDF either
+            stages_seen.clear()
+            queue.reset_mock()
+            excel_worker.reset_mock()
+            live = self.client.post(plan['auto_save_url'], json.dumps({'auto_save': True}), content_type='application/json').json()['plan']
+            self.assertEqual(self.client.post(live['markers_url'], json.dumps({'page': 1, 'x': .4, 'y': .4}), content_type='application/json').status_code, 201)
+            state = LivePlanState.objects.get(pdf_plan_id=live['id'])
+            with patch.object(QuerySet, 'update', record_update):
+                with self.captureOnCommitCallbacks(execute=True):
+                    live_plans.backup(state.pk)
+                self.assertTrue(queue.called)
+                queue.call_args.args[0]()
+            pdf_worker.assert_not_called()
+            self.assertNotIn('pdf', stages_seen)
+            self.assertEqual(excel_worker.call_count, 1)
+            self.assertEqual(SavedProject.objects.get(pdf_plan_id=live['id']).cloud_status, 'synced')
+
+            # Renaming the plan triggers a PDF upload/rename as expected
+            queue.reset_mock()
+            self.client.post(live['auto_save_url'], json.dumps({'auto_save': False}), content_type='application/json')
+            self.assertEqual(self.client.post(plan['update_url'], json.dumps({'name': 'Planta Renombrada.pdf'}), content_type='application/json').status_code, 200)
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
+            queue.call_args.args[0]()
+            self.assertEqual(pdf_worker.call_count, 1)
+
+    def test_cloud_mode_persists_lightweight_snapshot_and_exports_full_planproj(self):
+        from . import terminal_monitor as monitor
+        from .cloud_save import capture_base_state
+
+        self.client.force_login(self.owner)
+        upload = pdf_upload()
+        source_bytes = upload.read()
+        plan_json = plan_fixture(self.client, 'pdf', SimpleUploadedFile('Ligero.pdf', source_bytes, content_type='application/pdf')).json()
+        plan_obj = PdfPlan.objects.get(pk=plan_json['id'])
+
+        with (
+            override_settings(PLANOS_CLOUD_MODE=True),
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task') as queue,
+            patch.object(monitor, '_sync_pdf_plan_worker', return_value={
+                'drive_file_id': 'drive-pdf-light', 'modified_time': '2026-12-12T12:00:00Z', 'supabase_ok': True,
+            }),
+            patch.object(monitor, '_sync_workbook_worker', return_value={
+                'drive_file_id': 'drive-xlsx-light', 'modified_time': '2026-12-12T12:00:01Z', 'supabase_ok': True,
+            }),
+            patch.object(monitor, 'run_supabase_sql_sync', return_value=True),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.client.post(plan_json['save_project_url']).status_code, 200)
+            saved = SavedProject.objects.get(pdf_plan_id=plan_obj.pk)
+            with ZipFile(BytesIO(bytes(saved.content))) as archive:
+                self.assertNotIn('plan/source.pdf', archive.namelist())
+                self.assertIn('manifest.json', archive.namelist())
+                self.assertIn('workbooks/w1.xlsx', archive.namelist())
+
+            base = capture_base_state(plan_obj, bytes(saved.content))
+            self.assertEqual(base['source'], hashlib.sha256(source_bytes).hexdigest())
+
+            queue.call_args.args[0]()
+            saved.refresh_from_db()
+            self.assertEqual(saved.cloud_status, 'synced')
+
+            downloaded = self.client.get(reverse('download_saved_project', args=[saved.pk]))
+            self.assertEqual(downloaded.status_code, 200)
+            body = b''.join(downloaded.streaming_content)
+            with ZipFile(BytesIO(body)) as full_zip:
+                self.assertEqual(full_zip.read('plan/source.pdf'), source_bytes)
