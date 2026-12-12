@@ -372,3 +372,110 @@ class XlsAndButtonImportTests(TestCase):
             body = b''.join(downloaded.streaming_content)
             with ZipFile(BytesIO(body)) as full_zip:
                 self.assertEqual(full_zip.read('plan/source.pdf'), source_bytes)
+
+    def test_autosave_single_sheet_upload_skips_source_workbook_and_materializes_batched(self):
+        from . import plan_workbook
+        from .models import ButtonCategory, PdfMarker
+
+        self.client.force_login(self.owner)
+        cat_id = str(ButtonCategory.objects.create(name='Equipo Prueba', maintenance_required=False).pk)
+
+        def make_xlsx(sheets):
+            wb = Workbook()
+            first = wb.active
+            first.title = sheets[0]
+            first['A1'] = 'Motor'
+            first['B1'] = 42
+            for extra in sheets[1:]:
+                ws = wb.create_sheet(extra)
+                ws['A1'] = extra
+            out = BytesIO()
+            wb.save(out)
+            wb.close()
+            return out.getvalue()
+
+        single_bytes = make_xlsx(['FichaMotor'])
+        multi_bytes = make_xlsx(['HojaA', 'HojaB'])
+
+        plan = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        live = self.client.post(plan['auto_save_url'], json.dumps({'auto_save': True}), content_type='application/json').json()['plan']
+
+        placement_1 = json.dumps({'page': 1, 'x': 0.25, 'y': 0.25, 'origin': 'upload', 'category_id': cat_id, 'button_color': '#2563eb'})
+        r1 = self.client.post(live['markers_url'], {'placement': placement_1, 'file': SimpleUploadedFile('m1.xlsx', single_bytes)})
+        self.assertEqual(r1.status_code, 201, r1.content[:300])
+        m1 = PdfMarker.objects.get(pk=r1.json()['marker']['id'])
+        self.assertIsNone(m1.source_workbook_id)
+        self.assertEqual(m1.sheet_name, 'FichaMotor')
+
+        # Second identical 1-sheet button gets an independent sheet (no unintended sharing)
+        placement_2 = json.dumps({'page': 1, 'x': 0.35, 'y': 0.35, 'origin': 'upload', 'category_id': cat_id, 'button_color': '#2563eb'})
+        r2 = self.client.post(live['markers_url'], {'placement': placement_2, 'file': SimpleUploadedFile('m2.xlsx', single_bytes)})
+        self.assertEqual(r2.status_code, 201, r2.content[:300])
+        m2 = PdfMarker.objects.get(pk=r2.json()['marker']['id'])
+        self.assertIsNone(m2.source_workbook_id)
+        self.assertNotEqual(m2.sheet_name, m1.sheet_name)
+
+        # Multi-sheet upload still stages source_workbook so user can switch sheets
+        placement_3 = json.dumps({'page': 1, 'x': 0.45, 'y': 0.45, 'origin': 'upload', 'category_id': cat_id, 'button_color': '#2563eb'})
+        r3 = self.client.post(live['markers_url'], {'placement': placement_3, 'file': SimpleUploadedFile('m3.xlsx', multi_bytes)})
+        self.assertEqual(r3.status_code, 201, r3.content[:300])
+        m3 = PdfMarker.objects.get(pk=r3.json()['marker']['id'])
+        self.assertIsNotNone(m3.source_workbook_id)
+
+        # Manual mode: materializing 2 dirty buttons invokes store() only once (batched)
+        manual = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        for idx, pos in enumerate((0.2, 0.4), start=1):
+            res = self.client.post(manual['markers_url'], {
+                'placement': json.dumps({'page': 1, 'x': pos, 'y': pos, 'origin': 'upload', 'category_id': cat_id, 'button_color': '#2563eb'}),
+                'file': SimpleUploadedFile(f'batch{idx}.xlsx', single_bytes),
+            })
+            self.assertEqual(res.status_code, 201)
+        manual_plan = PdfPlan.objects.get(pk=manual['id'])
+        with patch.object(plan_workbook, 'store', wraps=plan_workbook.store) as store_spy:
+            self.assertTrue(plan_workbook.materialize_button_sources(manual_plan, self.owner))
+            self.assertEqual(store_spy.call_count, 1)
+
+    def test_drive_oauth_token_cache_and_publish_target_excel_id_and_sheet_hash_cache(self):
+        from . import cloud_projects, cloud_save, tenant_runtime
+
+        class FakeResponse:
+            def __init__(self, data):
+                self._raw = json.dumps(data).encode('utf-8')
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        tenant_runtime._ACCESS_TOKEN_CACHE.clear()
+        creds = {'client_id': 'cid', 'client_secret': 'csec', 'refresh_token': 'rtok-' + uuid4().hex}
+        with patch.object(tenant_runtime, 'urlopen', side_effect=[
+            FakeResponse({'access_token': 'tok-1', 'expires_in': 3600}),
+            FakeResponse({'access_token': 'tok-2', 'expires_in': 3600}),
+        ]) as mock_open:
+            first = tenant_runtime._cached_drive_credentials('c1', creds)
+            second = tenant_runtime._cached_drive_credentials('c1', creds)
+            self.assertEqual(first['access_token'], 'tok-1')
+            self.assertEqual(second['access_token'], 'tok-1')
+            self.assertEqual(mock_open.call_count, 1)
+            for key in list(tenant_runtime._ACCESS_TOKEN_CACHE):
+                tenant_runtime._ACCESS_TOKEN_CACHE[key] = ('tok-1', 0)
+            refreshed = tenant_runtime._cached_drive_credentials('c1', creds)
+            self.assertEqual(refreshed['access_token'], 'tok-2')
+            self.assertEqual(mock_open.call_count, 2)
+
+        self.client.force_login(self.owner)
+        plan = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        PdfPlan.objects.filter(pk=plan['id']).update(cloud_origin='pdf-id-1', cloud_workbook_version='known-excel-99:2026-12-12')
+        with patch.object(cloud_projects, 'drive_command', return_value={'ok': True, 'project': {'id': 'pdf-id-1'}}) as dc:
+            cloud_projects.shared_publish_target(plan['id'], 'pdf-id-1', b'pdf')
+            dc.assert_called_once_with('--publish-target', '--drive-id', 'pdf-id-1', '--excel-id', 'known-excel-99')
+
+        cloud_save._SHEET_HASH_CACHE.clear()
+        plan_obj = PdfPlan.objects.get(pk=plan['id'])
+        base1 = cloud_save.capture_base_state(plan_obj)
+        self.assertGreater(len(cloud_save._SHEET_HASH_CACHE), 0)
+        with patch.object(cloud_save.ET, 'canonicalize', side_effect=AssertionError('cache miss on unchanged sheet')):
+            base2 = cloud_save.capture_base_state(plan_obj)
+        self.assertEqual(base1['sheets'], base2['sheets'])

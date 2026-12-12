@@ -264,9 +264,11 @@
         const originalId = plan.original_plan_id || plan.id;
         const statusUrl = `/api/projects/?status=1&${encodeURIComponent(kind)}=${encodeURIComponent(originalId)}`;
         const deadline = Date.now() + 120_000;
-        let uploadedSince = 0;
+        const pollDelays = [150, 150, 200, 250, 400];
+        let uploadedSince = 0, pollIndex = 0;
         while (autoSaveJobId === jobId && Date.now() < deadline) {
-            await new Promise(resolve => setTimeout(resolve, 400));
+            const delayMs = pollDelays[Math.min(pollIndex++, pollDelays.length - 1)];
+            await new Promise(resolve => setTimeout(resolve, delayMs));
             if (autoSaveJobId !== jobId || active?.plan?.auto_save !== true || absolute) return;
             try {
                 const data = await request(statusUrl);

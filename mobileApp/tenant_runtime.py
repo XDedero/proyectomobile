@@ -3,12 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
 import os
 import re
+import sys
 from threading import Lock
 from time import monotonic
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 from django.conf import settings
 from django.db import DatabaseError, close_old_connections, connection, transaction
@@ -19,6 +23,44 @@ schema_override = ContextVar('company_schema_override', default=None)
 _provisioner = ThreadPoolExecutor(max_workers=1, thread_name_prefix='company-provision')
 _provision_lock = Lock()
 _provision_jobs = {}
+_ACCESS_TOKEN_CACHE = {}
+_ACCESS_TOKEN_LOCK = Lock()
+
+
+def _cached_drive_credentials(company_key, credentials):
+    if not credentials or not credentials.get('refresh_token') or not credentials.get('client_id') or not credentials.get('client_secret'):
+        return credentials
+    refresh_hash = hashlib.sha256(credentials['refresh_token'].encode('utf-8')).hexdigest()
+    cache_key = (str(company_key or ''), credentials['client_id'], refresh_hash)
+    now = monotonic()
+    with _ACCESS_TOKEN_LOCK:
+        cached = _ACCESS_TOKEN_CACHE.get(cache_key)
+        if cached and cached[1] - now > 180:
+            return {**credentials, 'access_token': cached[0]}
+    try:
+        body = urlencode({
+            'client_id': credentials['client_id'],
+            'client_secret': credentials['client_secret'],
+            'refresh_token': credentials['refresh_token'],
+            'grant_type': 'refresh_token',
+        }).encode('utf-8')
+        req = Request(
+            'https://oauth2.googleapis.com/token',
+            data=body,
+            headers={'Content-Type': 'application/x-www-form-urlencoded'},
+            method='POST',
+        )
+        with urlopen(req, timeout=10) as response:
+            payload = json.loads(response.read().decode('utf-8'))
+        token = str(payload.get('access_token') or '').strip()
+        expires_in = int(payload.get('expires_in', 3600) or 3600)
+    except Exception:
+        return credentials
+    if not token:
+        return credentials
+    with _ACCESS_TOKEN_LOCK:
+        _ACCESS_TOKEN_CACHE[cache_key] = (token, monotonic() + expires_in)
+    return {**credentials, 'access_token': token}
 
 
 @dataclass(frozen=True)
@@ -34,6 +76,7 @@ def schema_name(company_id):
 
 
 def drive_environment():
+    use_cache = bool(settings.PLANOS_CLOUD_MODE and 'test' not in sys.argv)
     company = workspace.get()
     if company is None:
         if settings.PLANOS_CLOUD_MODE:
@@ -41,9 +84,14 @@ def drive_environment():
             from .models import RELONCAVI_COMPANY_ID
             credentials = registered_credentials(RELONCAVI_COMPANY_ID)
             if credentials is not None:
+                if use_cache:
+                    credentials = _cached_drive_credentials(RELONCAVI_COMPANY_ID, credentials)
                 return {**os.environ, 'PLANOS_COMPANY_DRIVE': json.dumps({'legacy': True, 'credentials': credentials})}
         return None
-    return {**os.environ, 'PLANOS_COMPANY_DRIVE': json.dumps(company.drive)}
+    drive = company.drive
+    if use_cache and isinstance(drive, dict) and drive.get('credentials'):
+        drive = {**drive, 'credentials': _cached_drive_credentials(company.company_id, drive['credentials'])}
+    return {**os.environ, 'PLANOS_COMPANY_DRIVE': json.dumps(drive)}
 
 
 def capture_workspace(callback):

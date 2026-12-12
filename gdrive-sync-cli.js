@@ -52,12 +52,27 @@ async function cloudProjects() {
     return projects;
 }
 
-async function cloudPublishTarget(pdfId) {
+async function cloudPublishTarget(pdfId, knownExcelId = '') {
     if (typeof pdfId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(pdfId)) throw new Error('Identificador de PDF no válido.');
-    const file = await GoogleDriveService.fileMetadata(pdfId);
+    const hasKnownExcel = typeof knownExcelId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(knownExcelId);
+    const [file, knownExcel] = await Promise.all([
+        GoogleDriveService.fileMetadata(pdfId),
+        hasKnownExcel ? GoogleDriveService.fileMetadata(knownExcelId).catch(() => null) : Promise.resolve(null),
+    ]);
     if (!file || file.trashed || !file.parents?.includes(GOOGLE_DRIVE_CONFIG.FOLDERS.PDF) || !/\.pdf$/i.test(file.name)) return null;
     const key = file.appProperties?.associationKey;
     if (!key) throw new Error('El PDF no tiene una asociación válida en Drive.');
+    if (knownExcel && !knownExcel.trashed
+            && knownExcel.parents?.includes(GOOGLE_DRIVE_CONFIG.FOLDERS.EXCEL_CSV)
+            && /\.xlsx$/i.test(knownExcel.name)
+            && knownExcel.appProperties?.associationKey === key) {
+        return {
+            id: file.id, name: file.name, projectKey: key, pdfVersion: file.modifiedTime,
+            excelId: knownExcel.id, excelName: knownExcel.name, date: knownExcel.modifiedTime || file.modifiedTime,
+            pdfRevision: file.version, excelRevision: knownExcel.version,
+            pdfChecksum: file.sha256Checksum, excelChecksum: knownExcel.sha256Checksum,
+        };
+    }
     const [pdfs, books] = await Promise.all([
         GoogleDriveService.listFilesInFolder(GOOGLE_DRIVE_CONFIG.FOLDERS.PDF, key),
         GoogleDriveService.listFilesInFolder(GOOGLE_DRIVE_CONFIG.FOLDERS.EXCEL_CSV, key),
@@ -227,8 +242,17 @@ async function main() {
         return;
     }
 
-    // Validar token antes de operar
-    const tokenInfo = await GoogleDriveAuth.validateToken();
+    let tokenInfo;
+    if ((process.env.PLANOS_COMPANY_DRIVE || args['fast-auth']) && !args['check-token']) {
+        try {
+            await GoogleDriveAuth.getValidToken();
+            tokenInfo = { valid: true, canWrite: true };
+        } catch (err) {
+            tokenInfo = { valid: false, error: err.message };
+        }
+    } else {
+        tokenInfo = await GoogleDriveAuth.validateToken();
+    }
     if (!tokenInfo.valid) {
         console.log(JSON.stringify({
             ok: false,
@@ -239,7 +263,7 @@ async function main() {
     }
 
     if (args['publish-target']) {
-        console.log(JSON.stringify({ ok: true, project: await cloudPublishTarget(args['drive-id']) }));
+        console.log(JSON.stringify({ ok: true, project: await cloudPublishTarget(args['drive-id'], args['excel-id'] || '') }));
         return;
     }
 
@@ -354,8 +378,11 @@ async function main() {
     process.exit(1);
 }
 
-main().catch(err => {
-    console.log(JSON.stringify({ ok: false, error: err.message }));
-    process.exit(1);
-});
+if (require.main === module) {
+    main().catch(err => {
+        console.log(JSON.stringify({ ok: false, error: err.message }));
+        process.exit(1);
+    });
+}
+module.exports = { cloudPublishTarget };
 

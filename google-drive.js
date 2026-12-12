@@ -56,6 +56,9 @@ if (companyDrive) {
     GOOGLE_DRIVE_CONFIG.CLIENT_ID = credentials.client_id;
     GOOGLE_DRIVE_CONFIG.CLIENT_SECRET = credentials.client_secret;
     GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN = credentials.refresh_token;
+    if (credentials.access_token) {
+        GOOGLE_DRIVE_CONFIG.ACCESS_TOKEN = String(credentials.access_token).trim();
+    }
     if (!companyDrive.legacy) {
         GOOGLE_DRIVE_CONFIG.FOLDERS = {PDF: folders.pdf, EXCEL_CSV: folders.excel, ORIGINALS: folders.originals, ROOT: folders.root};
     }
@@ -332,20 +335,36 @@ const GoogleDriveService = {
             }
         };
 
-        const base64Data = await this._toBase64(content);
         const boundary = '-------DriveProjectBoundary' + Date.now();
-        const delimiter = `\r\n--${boundary}\r\n`;
-        const closeDelim = `\r\n--${boundary}--`;
+        const useBinary = typeof Buffer !== 'undefined' && (Buffer.isBuffer(content) || content instanceof Uint8Array);
+        let body;
+        if (useBinary) {
+            const raw = Buffer.isBuffer(content) ? content : Buffer.from(content);
+            const head = Buffer.from(
+                `\r\n--${boundary}\r\n` +
+                'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+                JSON.stringify(metadata) +
+                `\r\n--${boundary}\r\n` +
+                `Content-Type: ${target.mimeType}\r\n\r\n`,
+                'utf8'
+            );
+            const tail = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+            body = Buffer.concat([head, raw, tail]);
+        } else {
+            const base64Data = await this._toBase64(content);
+            const delimiter = `\r\n--${boundary}\r\n`;
+            const closeDelim = `\r\n--${boundary}--`;
 
-        const body =
-            delimiter +
-            'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-            JSON.stringify(metadata) +
-            delimiter +
-            `Content-Type: ${target.mimeType}\r\n` +
-            'Content-Transfer-Encoding: base64\r\n\r\n' +
-            base64Data +
-            closeDelim;
+            body =
+                delimiter +
+                'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+                JSON.stringify(metadata) +
+                delimiter +
+                `Content-Type: ${target.mimeType}\r\n` +
+                'Content-Transfer-Encoding: base64\r\n\r\n' +
+                base64Data +
+                closeDelim;
+        }
 
         const res = await this._fetchWithAuth(`https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=${this.FILE_FIELDS}`, {
             method: 'POST',
@@ -448,20 +467,36 @@ const GoogleDriveService = {
                 action: 'reused', modified_time: file.modifiedTime, drive_version: file.version, sha256_checksum: file.sha256Checksum};
         }
 
-        const base64Data = await this._toBase64(content);
         const boundary = '-------DriveProjectBoundary' + Date.now();
-        const delimiter = `\r\n--${boundary}\r\n`;
-        const closeDelim = `\r\n--${boundary}--`;
+        const useBinary = typeof Buffer !== 'undefined' && (Buffer.isBuffer(content) || content instanceof Uint8Array);
+        let body;
+        if (useBinary) {
+            const raw = Buffer.isBuffer(content) ? content : Buffer.from(content);
+            const head = Buffer.from(
+                `\r\n--${boundary}\r\n` +
+                'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+                JSON.stringify(metadata) +
+                `\r\n--${boundary}\r\n` +
+                `Content-Type: ${target.mimeType}\r\n\r\n`,
+                'utf8'
+            );
+            const tail = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+            body = Buffer.concat([head, raw, tail]);
+        } else {
+            const base64Data = await this._toBase64(content);
+            const delimiter = `\r\n--${boundary}\r\n`;
+            const closeDelim = `\r\n--${boundary}--`;
 
-        const body =
-            delimiter +
-            'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-            JSON.stringify(metadata) +
-            delimiter +
-            `Content-Type: ${target.mimeType}\r\n` +
-            'Content-Transfer-Encoding: base64\r\n\r\n' +
-            base64Data +
-            closeDelim;
+            body =
+                delimiter +
+                'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+                JSON.stringify(metadata) +
+                delimiter +
+                `Content-Type: ${target.mimeType}\r\n` +
+                'Content-Transfer-Encoding: base64\r\n\r\n' +
+                base64Data +
+                closeDelim;
+        }
 
         const path = existing ? `/${encodeURIComponent(existing.id)}` : '';
         const url = `https://www.googleapis.com/upload/drive/v3/files${path}?uploadType=multipart&fields=${this.FILE_FIELDS}`;

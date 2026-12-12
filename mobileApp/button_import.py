@@ -145,7 +145,7 @@ def csv_workbook(upload):
     return output.getvalue()
 
 
-def inspect_button_file(upload, selected=None, *, preview=False, allow_default=False, flatten_formulas=True):
+def inspect_button_file(upload, selected=None, *, preview=False, allow_default=False, flatten_formulas=True, return_sheets=False):
     from .views import validate_excel
 
     suffix = Path(upload.name).suffix.lower()
@@ -170,7 +170,8 @@ def inspect_button_file(upload, selected=None, *, preview=False, allow_default=F
         if not preview:
             if not selected and len(sheets) != 1 and not allow_default:
                 raise ValidationError('Elija la hoja que quiere incorporar al proyecto.')
-            return content, selected or sheets[0]
+            chosen = selected or sheets[0]
+            return (content, chosen, sheets) if return_sheets else (content, chosen)
         selected = selected or sheets[0]
         rows = [
             [str(value)[:120] if value is not None else '' for value in row]

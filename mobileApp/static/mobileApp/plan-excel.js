@@ -4,6 +4,7 @@
     const maintenanceFields = window.buttonMaintenanceForm;
     const { buttonUploadAccept, normalizeButtonUpload } = window.workbookFields;
     let epoch = 0, bookTarget = null, assignment = null, listingTarget = null;
+    let maintenanceAssignmentCache = { userId: null, data: null, at: 0 };
     const active = () => window.projectWorkspace?.active;
     function modal(id, title, body) {
         const element = document.createElement('div');
@@ -273,25 +274,49 @@
         byId('newButtonCategory').replaceChildren(new Option('Elija una categoría', ''));
         updateNewButtonMaintenance();
         message(newButtonModal, '');
-        newButtonModal.controller.show();
-        busy(newButtonModal, true);
-        try {
-            const [data, assignment] = await Promise.all([
-                copySource ? null : load(context).catch(error => {
-                    if (window.relOffline?.projectUnavailable(error)) {
-                        return { button_categories: context.plan.button_categories || [], sheet_options: context.plan.sheet_options || [] };
-                    }
-                    throw error;
-                }),
-                appState.user?.permissions?.can_administer ? request('/api/buttons/maintenance-assignment/').catch(() => null) : null,
-            ]);
-            if (newButton?.context === context) {
-                newButtonAssignment.set(assignment);
-                if (!data) return selection;
-                for (const item of data.button_categories) byId('newButtonCategory').append(maintenanceFields.categoryOption(item));
-                byId('newButtonSheet').replaceChildren(new Option('Elija una hoja', ''), ...data.sheet_options.filter(row => !row.is_listing).map(row => new Option(row.name, row.name)));
-                if (!data.button_categories.length) message(newButtonModal, 'Cree una categoría para añadir botones.', true);
+        const hasCachedPlan = !copySource && Array.isArray(context.plan.button_categories) && context.plan.button_categories.length > 0 && Array.isArray(context.plan.sheet_options);
+        const userId = appState.user?.id || null;
+        const canAdmin = Boolean(appState.user?.permissions?.can_administer);
+        const hasCachedAssign = !canAdmin || (maintenanceAssignmentCache.userId === userId && (Date.now() - maintenanceAssignmentCache.at) < 60_000);
+        let appliedAssign = false;
+        const populateOptions = (data, assignmentData) => {
+            if (assignmentData !== undefined && !appliedAssign) {
+                newButtonAssignment.set(assignmentData);
+                appliedAssign = true;
             }
+            if (!data) return;
+            const prevCategory = byId('newButtonCategory').value;
+            const prevSheet = byId('newButtonSheet').value;
+            byId('newButtonCategory').replaceChildren(new Option('Elija una categoría', ''), ...data.button_categories.map(item => maintenanceFields.categoryOption(item)));
+            byId('newButtonSheet').replaceChildren(new Option('Elija una hoja', ''), ...data.sheet_options.filter(row => !row.is_listing).map(row => new Option(row.name, row.name)));
+            if (prevCategory && [...byId('newButtonCategory').options].some(o => o.value === prevCategory)) byId('newButtonCategory').value = prevCategory;
+            if (prevSheet && [...byId('newButtonSheet').options].some(o => o.value === prevSheet)) byId('newButtonSheet').value = prevSheet;
+            if (!data.button_categories.length) message(newButtonModal, 'Cree una categoría para añadir botones.', true);
+            else if (byId('newPlanButtonTitle').closest('.modal')?.querySelector('.excel-manager-status')?.textContent === 'Cree una categoría para añadir botones.') message(newButtonModal, '');
+        };
+        if (hasCachedPlan) {
+            populateOptions({ button_categories: context.plan.button_categories, sheet_options: context.plan.sheet_options },
+                hasCachedAssign ? (canAdmin ? maintenanceAssignmentCache.data : null) : undefined);
+        } else if (hasCachedAssign) {
+            populateOptions(null, canAdmin ? maintenanceAssignmentCache.data : null);
+        }
+        newButtonModal.controller.show();
+        if (!hasCachedPlan && !copySource) busy(newButtonModal, true);
+        const loadPlanTask = copySource ? Promise.resolve(null) : load(context).catch(error => {
+            if (hasCachedPlan || window.relOffline?.projectUnavailable(error)) {
+                return { button_categories: context.plan.button_categories || [], sheet_options: context.plan.sheet_options || [] };
+            }
+            throw error;
+        });
+        const assignTask = !canAdmin ? Promise.resolve(null)
+            : hasCachedAssign ? Promise.resolve(maintenanceAssignmentCache.data)
+            : request('/api/buttons/maintenance-assignment/').then(res => {
+                maintenanceAssignmentCache = { userId, data: res, at: Date.now() };
+                return res;
+            }).catch(() => null);
+        try {
+            const [data, assignment] = await Promise.all([loadPlanTask, assignTask]);
+            if (newButton?.context === context) populateOptions(data, assignment);
         } catch (error) {
             if (newButton?.context === context) message(newButtonModal, error.message, true);
         } finally {
@@ -815,6 +840,7 @@
         },
         reset() {
             epoch++; bookTarget = assignment = listingTarget = null;
+            maintenanceAssignmentCache = { userId: null, data: null, at: 0 };
             newButton?.resolve(null);
             newButton = null;
             for (const dialog of [bookModal, sheetModal, listingsModal, newButtonModal]) dialog.controller.hide();

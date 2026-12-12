@@ -6,9 +6,11 @@ import logging
 from io import BytesIO
 import os
 from pathlib import Path
+from queue import Empty, LifoQueue
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
 import time
@@ -192,6 +194,31 @@ def supabase_database_url():
     return value
 
 
+_PG_POOL_LOCK = Lock()
+_PG_POOLS = {}
+
+
+def _pg_pool(key):
+    with _PG_POOL_LOCK:
+        pool = _PG_POOLS.get(key)
+        if pool is None:
+            pool = LifoQueue(maxsize=4)
+            _PG_POOLS[key] = pool
+        return pool
+
+
+def _run_postgres_sql(connection, sql):
+    with connection.cursor() as cursor:
+        cursor.execute(sql, prepare=False)
+        rows = []
+        while True:
+            if cursor.description is not None:
+                rows = cursor.fetchall()
+            if not cursor.nextset():
+                break
+    return {'rows': rows}
+
+
 def postgres_query(database_url, sql, *, read_only):
     """Run SQL through PostgreSQL directly and return the CLI-compatible row shape."""
     try:
@@ -207,20 +234,60 @@ def postgres_query(database_url, sql, *, read_only):
         'row_factory': dict_row,
     }
     try:
-        with psycopg.connect(database_url, **connection_options) as connection:
+        if 'test' in sys.argv:
+            with psycopg.connect(database_url, **connection_options) as connection:
+                if read_only:
+                    # Psycopg emits BEGIN READ ONLY for this transaction. A startup
+                    # option or a session SET can fail or leak across pooler clients.
+                    connection.read_only = True
+                return _run_postgres_sql(connection, sql)
+
+        pool = _pg_pool((database_url, bool(read_only)))
+        connection = None
+        while connection is None:
+            try:
+                candidate = pool.get_nowait()
+            except Empty:
+                break
+            if candidate.closed:
+                continue
+            connection = candidate
+            try:
+                result = _run_postgres_sql(connection, sql)
+                if read_only:
+                    connection.rollback()
+                try:
+                    pool.put_nowait(connection)
+                except Exception:
+                    connection.close()
+                return result
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+                connection = None
+
+        connection = psycopg.connect(database_url, **connection_options)
+        keep_connection = False
+        try:
             if read_only:
-                # Psycopg emits BEGIN READ ONLY for this transaction. A startup
-                # option or a session SET can fail or leak across pooler clients.
                 connection.read_only = True
-            with connection.cursor() as cursor:
-                cursor.execute(sql, prepare=False)
-                rows = []
-                while True:
-                    if cursor.description is not None:
-                        rows = cursor.fetchall()
-                    if not cursor.nextset():
-                        break
-        return {'rows': rows}
+            result = _run_postgres_sql(connection, sql)
+            if read_only:
+                connection.rollback()
+            try:
+                pool.put_nowait(connection)
+                keep_connection = True
+            except Exception:
+                pass
+            return result
+        finally:
+            if not keep_connection:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
     except psycopg.Error as exc:
         state = getattr(exc, 'sqlstate', None)
         code = {
@@ -407,14 +474,23 @@ def read_cloud_snapshot(pdf_id):
     return project, source, content, metadata, portable, warning
 
 
-def cloud_project_reference(pdf_id):
+def cloud_project_reference(pdf_id, *, excel_id=''):
     """Look up the pair without transferring file contents."""
-    return drive_command('--publish-target', '--drive-id', pdf_id)['project']
+    args = ['--publish-target', '--drive-id', pdf_id]
+    if excel_id:
+        args.extend(['--excel-id', excel_id])
+    return drive_command(*args)['project']
 
 
 def shared_publish_target(plan_id, pdf_id, source):
     """Resolve the original files; an explicit save replaces their current contents."""
-    project = cloud_project_reference(pdf_id)
+    excel_id = ''
+    if plan_id:
+        version = PdfPlan.objects.filter(pk=plan_id).values_list('cloud_workbook_version', flat=True).first() or ''
+        candidate = version.partition(':')[0]
+        if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', candidate):
+            excel_id = candidate
+    project = cloud_project_reference(pdf_id, excel_id=excel_id)
     if project is None:
         raise CloudUnavailable('El PDF original ya no está disponible en la nube.')
     return project

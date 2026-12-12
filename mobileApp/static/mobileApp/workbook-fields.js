@@ -232,7 +232,7 @@
                 return normalizeUpload(new File([converted], name, {
                     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                     lastModified: file.lastModified,
-                }), { flattenFormulas: true });
+                }), { flattenFormulas: false });
             } catch (error) {
                 if (!(error instanceof TypeError) && !error?.networkFallback) throw error;
             }

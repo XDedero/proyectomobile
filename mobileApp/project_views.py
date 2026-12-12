@@ -1,9 +1,11 @@
 """A common saved-plan library, plan-level motor lists and portable projects."""
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 import csv
 from io import BytesIO, StringIO
 from pathlib import Path
+import sys
 from time import perf_counter
 from uuid import UUID
 
@@ -471,6 +473,9 @@ def save_project(request, kind, plan_id):
     return response
 
 
+_CLEANUP_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix='storage-cleanup')
+
+
 def _cleanup_replaced_content(reference_name):
     from django.core.files.storage import default_storage
     if not reference_name or any(
@@ -482,6 +487,25 @@ def _cleanup_replaced_content(reference_name):
         default_storage.delete(reference_name)
     except OSError:
         pass
+
+
+def _schedule_cleanup_replaced_content(reference_name):
+    if not reference_name:
+        return
+    if not getattr(settings, 'PLANOS_CLOUD_MODE', False) or 'test' in sys.argv:
+        _cleanup_replaced_content(reference_name)
+        return
+    from django.db import close_old_connections
+    from .tenant_runtime import capture_workspace
+
+    def cleanup_task():
+        close_old_connections()
+        try:
+            _cleanup_replaced_content(reference_name)
+        finally:
+            close_old_connections()
+
+    _CLEANUP_EXECUTOR.submit(capture_workspace(cleanup_task))
 
 
 def persist_project(kind, plan, user, *, check_conflict=False, live=False):
@@ -510,7 +534,7 @@ def persist_project(kind, plan, user, *, check_conflict=False, live=False):
         defaults={'name': plan.name, 'content': content, 'saved_by': user},
     )
     if isinstance(previous_ref, str) and previous_ref and previous_ref != saved.__dict__.get('content'):
-        transaction.on_commit(lambda ref=previous_ref: _cleanup_replaced_content(ref))
+        transaction.on_commit(lambda ref=previous_ref: _schedule_cleanup_replaced_content(ref))
     queue_saved_project_sync(kind, plan, content, saved.saved_at,
                              content_reference=saved.__dict__['content'])
     return saved, layout_changed

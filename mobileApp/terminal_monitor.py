@@ -65,11 +65,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_FILE = os.path.join(BASE_DIR, 'debug_app.log')
 GDRIVE_CLI = os.path.join(BASE_DIR, 'gdrive-sync-cli.js')
 
-# Cola secuencial para garantizar que las subidas a Google Drive y consultas SQL
-# a Supabase se ejecuten en orden cronológico estricto sin condiciones de carrera.
-_SYNC_QUEUE = queue.Queue()
-_WORKER_STARTED = False
-_WORKER_LOCK = threading.Lock()
+_SYNC_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix='cloud-sync')
 
 
 def is_monitor_enabled():
@@ -93,34 +89,26 @@ def _log_line(msg):
 
 
 def _ensure_worker():
-    global _WORKER_STARTED
-    with _WORKER_LOCK:
-        if _WORKER_STARTED:
-            return
-        _WORKER_STARTED = True
-
-        def _worker_loop():
-            while True:
-                task = _SYNC_QUEUE.get()
-                try:
-                    close_old_connections()
-                    task()
-                except Exception as exc:
-                    _log_line(f"  ↳ [SYNC INFO] Error en tarea en segundo plano: {exc}")
-                finally:
-                    close_old_connections()
-                    _SYNC_QUEUE.task_done()
-
-        t = threading.Thread(target=_worker_loop, daemon=True)
-        t.start()
+    pass
 
 
 def enqueue_sync_task(fn):
     if not is_monitor_enabled():
         return
-    _ensure_worker()
     from .tenant_runtime import capture_workspace
-    _SYNC_QUEUE.put(capture_workspace(fn))
+
+    wrapped = capture_workspace(fn)
+
+    def runner():
+        close_old_connections()
+        try:
+            wrapped()
+        except Exception as exc:
+            _log_line(f"  ↳ [SYNC INFO] Error en tarea en segundo plano: {exc}")
+        finally:
+            close_old_connections()
+
+    _SYNC_EXECUTOR.submit(runner)
 
 
 def print_live_event(tag, title, lines):
@@ -578,7 +566,7 @@ def _sync_marker_snapshot(pdf_id, manifest, sql_only=False):
     payload = json.dumps(manifest.get('markers', [])).replace("'", "''")
     pdf_id = pdf_id.replace("'", "''")
     sql = f"""
-    LOCK TABLE public.pdf_markers IN SHARE ROW EXCLUSIVE MODE;
+    SELECT 1 FROM public.pdf_plans WHERE drive_file_id = '{pdf_id}' FOR UPDATE;
     SELECT setval(pg_get_serial_sequence('{cloud_schema()}.pdf_markers', 'id'),
         GREATEST(COALESCE((SELECT max(id) FROM public.pdf_markers), 0) + 1, 1), false);
     INSERT INTO public.button_categories(id, name)
@@ -672,22 +660,35 @@ def _verify_saved_registration(kind, manifest, source, content, pdf_id, excel_id
         return False
 
 
+_PLAN_LOCKS = {}
+_PLAN_LOCKS_GUARD = threading.Lock()
+
+
 @contextmanager
 def publication_lock(saved_pk):
-    """Serialize Drive writes across Django processes sharing a company schema."""
+    """Serialize Drive writes per project across threads and Django processes."""
     from django.db import connection
+    from .tenant_runtime import workspace
 
-    if connection.vendor != 'postgresql':
-        yield
-        return
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT hashtextextended(current_schema() || ':plan:' || %s, 0)", [str(saved_pk)])
-        key = cursor.fetchone()[0]
-        cursor.execute('SELECT pg_advisory_lock(%s)', [key])
-        try:
+    company = workspace.get()
+    lock_key = (company.company_id if company else None, saved_pk)
+    with _PLAN_LOCKS_GUARD:
+        if len(_PLAN_LOCKS) > 512:
+            for stale_key in [k for k, v in _PLAN_LOCKS.items() if not v.locked()]:
+                _PLAN_LOCKS.pop(stale_key, None)
+        thread_lock = _PLAN_LOCKS.setdefault(lock_key, threading.Lock())
+    with thread_lock:
+        if connection.vendor != 'postgresql':
             yield
-        finally:
-            cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
+            return
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT hashtextextended(current_schema() || ':plan:' || %s, 0)", [str(saved_pk)])
+            key = cursor.fetchone()[0]
+            cursor.execute('SELECT pg_advisory_lock(%s)', [key])
+            try:
+                yield
+            finally:
+                cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
 
 
 def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference=None):

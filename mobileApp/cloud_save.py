@@ -1,8 +1,10 @@
 """Track the last shared state and merge saves that only add new button sheets."""
+from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 from io import BytesIO
 import json
+from threading import Lock
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -18,6 +20,11 @@ def _digest(value):
     return hashlib.sha256(value).hexdigest()
 
 
+_SHEET_HASH_CACHE = OrderedDict()
+_SHEET_HASH_LOCK = Lock()
+_MAX_SHEET_HASH_CACHE = 512
+
+
 def _sheet_hashes(content, rows):
     """Ignore automatic tab renames, ZIP timestamps and unused appended styles."""
     from .workbook_service import _sheet_paths
@@ -27,9 +34,14 @@ def _sheet_hashes(content, rows):
     parts = package(normalized)
     with ZipFile(BytesIO(normalized)) as archive:
         paths = _sheet_paths(archive)
-    styles = ET.fromstring(parts['xl/styles.xml'])
-    format_nodes = styles.find('{' + S + '}numFmts')
-    formats = {item.get('numFmtId'): item for item in (format_nodes if format_nodes is not None else [])}
+    styles = None
+    formats = None
+    styles_digest = _digest(parts['xl/styles.xml'])
+    theme_bytes = parts.get('xl/theme/theme1.xml', b'')
+    theme_digest = _digest(theme_bytes)
+    strings_bytes = parts.get('xl/sharedStrings.xml', b'')
+    strings_digest = _digest(strings_bytes)
+    strings = None
 
     def serialized(node):
         return ET.canonicalize(ET.tostring(node, encoding='unicode')).encode()
@@ -54,8 +66,21 @@ def _sheet_hashes(content, rows):
     result = {}
     for row in rows:
         path = paths[aliases[row.name]]
+        cache_key = None
+        if relpath(path) not in parts:
+            cache_key = (_digest(parts[path]), styles_digest, theme_digest, strings_digest)
+            with _SHEET_HASH_LOCK:
+                cached = _SHEET_HASH_CACHE.get(cache_key)
+                if cached is not None:
+                    _SHEET_HASH_CACHE.move_to_end(cache_key)
+                    result[str(row.pk)] = cached
+                    continue
+        if styles is None:
+            styles = ET.fromstring(parts['xl/styles.xml'])
+            format_nodes = styles.find('{' + S + '}numFmts')
+            formats = {item.get('numFmtId'): item for item in (format_nodes if format_nodes is not None else [])}
         root = ET.fromstring(parts[path])
-        value = graph(path, set()) + parts.get('xl/theme/theme1.xml', b'')
+        value = graph(path, set()) + theme_bytes
         indices = {int(node.get('s', node.get('style', '0'))) for node in root.iter() if node.tag.split('}')[-1] in ('c', 'row', 'col')}
         for index in sorted(indices):
             xf = styles.find('{' + S + '}cellXfs')[index]
@@ -68,11 +93,18 @@ def _sheet_hashes(content, rows):
         for node in root.iter():
             if node.get('dxfId') is not None:
                 value += serialized(styles.find('{' + S + '}dxfs')[int(node.get('dxfId'))])
-        if 'xl/sharedStrings.xml' in parts:
-            strings = ET.fromstring(parts['xl/sharedStrings.xml'])
+        if strings_bytes:
+            if strings is None:
+                strings = ET.fromstring(strings_bytes)
             for cell in root.findall('.//{' + S + '}c[@t="s"]'):
                 value += serialized(strings[int(cell.find('{' + S + '}v').text)])
-        result[str(row.pk)] = _digest(value)
+        digest_value = _digest(value)
+        result[str(row.pk)] = digest_value
+        if cache_key is not None:
+            with _SHEET_HASH_LOCK:
+                _SHEET_HASH_CACHE[cache_key] = digest_value
+                if len(_SHEET_HASH_CACHE) > _MAX_SHEET_HASH_CACHE:
+                    _SHEET_HASH_CACHE.popitem(last=False)
     return result
 
 
