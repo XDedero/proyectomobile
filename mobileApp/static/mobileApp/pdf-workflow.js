@@ -389,6 +389,13 @@
                     ? await tracker(target, {
                         label: options?.file ? 'Subiendo botón con Excel a la nube…' : 'Subiendo botón a la nube…',
                         doneLabel: options?.file ? 'Botón con Excel subido a la nube' : 'Botón subido a la nube',
+                        anchor: (created) => {
+                            const viewport = byId('pdfViewport');
+                            const id = created?.marker?.id;
+                            return (id && viewport.querySelector(`.pdf-plan-marker[data-pdf-marker-id="${id}"]`))
+                                || viewport.querySelector('.plan-pin-pending')
+                                || (window.projectWorkspace?.full ? byId('fullscreenAddMarker') : byId('btnPdfAddMarker'));
+                        },
                     }, runCreate)
                     : await runCreate());
             } catch (error) {
@@ -665,7 +672,11 @@
             const prepared = await window.workbookFields.normalizeButtonUpload(file);
             const tracker = window.projectWorkspace?.trackAutoSaveUpload;
             return tracker
-                ? tracker(plan, { label: 'Subiendo Excel del botón a la nube…', doneLabel: 'Excel del botón subido a la nube' }, () => upload(marker.assign_url, prepared))
+                ? tracker(plan, {
+                    label: 'Subiendo Excel del botón a la nube…',
+                    doneLabel: 'Excel del botón subido a la nube',
+                    anchor: () => byId('pdfViewport').querySelector(`.pdf-plan-marker[data-pdf-marker-id="${marker.id}"]`) || byId('btnPdfAssignDevice'),
+                }, () => upload(marker.assign_url, prepared))
                 : upload(marker.assign_url, prepared);
         }, 'Ficha asignada. Se incluye al guardar el plano.', true);
     });

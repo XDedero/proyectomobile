@@ -96,9 +96,26 @@ def check(url, directory):
         assert created_manual.value.ok
         expect(page.locator('#autoSaveUploadBar')).to_be_hidden()
 
-        # 3. Enable auto_save -> adding button with Excel and saving sector MUST show #autoSaveUploadBar with timer and auto-hide
+        # 3. Enable auto_save -> adding button with Excel and saving sector MUST show #autoSaveUploadBar BELOW the button with timer and auto-hide
         page.locator('#pdfAutoSaveToggle').check()
         page.wait_for_function('projectWorkspace.active.plan.auto_save === true && !projectWorkspace.active.plan.is_draft')
+
+        def assert_bar_below_marker(marker_id):
+            marker_loc = page.locator(f'#pdfViewport .pdf-plan-marker[data-pdf-marker-id="{marker_id}"]')
+            expect(marker_loc).to_be_visible()
+            bar = page.locator('#autoSaveUploadBar')
+            expect(bar).to_be_visible()
+            page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+            marker_box = marker_loc.bounding_box()
+            bar_box = bar.bounding_box()
+            assert marker_box and bar_box, (marker_box, bar_box)
+            assert bar.get_attribute('data-placement') == 'below', bar.get_attribute('data-placement')
+            assert bar_box['y'] >= marker_box['y'] + marker_box['height'] - 1, (marker_box, bar_box)
+            viewport_size = page.viewport_size
+            assert 0 <= bar_box['x'] and bar_box['x'] + bar_box['width'] <= viewport_size['width'], bar_box
+            expect(bar).to_have_attribute('data-state', 'done', timeout=15000)
+            expect(bar.locator('.autosave-upload-timer')).to_contain_text('s')
+            expect(bar).to_be_hidden(timeout=6000)
 
         page.locator('#btnPdfAddMarker').click()
         page.locator('#newButtonCategory').select_option(label='Motores')
@@ -107,25 +124,42 @@ def check(url, directory):
         page.locator('#btnConfirmNewButton').click()
         page.wait_for_function('projectWorkspace.active.viewer.placing')
         with page.expect_response('**/markers/') as created_live:
-            page.mouse.click(box['x'] + box['width'] * .6, box['y'] + box['height'] * .4)
+            page.mouse.click(box['x'] + box['width'] * .55, box['y'] + box['height'] * .35)
         assert created_live.value.ok
-        bar = page.locator('#autoSaveUploadBar')
-        expect(bar).to_be_visible()
-        expect(bar).to_have_attribute('data-state', 'done', timeout=15000)
-        expect(bar.locator('.autosave-upload-timer')).to_contain_text('s')
-        expect(bar).to_be_hidden(timeout=8000)
+        live_marker_id = created_live.value.json()['marker']['id']
+        assert_bar_below_marker(live_marker_id)
 
-        # Create sector in auto_save mode -> #autoSaveUploadBar appears and completes
+        # 4. Also verify in mobile viewport + fullscreen mode below the placed button
+        page.set_viewport_size({'width': 390, 'height': 844})
+        page.locator('#btnPdfFullscreen').click()
+        page.wait_for_function('projectWorkspace.full === true')
+        page.locator('#fullscreenAddMarker').click()
+        page.locator('#newButtonCategory').select_option(label='Motores')
+        page.locator('#newButtonOrigin').select_option('upload')
+        page.locator('#newButtonFile').set_input_files(xlsx_path)
+        page.locator('#btnConfirmNewButton').click()
+        page.wait_for_function('projectWorkspace.active.viewer.placing')
+        full_box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
+        with page.expect_response('**/markers/') as created_full:
+            page.mouse.click(full_box['x'] + full_box['width'] * .5, full_box['y'] + full_box['height'] * .35)
+        assert created_full.value.ok
+        full_marker_id = created_full.value.json()['marker']['id']
+        assert_bar_below_marker(full_marker_id)
+        page.locator('#btnExitPlanFullscreen').click()
+        page.set_viewport_size({'width': 1360, 'height': 900})
+
+        # 5. Create sector in auto_save mode -> #autoSaveUploadBar appears and disappears when done
+        bar = page.locator('#autoSaveUploadBar')
         page.locator('#btnPdfCreateSector').click()
         page.locator('#sectorName').fill('Zona Bombas')
         page.locator('#sectorShape').select_option('rectangle')
         page.locator('#btnStartSectorDrawing').click()
         expect(bar).to_be_visible()
         expect(bar).to_have_attribute('data-state', 'done', timeout=15000)
-        expect(bar).to_be_hidden(timeout=8000)
+        expect(bar).to_be_hidden(timeout=6000)
 
         assert not errors, errors
-        print('PASS: signal meter levels (3,2,1,0) and auto-save-only timed upload bar')
+        print('PASS: signal meter levels (3,2,1,0) and auto-save upload bar below button in normal/fullscreen/mobile')
 
 
 if __name__ == '__main__':

@@ -352,7 +352,8 @@
                 try {
                     const tracker=window.projectWorkspace?.trackAutoSaveUpload;
                     const run=()=>request(context,{action:'delete',id:sector.id,previous:sector});
-                    if(await (tracker ? tracker(context.plan,{label:'Actualizando sectores en la nube…',doneLabel:'Sectores actualizados en la nube'},run) : run())) {
+                    const sectorAnchor=()=>remove.isConnected&&remove.getBoundingClientRect().width>0?remove:(window.projectWorkspace?.full?byId('fullscreenSectors'):byId(context.kind==='pdf'?'btnPdfSectors':'btnCadSectors'));
+                    if(await (tracker ? tracker(context.plan,{label:'Actualizando sectores en la nube…',doneLabel:'Sectores actualizados en la nube',anchor:sectorAnchor},run) : run())) {
                         window.projectWorkspace.dirty();byId('btnSectorBack').click();
                     }
                 } catch(error){status(list,error.message);}
@@ -442,7 +443,8 @@
         try {
             const tracker=window.projectWorkspace?.trackAutoSaveUpload;
             const run=()=>request(draft.context,{action:'save',sector,previous:draft.previous});
-            if(await (tracker ? tracker(draft.context.plan,{label:'Subiendo sector a la nube…',doneLabel:'Sector subido a la nube'},run) : run())) {
+            const sectorAnchor=()=>{const saveBtn=byId('btnSectorSave');if(saveBtn&&!dock.hidden&&saveBtn.getBoundingClientRect().width>0)return saveBtn;return window.projectWorkspace?.full?byId('fullscreenSectors'):byId(draft.context.kind==='pdf'?'btnPdfSectors':'btnCadSectors');};
+            if(await (tracker ? tracker(draft.context.plan,{label:'Subiendo sector a la nube…',doneLabel:'Sector subido a la nube',anchor:sectorAnchor},run) : run())) {
                 window.projectWorkspace.dirty();
                 if (finish) stopEditing();
                 else if (editing === draft) draft.previous = clone(sector);

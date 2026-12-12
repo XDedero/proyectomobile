@@ -249,6 +249,9 @@
                 ? await tracker(appState.currentPlan, {
                     label: 'Subiendo Excel del botón a la nube…',
                     doneLabel: 'Excel del botón subido a la nube',
+                    anchor: () => document.querySelector(`#dxfViewport [data-motor-id="${assignment.motorId}"] .motor-pin`)
+                        || document.querySelector(`#dxfViewport [data-motor-id="${assignment.motorId}"]`)
+                        || document.getElementById('btnAssignExcel'),
                 }, () => request(assignment.url, file))
                 : await request(assignment.url, file);
             if (currentRevision !== revision || appState.currentPlan?.id !== assignment.planId) return;
@@ -367,6 +370,14 @@
                 ? await tracker(plan, {
                     label: options?.file ? 'Subiendo botón con Excel a la nube…' : 'Subiendo botón a la nube…',
                     doneLabel: options?.file ? 'Botón con Excel subido a la nube' : 'Botón subido a la nube',
+                    anchor: (created) => {
+                        const id = created?.motor?.id;
+                        return (id && (document.querySelector(`#dxfViewport [data-motor-id="${id}"] .motor-pin`)
+                            || document.querySelector(`#dxfViewport [data-motor-id="${id}"]`)))
+                            || document.querySelector('#dxfViewport .plan-pin-pending .motor-pin')
+                            || document.querySelector('#dxfViewport .plan-pin-pending')
+                            || (window.projectWorkspace?.full ? document.getElementById('fullscreenAddMarker') : document.getElementById('btnAddCadMarker'));
+                    },
                 }, runCreate)
                 : await runCreate();
             if (!isCurrent()) return;

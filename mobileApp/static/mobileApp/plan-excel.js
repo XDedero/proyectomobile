@@ -440,6 +440,14 @@
                 ? tracker(context.plan, {
                     label: file ? 'Subiendo Excel del botón a la nube…' : 'Actualizando ficha del botón en la nube…',
                     doneLabel: file ? 'Excel del botón subido a la nube' : 'Ficha del botón subida a la nube',
+                    anchor: () => {
+                        const markerId = context.marker?.id;
+                        const pin = context.kind === 'pdf'
+                            ? (markerId && document.querySelector(`#pdfViewport .pdf-plan-marker[data-pdf-marker-id="${markerId}"]`))
+                            : (markerId && (document.querySelector(`#dxfViewport [data-motor-id="${markerId}"] .motor-pin`)
+                                || document.querySelector(`#dxfViewport [data-motor-id="${markerId}"]`)));
+                        return pin || document.getElementById(context.kind === 'pdf' ? 'btnPdfAssignExcel' : 'btnAssignExcel');
+                    },
                 }, () => request(context.marker.assign_url, values, file))
                 : request(context.marker.assign_url, values, file));
             const plan = await request(context.plan.detail_url);

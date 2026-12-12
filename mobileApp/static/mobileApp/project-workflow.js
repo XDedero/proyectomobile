@@ -151,7 +151,8 @@
     autoSaveBar.hidden = true;
     autoSaveBar.setAttribute('role', 'status');
     autoSaveBar.setAttribute('aria-live', 'polite');
-    autoSaveBar.innerHTML = `<div class="autosave-upload-head"><span class="autosave-upload-label"></span><span class="autosave-upload-timer">0,0 s</span></div>
+    autoSaveBar.innerHTML = `<span class="autosave-upload-caret" aria-hidden="true"></span>
+        <div class="autosave-upload-head"><span class="autosave-upload-label"></span><span class="autosave-upload-timer">0,0 s</span></div>
         <progress class="autosave-upload-progress" max="100" value="15"></progress>
         <small class="autosave-upload-detail"></small>`;
     document.body.append(autoSaveBar);
@@ -159,17 +160,104 @@
     const autoSaveTimerEl = autoSaveBar.querySelector('.autosave-upload-timer');
     const autoSaveProgressEl = autoSaveBar.querySelector('.autosave-upload-progress');
     const autoSaveDetailEl = autoSaveBar.querySelector('.autosave-upload-detail');
-    let autoSaveJobId = 0, autoSaveTickTimer = null, autoSaveHideTimer = null;
+    let autoSaveJobId = 0, autoSaveTickTimer = null, autoSaveHideTimer = null, autoSavePositionRaf = 0;
+    let autoSaveAnchorSpec = null, autoSaveLastResult = null;
     const formatElapsed = (ms) => `${(Math.max(0, ms) / 1000).toFixed(1).replace('.', ',')} s`;
     function clearAutoSaveTimers() {
         clearInterval(autoSaveTickTimer); autoSaveTickTimer = null;
         clearTimeout(autoSaveHideTimer); autoSaveHideTimer = null;
     }
+    function stopAutoSavePositionLoop() {
+        cancelAnimationFrame(autoSavePositionRaf);
+        autoSavePositionRaf = 0;
+    }
+    function isUsableAnchor(node) {
+        if (!node || !node.isConnected) return false;
+        const rect = node.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const container = node.closest('#pdfViewport, #dxfViewport');
+        if (container) {
+            const box = container.getBoundingClientRect();
+            if (rect.bottom < box.top || rect.top > box.bottom || rect.right < box.left || rect.left > box.right) return false;
+        }
+        return rect.bottom >= 0 && rect.top <= window.innerHeight && rect.right >= 0 && rect.left <= window.innerWidth;
+    }
+    function resolveAnchorCandidate(spec) {
+        const value = typeof spec === 'function' ? spec(autoSaveLastResult) : spec;
+        const el = typeof value === 'string' ? document.querySelector(value) : value;
+        return isUsableAnchor(el) ? el : null;
+    }
+    function resolveAutoSaveAnchor() {
+        const custom = resolveAnchorCandidate(autoSaveAnchorSpec);
+        if (custom) return custom;
+        const viewportPin = active?.viewport?.querySelector('.plan-pin-pending .motor-pin, .plan-pin-pending, .pdf-plan-marker.selected, .motor-target.selected .motor-pin, .motor-target.selected');
+        if (isUsableAnchor(viewportPin)) return viewportPin;
+        const fallbackBtn = full ? byId('fullscreenAddMarker') : byId(active?.kind === 'pdf' ? 'btnPdfAddMarker' : 'btnAddCadMarker');
+        return isUsableAnchor(fallbackBtn) ? fallbackBtn : null;
+    }
+    function positionAutoSaveBar() {
+        if (autoSaveBar.hidden) return;
+        const vw = window.innerWidth || document.documentElement.clientWidth;
+        const vh = window.innerHeight || document.documentElement.clientHeight;
+        const barRect = autoSaveBar.getBoundingClientRect();
+        const pad = 6, gap = 6;
+        const anchor = resolveAutoSaveAnchor();
+        if (!anchor) {
+            autoSaveBar.dataset.placement = 'floating';
+            autoSaveBar.style.left = `${Math.round(Math.max(pad, (vw - barRect.width) / 2))}px`;
+            autoSaveBar.style.top = `${Math.round(Math.max(pad, Math.min(vh - barRect.height - pad, full ? 64 : vh * 0.16)))}px`;
+            return;
+        }
+        const rect = anchor.getBoundingClientRect();
+        const centerX = rect.left + rect.width / 2;
+        const left = Math.round(Math.max(pad, Math.min(vw - barRect.width - pad, centerX - barRect.width / 2)));
+        const caretX = Math.round(Math.max(16, Math.min(barRect.width - 16, centerX - left)));
+        const belowTop = Math.round(rect.bottom + gap);
+        const aboveTop = Math.round(rect.top - gap - barRect.height);
+        let placement = 'below', top = belowTop;
+        if (belowTop + barRect.height > vh - pad) {
+            if (aboveTop >= pad) {
+                placement = 'above';
+                top = aboveTop;
+            } else {
+                top = Math.round(Math.max(pad, vh - barRect.height - pad));
+            }
+        }
+        autoSaveBar.dataset.placement = placement;
+        autoSaveBar.style.left = `${left}px`;
+        autoSaveBar.style.top = `${top}px`;
+        autoSaveBar.style.setProperty('--caret-x', `${caretX}px`);
+    }
+    function startAutoSavePositionLoop() {
+        stopAutoSavePositionLoop();
+        const step = () => {
+            if (autoSaveBar.hidden) { autoSavePositionRaf = 0; return; }
+            positionAutoSaveBar();
+            autoSavePositionRaf = requestAnimationFrame(step);
+        };
+        autoSavePositionRaf = requestAnimationFrame(step);
+    }
     function hideAutoSaveBar() {
         autoSaveJobId++;
         clearAutoSaveTimers();
+        stopAutoSavePositionLoop();
+        autoSaveAnchorSpec = null;
+        autoSaveLastResult = null;
         autoSaveBar.hidden = true;
         delete autoSaveBar.dataset.state;
+        delete autoSaveBar.dataset.placement;
+    }
+    function finishAutoSaveBar(jobId, state, { label, detail, progress = 100, elapsedMs, hideAfterMs = 2600 }) {
+        if (autoSaveJobId !== jobId) return;
+        clearAutoSaveTimers();
+        const elapsed = formatElapsed(elapsedMs);
+        autoSaveBar.dataset.state = state;
+        autoSaveTimerEl.textContent = elapsed;
+        autoSaveProgressEl.value = progress;
+        if (label) autoSaveLabel.textContent = label;
+        autoSaveDetailEl.textContent = detail ?? `${label} en ${elapsed}`;
+        positionAutoSaveBar();
+        autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, hideAfterMs);
     }
     async function awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel) {
         const kind = plan.kind;
@@ -185,27 +273,18 @@
                 if (autoSaveJobId !== jobId) return;
                 const saved = (data.plans || []).find(item => item.kind === kind && item.plan_id === originalId);
                 if (!saved) {
-                    if (!targetRevision && performance.now() - startedAt > 1200) {
-                        clearAutoSaveTimers();
-                        const elapsed = formatElapsed(performance.now() - startedAt);
-                        autoSaveBar.dataset.state = 'done';
-                        autoSaveTimerEl.textContent = elapsed;
-                        autoSaveProgressEl.value = 100;
-                        autoSaveLabel.textContent = doneLabel;
-                        autoSaveDetailEl.textContent = `${doneLabel} en ${elapsed}`;
-                        autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 4000);
+                    if ((!targetRevision && performance.now() - startedAt > 1200) || (performance.now() - startedAt > 3000)) {
+                        finishAutoSaveBar(jobId, 'done', { label: doneLabel, elapsedMs: performance.now() - startedAt });
                         return;
                     }
                     continue;
                 }
                 if (saved.cloud_status === 'error') {
-                    clearAutoSaveTimers();
-                    const elapsed = formatElapsed(performance.now() - startedAt);
-                    autoSaveBar.dataset.state = 'error';
-                    autoSaveTimerEl.textContent = elapsed;
-                    autoSaveProgressEl.value = 100;
-                    autoSaveDetailEl.textContent = saved.cloud_error || 'Error al subir a la nube.';
-                    autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 6000);
+                    finishAutoSaveBar(jobId, 'error', {
+                        detail: saved.cloud_error || 'Error al subir a la nube.',
+                        elapsedMs: performance.now() - startedAt,
+                        hideAfterMs: 5000,
+                    });
                     return;
                 }
                 const archived = Number(saved.live_archived_revision || 0);
@@ -225,31 +304,27 @@
                     autoSaveDetailEl.textContent = 'Confirmando registro en la nube…';
                     if (Date.now() - uploadedSince < 8000) continue;
                 }
-                clearAutoSaveTimers();
-                const elapsed = formatElapsed(performance.now() - startedAt);
-                autoSaveBar.dataset.state = 'done';
-                autoSaveTimerEl.textContent = elapsed;
-                autoSaveProgressEl.value = 100;
-                autoSaveLabel.textContent = doneLabel;
-                autoSaveDetailEl.textContent = `${doneLabel} en ${elapsed}`;
-                autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 4000);
+                finishAutoSaveBar(jobId, 'done', { label: doneLabel, elapsedMs: performance.now() - startedAt });
                 return;
             } catch (_) {
                 if (window.relOffline?.offline) {
-                    clearAutoSaveTimers();
-                    autoSaveBar.dataset.state = 'offline';
-                    autoSaveDetailEl.textContent = 'Sin conexión · Pendiente de subir a la nube';
-                    autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 4000);
+                    finishAutoSaveBar(jobId, 'offline', {
+                        detail: 'Sin conexión · Pendiente de subir a la nube',
+                        elapsedMs: performance.now() - startedAt,
+                        hideAfterMs: 4000,
+                    });
                     return;
                 }
             }
         }
         if (autoSaveJobId === jobId) hideAutoSaveBar();
     }
-    async function trackAutoSaveUpload(plan, { label = 'Subiendo cambios a la nube…', doneLabel = 'Subido a la nube' } = {}, task) {
+    async function trackAutoSaveUpload(plan, { label = 'Subiendo cambios a la nube…', doneLabel = 'Subido a la nube', anchor = null } = {}, task) {
         if (!plan || plan.auto_save !== true) return await task();
         const jobId = ++autoSaveJobId;
         clearAutoSaveTimers();
+        autoSaveAnchorSpec = anchor;
+        autoSaveLastResult = null;
         const startedAt = performance.now();
         let targetRevision = 0, wasOffline = false;
         const onLiveResponse = (event) => {
@@ -264,20 +339,23 @@
             autoSaveTimerEl.textContent = '0,0 s';
             autoSaveProgressEl.value = 15;
             autoSaveDetailEl.textContent = 'Enviando cambios…';
+            positionAutoSaveBar();
+            startAutoSavePositionLoop();
             autoSaveTickTimer = setInterval(() => {
                 if (autoSaveJobId === jobId) autoSaveTimerEl.textContent = formatElapsed(performance.now() - startedAt);
             }, 100);
         }
         try {
             const result = await task();
+            autoSaveLastResult = result;
             if (autoSaveJobId !== jobId) return result;
+            positionAutoSaveBar();
             if (wasOffline || window.relOffline?.offline) {
-                clearAutoSaveTimers();
-                autoSaveBar.dataset.state = 'offline';
-                autoSaveTimerEl.textContent = formatElapsed(performance.now() - startedAt);
-                autoSaveProgressEl.value = 100;
-                autoSaveDetailEl.textContent = 'Sin conexión · Pendiente de subir a la nube';
-                autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 4000);
+                finishAutoSaveBar(jobId, 'offline', {
+                    detail: 'Sin conexión · Pendiente de subir a la nube',
+                    elapsedMs: performance.now() - startedAt,
+                    hideAfterMs: 4000,
+                });
                 return result;
             }
             autoSaveProgressEl.value = 30;
@@ -285,15 +363,11 @@
             awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel);
             return result;
         } catch (error) {
-            if (autoSaveJobId === jobId) {
-                clearAutoSaveTimers();
-                const elapsed = formatElapsed(performance.now() - startedAt);
-                autoSaveBar.dataset.state = 'error';
-                autoSaveTimerEl.textContent = elapsed;
-                autoSaveProgressEl.value = 100;
-                autoSaveDetailEl.textContent = error?.message || 'Error al guardar.';
-                autoSaveHideTimer = setTimeout(() => { if (autoSaveJobId === jobId) hideAutoSaveBar(); }, 6000);
-            }
+            finishAutoSaveBar(jobId, 'error', {
+                detail: error?.message || 'Error al guardar.',
+                elapsedMs: performance.now() - startedAt,
+                hideAfterMs: 5500,
+            });
             throw error;
         } finally {
             window.removeEventListener('live-operation-response', onLiveResponse);
