@@ -165,18 +165,71 @@ def check(url, directory):
         page.locator('#btnExitPlanFullscreen').click()
         page.set_viewport_size({'width': 1360, 'height': 900})
 
-        # 5. Create sector in auto_save mode -> #autoSaveUploadBar appears and disappears when done
+        # 5. Create sector in auto_save mode -> #autoSaveUploadBar MUST stay hidden until clicking #btnSectorSave
         bar = page.locator('#autoSaveUploadBar')
         page.locator('#btnPdfCreateSector').click()
         page.locator('#sectorName').fill('Zona Bombas')
         page.locator('#sectorShape').select_option('rectangle')
         page.locator('#btnStartSectorDrawing').click()
+        expect(page.locator('#btnSectorSave')).to_be_visible()
+        expect(bar).to_be_hidden()
+        page.locator('#sectorEditShape').select_option('circle')
+        page.evaluate("""() => {
+            const c = document.getElementById('sectorEditColor');
+            c.value = '#3b82f6';
+            c.dispatchEvent(new Event('change', { bubbles: true }));
+        }""")
+        page.wait_for_timeout(150)
+        expect(bar).to_be_hidden()
+        page.locator('#btnSectorSave').click()
         expect(bar).to_be_visible()
         expect(bar).to_have_attribute('data-state', 'done', timeout=15000)
         expect(bar).to_be_hidden(timeout=6000)
 
+        # 6. Move button mode: drag marker, stay in move mode, then double-click outside to exit (normal & fullscreen)
+        page.locator('#pdfViewport').scroll_into_view_if_needed()
+        page.locator('#btnPdfMoveMarker').click()
+        page.wait_for_function('projectWorkspace.active.viewer.moving === true')
+        expect(page.locator('#btnPdfMoveMarker')).to_have_attribute('aria-pressed', 'true')
+        marker_loc = page.locator(f'#pdfViewport .pdf-plan-marker[data-pdf-marker-id="{live_marker_id}"]')
+        m_box = marker_loc.bounding_box()
+        page.mouse.move(m_box['x'] + m_box['width'] / 2, m_box['y'] + m_box['height'] / 2)
+        page.mouse.down()
+        page.mouse.move(m_box['x'] + m_box['width'] / 2 + 24, m_box['y'] + m_box['height'] / 2 + 12, steps=4)
+        page.mouse.up()
+        # Still in move mode after moving marker; clicking marker does NOT open details/workbook
+        marker_loc.click()
+        assert page.evaluate('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
+        page.wait_for_function('projectWorkspace.active.viewer.moving === true')
+        # Double-click outside on empty plan surface exits move mode
+        empty_box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
+        page.mouse.dblclick(empty_box['x'] + empty_box['width'] * .85, empty_box['y'] + empty_box['height'] * .2)
+        page.wait_for_function('projectWorkspace.active.viewer.moving === false')
+        expect(page.locator('#btnPdfMoveMarker')).to_have_attribute('aria-pressed', 'false')
+        # Now clicking the selected marker opens its details/workbook normally
+        marker_loc.click()
+        page.wait_for_function('window.workbookEditor?.visible === true || document.getElementById("buttonDetailsModal")?.classList.contains("show")')
+        if page.evaluate('Boolean(window.workbookEditor?.visible)'):
+            page.wait_for_function('!window.workbookEditor.busy')
+            page.locator('#workbookEditorClose').click()
+        else:
+            page.locator('#buttonDetailsModal .btn-close').click()
+        page.wait_for_function('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
+
+        # Repeat Move mode exit via double-click outside in fullscreen mode
+        page.locator('#btnPdfFullscreen').click()
+        page.wait_for_function('projectWorkspace.full === true')
+        page.locator('#fullscreenMoveMarkerQuick').click()
+        page.wait_for_function('projectWorkspace.active.viewer.moving === true')
+        expect(page.locator('#fullscreenMoveMarkerQuick')).to_have_attribute('aria-pressed', 'true')
+        full_empty_box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
+        page.mouse.dblclick(full_empty_box['x'] + full_empty_box['width'] * .85, full_empty_box['y'] + full_empty_box['height'] * .2)
+        page.wait_for_function('projectWorkspace.active.viewer.moving === false')
+        expect(page.locator('#fullscreenMoveMarkerQuick')).to_have_attribute('aria-pressed', 'false')
+        page.locator('#btnExitPlanFullscreen').click()
+
         assert not errors, errors
-        print('PASS: signal meter levels (3,2,1,0) and auto-save upload bar below button in normal/fullscreen/mobile')
+        print('PASS: signal meter (3,2,1,0), auto-save upload bar (sector save only), and double-tap move mode exit')
 
 
 if __name__ == '__main__':

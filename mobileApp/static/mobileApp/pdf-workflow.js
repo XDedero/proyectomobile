@@ -133,7 +133,7 @@
         }
         byId('pdfModeHint').textContent = next === 'add'
             ? (placement?.origin === 'copy' ? 'Elige dónde colocar la copia del botón.' : 'Toque el punto del plano donde desea colocar el botón.')
-            : next === 'move' ? 'Arrastre un botón hasta su nueva posición. También puede moverlo con las flechas del teclado.'
+            : next === 'move' ? 'Arrastre un botón hasta su nueva posición. Pulse dos veces fuera para salir del modo mover.'
             : 'Pulse un botón para seleccionarlo y vuelva a pulsarlo para abrir su ficha.';
         if (sector) {
             const message = placement?.reassignButtonId ? `Reubica el botón dentro del sector «${sector.name}».`
@@ -586,7 +586,7 @@
     });
     byId('btnPdfClosePlan').addEventListener('click', reset);
     byId('btnPdfAddMarker').addEventListener('click', () => setMode('add'));
-    byId('btnPdfMoveMarker').addEventListener('click', () => setMode('move'));
+    byId('btnPdfMoveMarker').addEventListener('click', () => setMode(mode === 'move' ? 'explore' : 'move'));
     pageSelect.addEventListener('change', () => { viewer.setPage(Number(pageSelect.value)).catch(showError); });
     byId('btnPdfPreviousPage').addEventListener('click', () => { viewer.setPage(page - 1).catch(showError); });
     byId('btnPdfNextPage').addEventListener('click', () => { viewer.setPage(page + 1).catch(showError); });

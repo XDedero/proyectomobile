@@ -1121,22 +1121,24 @@
     const outsideClickInterval = 500;
     const clickMovementLimit = 6;
     let outsidePress = null, lastOutsideClick = null, pendingDeselection = null;
-    function canDeselectAt(target) {
-        if (!active || !selectedActions || !(target instanceof Element)) return false;
+    const isMoveMode = () => Boolean(active?.viewer?.moving);
+    function canActOutsideAt(target) {
+        if (!active || (!selectedActions && !isMoveMode()) || !(target instanceof Element)) return false;
         if (target.closest('[data-pdf-marker-id], [data-motor-id]')) return false;
         if (active.viewport.contains(target) &&
             (active.viewer.placing || window.planSectors?.editing || target.closest('.sector-selectable, [data-sector-handle]'))) return false;
         // Keep controls that operate on the current button usable while editing.
         if (window.workbookEditor?.visible || document.querySelector('.modal.show, .app-confirm[open]') || !byId('pdfMarkerDialog').hidden) return false;
         return !(target.closest('button, input, select, textarea, label, a') && target.closest(
-            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnMoveCadMarker, #btnPdfCopyButton, #btnCadCopyButton'
+            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnPdfMoveMarker, #btnMoveCadMarker, #fullscreenMoveMarkerQuick, #btnPdfCopyButton, #btnCadCopyButton'
         ));
     }
     function resetOutsideClicks() {
         outsidePress = lastOutsideClick = pendingDeselection = null;
     }
     function movedFromPress(event, press) {
-        return Math.hypot(event.clientX - press.x, event.clientY - press.y) > clickMovementLimit;
+        const limit = press.type === 'touch' ? 12 : clickMovementLimit;
+        return Math.hypot(event.clientX - press.x, event.clientY - press.y) > limit;
     }
     function finishOutsideDeselection(press) {
         if (!press || pendingDeselection !== press) return;
@@ -1147,12 +1149,12 @@
     }
     document.addEventListener('pointerdown', event => {
         pendingDeselection = null;
-        if (event.button !== 0 || !event.isPrimary || !canDeselectAt(event.target)) {
+        if (event.button !== 0 || !event.isPrimary || !canActOutsideAt(event.target)) {
             resetOutsideClicks();
             return;
         }
         outsidePress = {id: event.pointerId, x: event.clientX, y: event.clientY,
-            plan: active.plan, buttonId: selectedActions.buttonId, type: event.pointerType};
+            plan: active.plan, buttonId: selectedActions?.buttonId ?? null, moving: isMoveMode(), type: event.pointerType};
     }, true);
     document.addEventListener('pointermove', event => {
         if (outsidePress?.id === event.pointerId && movedFromPress(event, outsidePress)) resetOutsideClicks();
@@ -1162,14 +1164,21 @@
         if (!press || press.id !== event.pointerId) return;
         outsidePress = null;
         const target = document.elementFromPoint(event.clientX, event.clientY);
-        if (movedFromPress(event, press) || press.plan !== active?.plan || press.buttonId !== selectedActions?.buttonId || !canDeselectAt(target)) {
+        const movingNow = isMoveMode();
+        if (movedFromPress(event, press) || press.plan !== active?.plan || press.moving !== movingNow ||
+            (!press.moving && press.buttonId !== selectedActions?.buttonId) || !canActOutsideAt(target)) {
             resetOutsideClicks();
             return;
         }
         const now = performance.now();
-        if (lastOutsideClick?.plan === press.plan && lastOutsideClick.buttonId === press.buttonId &&
+        if (lastOutsideClick?.plan === press.plan && lastOutsideClick.moving === press.moving &&
+            (press.moving || lastOutsideClick.buttonId === press.buttonId) &&
             lastOutsideClick.type === press.type && now - lastOutsideClick.time <= outsideClickInterval) {
             resetOutsideClicks();
+            if (press.moving) {
+                active.setMode('explore');
+                return;
+            }
             pendingDeselection = press;
             // Let the tap finish before removing controls that can shift the view.
             setTimeout(() => finishOutsideDeselection(press), 350);
@@ -1610,6 +1619,7 @@
         if (active && !isBusy() && canMove()) active.setMode(byId('fullscreenMoveMarkerQuick').getAttribute('aria-pressed') === 'true' ? 'explore' : 'move');
     });
     function modeChanged(mode, copying = false) {
+        resetOutsideClicks();
         window.planSectors?.leaveSelection();
         for (const [id, value] of [['fullscreenAddMarker', 'add'], ['fullscreenMoveMarkerQuick', 'move']]) byId(id).setAttribute('aria-pressed', String(mode === value));
         if (copying) status('Elige dónde colocar la copia del botón.');
