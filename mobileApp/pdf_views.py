@@ -299,7 +299,14 @@ def import_pdf(request):
 @require_GET
 @api_permissions()
 def detail_pdf(request, plan_id):
-    return JsonResponse(pdf_data(get_object_or_404(PdfPlan, pk=plan_id)))
+    plan = get_object_or_404(PdfPlan, pk=plan_id)
+    if plan.cloud_origin and not plan.draft_of_id:
+        from .cloud_projects import CloudUnavailable, sync_mobile_workbook
+        try:
+            sync_mobile_workbook(plan, request.user)
+        except (CloudUnavailable, ValidationError):
+            pass
+    return JsonResponse(pdf_data(plan))
 
 
 @require_GET

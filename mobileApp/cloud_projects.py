@@ -516,6 +516,184 @@ def _merge_duplicate_local_plans(canonical, user, pdf_id, project_key=''):
         _replace_cached_plan(extra, canonical, preserve_key=should_adopt_key)
 
 
+def _read_embedded_sheets(wb_bytes, project_key, valid_sheets):
+    """Extract sheet definitions from customXml/reloncavi-project.xml when intact."""
+    import base64
+    try:
+        with ZipFile(BytesIO(wb_bytes)) as archive:
+            info = archive.getinfo('customXml/reloncavi-project.xml')
+            if info.file_size > 16 * 1024 * 1024:
+                return None
+            xml = archive.read(info).decode('utf-8', errors='replace')
+    except (BadZipFile, KeyError, OSError, ValueError):
+        return None
+    match = re.search(r'<project xmlns="urn:reloncavi:project:1">([A-Za-z0-9+/=]+)</project>', xml)
+    if not match:
+        return None
+    try:
+        payload = json.loads(base64.b64decode(match.group(1)).decode('utf-8'))
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get('version') != 1 or payload.get('projectKey') != project_key:
+        return None
+    manifest = payload.get('manifest')
+    specs = manifest.get('sheets') if isinstance(manifest, dict) else None
+    if not isinstance(specs, list) or not specs:
+        return None
+    names = [row.get('name') for row in specs if isinstance(row, dict) and isinstance(row.get('name'), str)]
+    if len(names) != len(specs) or set(names) != set(valid_sheets):
+        return None
+    return specs
+
+
+def sync_mobile_workbook(plan, user=None):
+    """Refresh PostgreSQL's cached WorkbookDocument when mobile committed a newer XLSX to Drive."""
+    if not plan or not getattr(plan, 'pk', None) or not getattr(plan, 'cloud_origin', '') or plan.draft_of_id:
+        return False
+    base = plan.cloud_base_state
+    if not isinstance(base, dict) or not isinstance(base.get('mobile_workbook'), dict):
+        return False
+    mobile_info = dict(base['mobile_workbook'])
+    expected_sha = str(mobile_info.get('sha256') or '').lower()
+    excel_id = str(mobile_info.get('excel_id') or '').strip()
+    target_version = str(mobile_info.get('version') or '')
+
+    current_sha = ''
+    if plan.workbook_id:
+        from .models import WorkbookDocument
+        ref = plan.workbook.__dict__.get('content')
+        if not isinstance(ref, str):
+            ref = WorkbookDocument.objects.filter(pk=plan.workbook_id).values_list('content', flat=True).first() or ''
+        if isinstance(ref, str) and ref and len(Path(ref).stem) == 64:
+            current_sha = Path(ref).stem.lower()
+        if not current_sha:
+            try:
+                current_sha = hashlib.sha256(bytes(plan.workbook.content)).hexdigest().lower()
+            except OSError:
+                current_sha = ''
+
+    wb_bytes = None
+    remote = None
+    if not (expected_sha and current_sha == expected_sha):
+        args = ['--read-workbook', '--drive-id', plan.cloud_origin]
+        if excel_id and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', excel_id):
+            args.extend(['--excel-id', excel_id])
+        with TemporaryDirectory(prefix='planos-wb-') as directory:
+            result = drive_command(*args, '--output', directory)
+            remote = result.get('project') or {}
+            wb_bytes = (Path(directory) / 'project.xlsx').read_bytes()
+        actual_sha = hashlib.sha256(wb_bytes).hexdigest().lower()
+        remote_sha = str(remote.get('excelChecksum') or '').lower()
+        if remote_sha and remote_sha != actual_sha:
+            raise CloudUnavailable('El Excel cambió durante la descarga. Reintenta abrir el plano.')
+        if expected_sha and actual_sha != expected_sha and not remote_sha:
+            raise CloudUnavailable('El Excel descargado no coincide con la versión publicada.')
+
+    from .models import PlanWorkbookSheet, WorkbookDocument
+    from .plan_workbook import store
+    from .views import validate_excel
+    from .xlsx_package import read_sheet_origins
+
+    raw_name = str((remote or {}).get('excelName') or '')
+    excel_name = (
+        raw_name[:-5][:250] + '.xlsx'
+        if raw_name.lower().endswith('.xlsx')
+        else (plan.workbook.name if plan.workbook_id else f'{project_title(plan.name)[:250]}.xlsx')
+    )
+    sheets = None
+    origins = {}
+    if wb_bytes is not None:
+        sheets = validate_excel(SimpleUploadedFile(excel_name, wb_bytes), max_bytes=MAX_PROJECT_BYTES, fast=True)
+        origins = read_sheet_origins(wb_bytes)
+
+    with transaction.atomic():
+        locked = PdfPlan.objects.select_for_update().filter(pk=plan.pk, draft_of__isnull=True).first()
+        if not locked:
+            return False
+        current_base = locked.cloud_base_state if isinstance(locked.cloud_base_state, dict) else {}
+        if current_base.get('mobile_workbook') != mobile_info:
+            return False
+        document = locked.workbook
+        if wb_bytes is not None:
+            actor = user if getattr(user, 'is_authenticated', False) else locked.imported_by
+            mode = document.plan_mode if (document and document.plan_mode in ('template', 'imported')) else 'imported'
+            if document is not None:
+                if bytes(document.content) != wb_bytes:
+                    store(document, wb_bytes, actor)
+                elif document.name != excel_name:
+                    document.name = excel_name
+                    document.save(update_fields=['name'])
+            else:
+                document = WorkbookDocument.objects.create(
+                    name=excel_name, content=wb_bytes, plan_mode=mode, updated_by=actor,
+                )
+            embedded_specs = _read_embedded_sheets(wb_bytes, locked.cloud_key, sheets)
+            existing_sheets = {row.name: row for row in document.plan_sheets.all()}
+            if embedded_specs is not None:
+                spec_rows = embedded_specs
+                listings = [row['name'] for row in spec_rows if row.get('is_listing')]
+            else:
+                used = set(locked.markers.exclude(sheet_name='').values_list('sheet_name', flat=True))
+                listings = [s for s in sheets if s not in used and s.casefold().startswith('listado')]
+                spec_rows = [
+                    {
+                        'name': s,
+                        'is_listing': s in listings or bool(existing_sheets.get(s) and existing_sheets[s].is_listing and s not in used),
+                        'is_primary': bool((listings and s == listings[0]) or (not listings and existing_sheets.get(s) and existing_sheets[s].is_primary)),
+                        'is_protected': bool((listings and s == listings[0]) or (existing_sheets.get(s) and existing_sheets[s].is_protected)),
+                        'listing_order': (listings.index(s) + 1) if s in listings else 0,
+                        'origin_uuid': None,
+                    }
+                    for s in sheets
+                ]
+            PlanWorkbookSheet.objects.filter(workbook=document).delete()
+            PlanWorkbookSheet.objects.bulk_create([
+                PlanWorkbookSheet(
+                    workbook=document,
+                    name=row['name'],
+                    is_listing=bool(row.get('is_listing')),
+                    is_primary=bool(row.get('is_primary')),
+                    is_protected=bool(row.get('is_protected', row.get('is_primary'))),
+                    listing_order=int(row.get('listing_order') or 0),
+                    origin_uuid=origins.get(row['name']) or row.get('origin_uuid') or (existing_sheets[row['name']].origin_uuid if row['name'] in existing_sheets else None),
+                    created_by=actor,
+                )
+                for row in spec_rows
+            ])
+            locked.markers.filter(source_workbook__isnull=True).exclude(sheet_name='').update(workbook=document)
+            locked.workbook = document
+            locked.listing = document if listings else None
+
+        next_base = dict(current_base)
+        next_base.pop('mobile_workbook', None)
+        if remote:
+            pair = drive_pair_version(remote)
+            checksums = drive_pair_checksums(remote)
+            if pair:
+                next_base['drive_pair'] = pair
+            if checksums:
+                next_base['drive_checksums'] = checksums
+        locked.cloud_base_state = next_base or None
+        update_fields = ['cloud_base_state']
+        if wb_bytes is not None:
+            update_fields.extend(['workbook', 'listing'])
+        if remote and remote.get('excelId') and remote.get('date'):
+            locked.cloud_workbook_version = workbook_version(remote)
+            update_fields.append('cloud_workbook_version')
+        elif target_version and not locked.cloud_workbook_version:
+            locked.cloud_workbook_version = target_version
+            update_fields.append('cloud_workbook_version')
+        locked.save(update_fields=update_fields)
+
+    plan.workbook = locked.workbook
+    plan.workbook_id = locked.workbook_id
+    plan.listing = locked.listing
+    plan.listing_id = locked.listing_id
+    plan.cloud_base_state = locked.cloud_base_state
+    plan.cloud_workbook_version = locked.cloud_workbook_version
+    return True
+
+
 def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=False):
     from .authorization import can_access_plan
     from .views import validate_excel

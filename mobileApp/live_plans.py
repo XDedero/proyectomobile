@@ -24,7 +24,7 @@ _scheduled = set()
 _timers = {}
 _first_queued = {}
 
-IMMEDIATE_BACKUP_VIEWS = frozenset({'create_marker'})
+IMMEDIATE_BACKUP_VIEWS = frozenset({'create_marker', 'delete_marker'})
 
 EDIT_VIEWS = {
     'project_display', 'plan_sectors', 'button_details', 'update_pdf_plan', 'create_marker',
@@ -259,6 +259,13 @@ def changes(request, kind, plan_id):
     if request.GET.get('since') == revision:
         return HttpResponse(status=204)
     full_plan = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by').get(pk=plan.pk)
+    if full_plan.cloud_origin:
+        from .cloud_projects import CloudUnavailable, sync_mobile_workbook
+        try:
+            if sync_mobile_workbook(full_plan, request.user):
+                full_plan = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by').get(pk=plan.pk)
+        except (CloudUnavailable, ValidationError):
+            pass
     data = pdf_data(full_plan)
     data['permissions'] = capabilities(request.user, full_plan)
     for button in data.get('markers', []):

@@ -315,3 +315,125 @@ class IncrementalSyncAndPerfTests(TestCase):
         self.assertEqual(len(data['markers']), 5)
         latest_queries = [q for q in queries if 'mobileApp_latestmaintenance' in q['sql']]
         self.assertLessEqual(len(latest_queries), 1)
+
+    def test_delete_marker_and_mobile_workbook_refresh_in_live_pwa(self):
+        import hashlib
+        from openpyxl import Workbook
+        from . import cloud_projects, live_plans, terminal_monitor as monitor
+        from .xlsx_package import sheet_names
+
+        self.assertIn('delete_marker', live_plans.IMMEDIATE_BACKUP_VIEWS)
+        with patch.object(live_plans, 'queue_backup'):
+            plan = self.create_plan()
+            live = self.post(plan['auto_save_url'], {'auto_save': True}).json()['plan']
+            marker = self.post(live['markers_url'], {'page': 1, 'x': .25, 'y': .35, 'label': 'Motor PWA'}).json()['marker']
+        PdfPlan.objects.filter(pk=live['id']).update(cloud_origin='pdf-drv-live', cloud_workbook_version='wb-drv-1:v1')
+
+        sql_log = []
+
+        def fake_sql(sql, *, read_only=False):
+            sql_log.append(sql)
+            if 'SELECT m.id FROM public.pdf_markers' in sql:
+                count = PdfPlan.objects.get(pk=live['id']).markers.count()
+                return {'rows': [{'id': 900 + i} for i in range(count)]}
+            return {'rows': [{'saved': True}]}
+
+        with (
+            patch.object(live_plans, 'queue_backup'),
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task') as queue,
+            patch.object(cloud_projects, 'shared_publish_target', return_value={
+                'id': 'pdf-drv-live', 'name': 'Plano.pdf', 'projectKey': live['cloud_key'],
+                'pdfVersion': 'v1', 'pdfRevision': '1', 'pdfChecksum': 'a' * 64,
+                'excelId': 'wb-drv-1', 'excelName': 'Plano.xlsx', 'date': '2026-12-14T10:00:00Z',
+                'excelRevision': '1', 'excelChecksum': 'b' * 64,
+            }),
+            patch.object(cloud_projects, 'supabase_query', side_effect=fake_sql),
+            patch.object(monitor, '_sync_pdf_plan_worker', return_value={
+                'drive_file_id': 'pdf-drv-live', 'modified_time': '2026-12-14T10:00:00Z',
+                'drive_version': '1', 'sha256_checksum': 'a' * 64,
+            }),
+            patch.object(monitor, '_sync_workbook_worker', return_value={
+                'drive_file_id': 'wb-drv-1', 'modified_time': '2026-12-14T10:00:00Z',
+                'drive_version': '1', 'sha256_checksum': 'b' * 64,
+            }),
+        ):
+            live_state = PdfPlan.objects.get(pk=live['id']).live_state
+            with self.captureOnCommitCallbacks(execute=True):
+                live_plans.backup(live_state.pk)
+            queue.call_args.args[0]()
+            sql_log.clear()
+            with self.captureOnCommitCallbacks(execute=True):
+                del_resp = self.post(marker['delete_url'])
+                self.assertEqual(del_resp.status_code, 200)
+                live_state.refresh_from_db()
+                live_plans.backup(live_state.pk)
+            queue.call_args.args[0]()
+            self.assertTrue(any('DELETE FROM public.pdf_markers' in s for s in sql_log), sql_log)
+            self.assertEqual(PdfPlan.objects.get(pk=live['id']).markers.count(), 0)
+
+        # Simulate Android committing a new workbook with sheet 'Ficha APK' to Drive & app_runtime
+        wb = Workbook()
+        wb.active.title = 'Ficha APK'
+        wb.active['A1'] = 'Desde APK'
+        out = BytesIO()
+        wb.save(out)
+        apk_wb_bytes = out.getvalue()
+        apk_sha = hashlib.sha256(apk_wb_bytes).hexdigest()
+
+        plan_obj = PdfPlan.objects.get(pk=live['id'])
+        apk_marker = PdfMarker.objects.create(
+            plan=plan_obj, page=1, x=.6, y=.6, label='Motor APK',
+            sheet_name='Ficha APK', workbook=plan_obj.workbook,
+        )
+        PdfPlan.objects.filter(pk=plan_obj.pk).update(
+            cloud_workbook_version='wb-drv-1:apkrev',
+            cloud_base_state={'mobile_workbook': {'excel_id': 'wb-drv-1', 'sha256': apk_sha, 'version': 'wb-drv-1:apkrev'}},
+        )
+
+        def fake_drive_command(*args):
+            self.assertEqual(args[0], '--read-workbook')
+            out_dir = Path(args[args.index('--output') + 1])
+            (out_dir / 'project.xlsx').write_bytes(apk_wb_bytes)
+            return {
+                'ok': True,
+                'project': {
+                    'id': 'pdf-drv-live', 'projectKey': plan_obj.cloud_key,
+                    'excelId': 'wb-drv-1', 'excelName': 'Plano.xlsx',
+                    'date': '2026-12-14T12:00:00Z', 'excelRevision': '9',
+                    'excelChecksum': apk_sha,
+                },
+            }
+
+        with patch.object(cloud_projects, 'drive_command', side_effect=fake_drive_command) as drv_mock:
+            detail_resp = self.client.get(reverse('detail_pdf', args=[plan_obj.pk]))
+        self.assertEqual(detail_resp.status_code, 200)
+        drv_mock.assert_called_once()
+        refreshed = detail_resp.json()
+        self.assertTrue(any(s['name'] == 'Ficha APK' for s in refreshed['sheet_options']))
+        self.assertEqual(refreshed['markers'][0]['workbook']['preferred_sheet'], 'Ficha APK')
+        plan_obj.refresh_from_db()
+        self.assertEqual(sheet_names(plan_obj.workbook.content), ['Ficha APK'])
+        self.assertNotIn('mobile_workbook', plan_obj.cloud_base_state or {})
+        self.assertFalse(cloud_projects.sync_mobile_workbook(plan_obj, self.owner))
+
+    def test_pwa_pdf_viewer_color_marker_handles_invalid_colors(self):
+        import subprocess
+        js = r"""
+        const fs = require('node:fs');
+        const code = fs.readFileSync(process.argv[1], 'utf8');
+        const fn = new Function('window', 'document', 'ResizeObserver', 'AbortController', code + '; return PdfPlanViewer;');
+        const Viewer = fn({}, {}, class{observe(){}}, class{constructor(){this.signal={}}abort(){}});
+        const pin = { style: {} };
+        Viewer.prototype.colorMarker(pin, '');
+        Viewer.prototype.colorMarker(pin, null);
+        Viewer.prototype.colorMarker(pin, 'rgb(0,0,0)');
+        if (!pin.style.backgroundColor) throw new Error('missing fallback');
+        Viewer.prototype.colorMarker(pin, '#0f766e');
+        if (pin.style.backgroundColor !== '#0f766e') throw new Error('valid hex lost');
+        """
+        subprocess.run(
+            ['node', '-e', js, str(Path(__file__).resolve().parent / 'static/mobileApp/pdf-viewer.js')],
+            check=True,
+        )

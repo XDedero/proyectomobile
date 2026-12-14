@@ -310,6 +310,8 @@ def open_cloud_project(request, pdf_id):
                 cached = next((p for p in PdfPlan.objects.filter(cloud_key=requested_key, draft_of__isnull=True)
                                if can_access_plan(request.user, p)), None)
         if cached and cached.auto_save:
+            from .cloud_projects import sync_mobile_workbook
+            sync_mobile_workbook(cached, request.user)
             plan, warning = cached, ''
         elif cached:
             plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)

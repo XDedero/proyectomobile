@@ -283,6 +283,14 @@ async function main() {
         return;
     }
 
+    if (args['read-workbook']) {
+        const project = await cloudPublishTarget(args['drive-id'], args['excel-id'] || '');
+        if (!project?.excelId) throw new Error('El Excel del proyecto ya no está disponible.');
+        await downloadProjectFile(project.excelId, path.join(args.output, 'project.xlsx'), 100 * 1024 * 1024);
+        console.log(JSON.stringify({ ok: true, project }));
+        return;
+    }
+
     if (args['read-project']) {
         const project = await cloudPublishTarget(args['drive-id']);
         if (!project?.excelId) throw new Error('El par PDF y Excel ya no está disponible.');
