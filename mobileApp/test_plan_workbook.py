@@ -939,3 +939,84 @@ class SharedPlanWorkbookTests(TestCase):
         resp = self.client.get(reverse('motor_workbook_metadata', args=[motor.pk]))
         self.assertEqual(resp.status_code, 200, resp.content[:300])
         self.assertEqual(resp.json()['preferred_sheet'], motor.sheet_name)
+
+    def test_multisheet_metadata_embeds_initial_tile_and_lazy_layout_sheet(self):
+        uploaded = self.client.post(
+            reverse('upload_workbook'),
+            {'file': SimpleUploadedFile('Equipos.xlsx', source_workbook())},
+        )
+        self.assertEqual(uploaded.status_code, 201, uploaded.content[:300])
+        wb_info = uploaded.json()['workbook']
+        wb_doc = WorkbookDocument.objects.get(pk=wb_info['id'])
+
+        meta_resp = self.client.get(wb_info['metadata_url'], {'preferred_sheet': 'Motor A'})
+        self.assertEqual(meta_resp.status_code, 200, meta_resp.content[:300])
+        meta = meta_resp.json()
+        self.assertEqual([s['name'] for s in meta['sheets']], ['Inventario', 'Motor A', 'Motor B'])
+        by_sheet = {s['name']: s for s in meta['sheets']}
+        self.assertNotIn('layout_pending', by_sheet['Motor A'])
+        self.assertTrue(by_sheet['Inventario']['layout_pending'])
+        self.assertTrue(by_sheet['Motor B']['layout_pending'])
+        self.assertEqual(meta['initial_tile']['sheet'], 'Motor A')
+        direct_cells = self.client.get(wb_info['cells_url'], {'sheet': 'Motor A', 'row': 1, 'col': 1, 'rows': 100, 'cols': 20}).json()
+        self.assertEqual(meta['initial_tile']['cells'], direct_cells['cells'])
+
+        lazy_resp = self.client.get(wb_info['metadata_url'], {'layout_sheet': 'Motor B'})
+        self.assertEqual(lazy_resp.status_code, 200, lazy_resp.content[:300])
+        lazy = lazy_resp.json()
+        self.assertEqual(lazy['sheet']['name'], 'Motor B')
+        self.assertNotIn('layout_pending', lazy['sheet'])
+        self.assertEqual(lazy['initial_tile']['sheet'], 'Motor B')
+        self.assertEqual(lazy['revision'], wb_doc.revision)
+
+    def test_motor_registration_matches_by_origin_and_fingerprint_and_template_reader_caches(self):
+        from unittest.mock import patch
+        from .button_descriptions import TemplateReader, _TEMPLATE_VALUES_CACHE
+        from .motor_service import template_bytes
+
+        _TEMPLATE_VALUES_CACHE.clear()
+        plan = self.plan()
+        marker = self.marker(plan)
+        doc = PdfMarker.objects.get(pk=marker['id']).workbook
+        wb_info = marker['workbook']
+        sheet_name = marker['sheet_name']
+
+        # Edit sheet with unique brand/serial so it becomes registerable and matches template fields.
+        meta = self.client.get(wb_info['metadata_url']).json()
+        save_resp = self.post(wb_info['save_url'], {
+            'revision': meta['revision'],
+            'sheet': sheet_name,
+            'edits': [
+                {'sheet': sheet_name, 'row': 18, 'col': 3, 'value': 'SIEMENS-FAST'},
+                {'sheet': sheet_name, 'row': 20, 'col': 3, 'value': 'SERIE-FAST-01'},
+            ],
+        })
+        self.assertEqual(save_resp.status_code, 200, save_resp.content[:300])
+        self.assertTrue(save_resp.json()['motor_registration']['can_register'])
+        self.assertIn('initial_tile', save_resp.json())
+
+        # TemplateReader extracts once and hits cache on second read without touching load_document.
+        doc.refresh_from_db()
+        with TemplateReader(doc) as reader:
+            first_vals = reader.read(doc.pk, sheet_name)
+        self.assertEqual(first_vals.get('marca'), 'SIEMENS-FAST')
+        with patch('mobileApp.button_descriptions.load_document') as loader:
+            with TemplateReader(doc) as reader:
+                cached_vals = reader.read(doc.pk, sheet_name)
+            loader.assert_not_called()
+        self.assertEqual(cached_vals, first_vals)
+
+        from .plan_workbook import sheet_identity
+
+        doc.refresh_from_db()
+        data_fp, _ = sheet_identity(doc.content, sheet_name)
+        saved = SavedMotor.objects.create(
+            name='Motor Rápido',
+            name_key='motor rapido',
+            workbook=WorkbookDocument.objects.create(name='Saved.xlsx', content=doc.content, is_motor=True, updated_by=self.author),
+            fingerprint='fp-dummy',
+            data_fingerprint=data_fp,
+        )
+        meta_reg = self.client.get(wb_info['metadata_url']).json()['motor_registration']
+        self.assertTrue(meta_reg['registered'])
+        self.assertEqual(meta_reg['saved_motor_id'], saved.pk)

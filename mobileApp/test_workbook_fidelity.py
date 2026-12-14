@@ -477,3 +477,69 @@ class WorkbookFidelityTests(SimpleTestCase):
 
         sheets = document_sheets(patched.getvalue())
         self.assertEqual(len(sheets[0]['layout']['charts']), 1)
+
+    def test_extract_single_sheet_zip_preserves_target_and_skips_broken_unrelated_sheet(self):
+        from .motor_service import template_bytes
+        from .workbook_service import extract_single_sheet_zip, inspect_sheet_for_viewer
+        from .xlsx_package import append_sheet
+
+        base, second = append_sheet(template_bytes(), template_bytes(), '1', 'Segunda')
+        # Corrupt the unrelated first sheet drawing rel/XML while keeping 'Segunda' intact.
+        patched = BytesIO()
+        with ZipFile(BytesIO(base)) as src, ZipFile(patched, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == 'xl/worksheets/sheet1.xml':
+                    data = b'<worksheet invalid'
+                dst.writestr(name, data)
+
+        single = extract_single_sheet_zip(patched.getvalue(), second)
+        self.assertIsNotNone(single)
+        with ZipFile(BytesIO(single)) as archive:
+            sheet_parts = [n for n in archive.namelist() if n.startswith('xl/worksheets/') and n.endswith('.xml')]
+            self.assertEqual(len(sheet_parts), 1)
+        bundle = inspect_sheet_for_viewer(patched.getvalue(), second, include_initial_tile=True)
+        self.assertEqual(bundle['sheet']['name'], second)
+        self.assertEqual(bundle['sheet']['layout']['presentation'], 'form')
+        self.assertEqual(len(bundle['sheet']['layout']['charts']), 2)
+        self.assertEqual(len(bundle['sheet']['layout']['images']), 1)
+        self.assertEqual(bundle['initial_tile']['sheet'], second)
+        self.assertTrue(bundle['initial_tile']['cells'])
+
+    def test_file_content_single_pass_read_and_drive_single_flight(self):
+        import concurrent.futures
+        from hashlib import sha256
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from django.test import override_settings
+        from .drive_storage import GoogleDriveStorage
+        from .file_content import read_content, write_content
+
+        payload = b'motor-xlsx-bytes-123'
+        with tempfile.TemporaryDirectory() as tmp:
+            with override_settings(MEDIA_ROOT=Path(tmp)):
+                ref = write_content(payload, 'xlsx')
+                self.assertEqual(read_content(ref), payload)
+                bad_ref = ref.replace(sha256(payload).hexdigest(), '0' * 64)
+                with patch('mobileApp.file_content.default_storage.open', side_effect=lambda *_: BytesIO(payload)):
+                    with self.assertRaises(OSError):
+                        read_content(bad_ref)
+
+                storage = GoogleDriveStorage()
+                calls = []
+
+                def fake_command(*args):
+                    calls.append(args)
+                    out_idx = args.index('--output') + 1
+                    Path(args[out_idx]).write_bytes(payload)
+                    return {'ok': True}
+
+                with patch.object(storage, 'command', side_effect=fake_command):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                        results = [f.result() for f in [
+                            pool.submit(lambda: storage.open('gdrive/drv_123/test.xlsx').read())
+                            for _ in range(4)
+                        ]]
+                self.assertEqual(results, [payload] * 4)
+                self.assertEqual(len(calls), 1)

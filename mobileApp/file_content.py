@@ -53,8 +53,22 @@ def open_content(name):
 
 
 def read_content(name):
-    with open_content(name) as stream:
-        return stream.read()
+    if not name:
+        return b''
+    with default_storage.open(name, 'rb') as stream:
+        checksum = sha256()
+        size = 0
+        chunks = []
+        while chunk := stream.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_CONTENT_BYTES:
+                raise OSError('El archivo supera el límite de 100 MB.')
+            checksum.update(chunk)
+            chunks.append(chunk)
+        digest = PurePosixPath(name).stem
+        if len(digest) != 64 or checksum.hexdigest() != digest:
+            raise OSError('La verificación del archivo almacenado no coincide.')
+        return b''.join(chunks)
 
 
 class FileContentDescriptor(DeferredAttribute):

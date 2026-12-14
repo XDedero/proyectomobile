@@ -374,7 +374,9 @@
                 this.applyPermissions();
                 this.filename.textContent = fresh.name;
                 this.populateSheets();
-                this.changeSheet(this.visibleSheets().find((sheet) => sheet.name === metadata.preferred_sheet)?.name || this.visibleSheets()[0]?.name);
+                this.seedInitialTile(fresh.initial_tile);
+                await this.changeSheet(this.visibleSheets().find((sheet) => sheet.name === metadata.preferred_sheet)?.name || this.visibleSheets()[0]?.name);
+                if (epoch !== this.epoch || !this.visible) return false;
                 if (this.canEdit && this.selectSourceUrl) {
                     this.sheetSelect.setAttribute('aria-label', 'Hoja que se incorporará al guardar el plano');
                     this.setStatus(`Se incorporará «${this.sheet}» al guardar el plano. Puede elegir otra hoja en el menú.`);
@@ -521,8 +523,48 @@
             this.render();
         }
 
+        seedInitialTile(tile) {
+            if (!tile?.sheet || !Array.isArray(tile.cells)) return;
+            const expected = this.tileInfo(tile.row || 1, tile.col || 1, tile.sheet);
+            if (expected.startRow !== (tile.row || 1) || expected.startCol !== (tile.col || 1)) return;
+            const cells = new Map();
+            for (const cell of tile.cells) cells.set(`${cell.row}:${cell.col}`, cell);
+            this.tiles.set(expected.key, cells);
+        }
+
+        async ensureSheetLayout(name) {
+            const sheet = this.metadata?.sheets?.find((item) => item.name === name);
+            if (!sheet?.layout_pending) return true;
+            const epoch = this.epoch;
+            const metadataBase = (this.metadata.metadata_url || `/api/pdf/workbooks/${this.metadata.id}/metadata/`).split('?')[0];
+            const url = `${metadataBase}?${new URLSearchParams({ layout_sheet: name })}`;
+            this.setBusy(true);
+            this.setStatus('Cargando hoja…');
+            try {
+                const data = await this.request(url);
+                if (epoch !== this.epoch || !this.visible) return false;
+                if (data?.sheet) {
+                    const index = this.metadata.sheets.findIndex((item) => item.name === name);
+                    if (index >= 0) this.metadata.sheets[index] = data.sheet;
+                }
+                this.seedInitialTile(data?.initial_tile);
+                this.setStatus('');
+                return true;
+            } catch (error) {
+                if (epoch !== this.epoch || !this.visible) return false;
+                sheet.layout_pending = false;
+                sheet.rows = Math.max(100, sheet.rows || 100);
+                sheet.columns = Math.max(26, sheet.columns || 26);
+                sheet.layout = sheet.layout || {};
+                this.setStatus(error.message, 'error');
+                return true;
+            } finally {
+                if (epoch === this.epoch) this.setBusy(false);
+            }
+        }
+
         async selectWorkbookSheet(name) {
-            if (!this.canEdit || !this.selectSourceUrl) { this.changeSheet(name); return; }
+            if (!this.canEdit || !this.selectSourceUrl) { await this.changeSheet(name); return; }
             if (!name || this.busy || name === this.sheet) return;
             const epoch = this.epoch;
             this.setBusy(true);
@@ -533,7 +575,7 @@
                     headers: { 'Content-Type': 'application/json' },
                 });
                 if (epoch !== this.epoch) return;
-                this.changeSheet(name);
+                await this.changeSheet(name);
                 window.planExcel?.sourceSelected(this.metadata.id, name, result);
                 this.setStatus(`Se incorporará «${name}» al guardar el plano.`, 'success');
             } catch (error) {
@@ -545,10 +587,12 @@
             }
         }
 
-        changeSheet(name) {
+        async changeSheet(name) {
             if (!name || !this.visibleSheets().some((sheet) => sheet.name === name)) return;
+            const epoch = this.epoch;
             this.commitAll();
             if (this.sheet) this.sheetPositions.set(this.sheet, { top: this.viewport.scrollTop, left: this.viewport.scrollLeft, row: this.selectedRow, col: this.selectedCol, zoom: this.zoom, fitMode: this.fitMode, formMode: this.formMode });
+            if (!(await this.ensureSheetLayout(name)) || epoch !== this.epoch || !this.visible) return;
             this.sheet = name;
             this.applyPermissions();
             this.addressDirty = false;
@@ -1078,6 +1122,7 @@
                 } else {
                     this.prepareLayout();
                     this.tiles.clear();
+                    this.seedInitialTile(result.initial_tile);
                     this.inflight.clear();
                     this.populateSheets();
                     this.sheetSelect.value = this.sheet;
@@ -1136,6 +1181,7 @@
                 this.applyPermissions();
                 this.prepareLayout();
                 this.tiles.clear();
+                this.seedInitialTile(result.initial_tile);
                 this.inflight.clear();
                 this.rowCount = Math.min(MAX_ROWS, Math.max(this.rowCount, this.currentSheet().rows + 30));
                 this.colCount = Math.min(MAX_COLUMNS, Math.max(this.colCount, this.currentSheet().columns + 5));

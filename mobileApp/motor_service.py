@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from django.core.exceptions import ValidationError
-from openpyxl.utils.cell import range_boundaries
+from openpyxl.utils.cell import get_column_letter, range_boundaries
 
 from .models import SavedMotor, WorkbookDocument
 
@@ -166,37 +166,70 @@ def motor_name(value):
     return name, key
 
 
+def inspect_motor_sheet(sheet):
+    """Extract normalized cell values, motor form flags, and raw data fingerprint for one sheet."""
+    from .workbook_service import cell_value
+
+    values = []
+    raw_cells = []
+    for (row, col), cell in sorted(sheet._cells.items()):
+        if cell.value is not None:
+            raw_cells.append([row, col, cell.value])
+            value = cell_value(cell.value)
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            values.append([row, col, value])
+    cell_b6 = sheet._cells.get((6, 2))
+    cell_b18 = sheet._cells.get((18, 2))
+    form = (
+        'FICHA' in str(cell_b6.value if cell_b6 is not None else '').upper()
+        and str(cell_b18.value if cell_b18 is not None else '').strip().casefold() == 'marca'
+    )
+    filled = False
+    generic = False
+    if form:
+        data = {}
+        for address in INPUT_RANGES:
+            left, top, right, bottom = range_boundaries(address)
+            for r in range(top, bottom + 1):
+                for c in range(left, right + 1):
+                    cell = sheet._cells.get((r, c))
+                    if cell is not None and cell.value is not None and str(cell.value).strip():
+                        data[f'{get_column_letter(c)}{r}'] = cell.value
+        # The supplied prototype contains 4/8/12 as example currents.
+        if data and data != {'C39': 4, 'D39': 8, 'E39': 12}:
+            filled = True
+    elif sheet.title.casefold() != 'listado':
+        generic = any(row >= 2 and str(value).strip() for row, col, value in values)
+    return [sheet.title, values], form, filled, generic, raw_cells
+
+
+def inspect_single_motor_sheet(sheet):
+    """Return (fingerprint, filled, data_fingerprint) matching inspect_motor and sheet_identity."""
+    entry, form, filled, generic, raw_cells = inspect_motor_sheet(sheet)
+    fingerprint = hashlib.sha256(
+        json.dumps([entry], ensure_ascii=False, sort_keys=True, default=str, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+    data_fingerprint = hashlib.sha256(
+        json.dumps(raw_cells, ensure_ascii=False, default=str, separators=(',', ':')).encode()
+    ).hexdigest()
+    return fingerprint, bool(filled if form else generic), data_fingerprint
+
+
 def inspect_motor(content):
     """Fingerprint cell data, independent of ZIP dates and registry metadata."""
-    from .workbook_service import cell_value
     from .workbook_service import load_document
     workbook = load_document(content, read_only=False)
     try:
         payload, forms, filled, generic = [], False, False, False
         for sheet in workbook:
-            values = []
-            for (row, col), cell in sorted(sheet._cells.items()):
-                if cell.value is not None:
-                    value = cell_value(cell.value)
-                    if isinstance(value, float) and value.is_integer():
-                        value = int(value)
-                    values.append([row, col, value])
-            payload.append([sheet.title, values])
-            form = 'FICHA' in str(sheet['B6'].value or '').upper() and str(sheet['B18'].value or '').strip().casefold() == 'marca'
-            if form:
+            entry, is_form, sheet_filled, sheet_generic, _ = inspect_motor_sheet(sheet)
+            payload.append(entry)
+            if is_form:
                 forms = True
-                data = {}
-                for address in INPUT_RANGES:
-                    left, top, right, bottom = range_boundaries(address)
-                    for row in sheet.iter_rows(min_row=top, max_row=bottom, min_col=left, max_col=right):
-                        for cell in row:
-                            if cell.value is not None and str(cell.value).strip():
-                                data[cell.coordinate] = cell.value
-                # The supplied prototype contains 4/8/12 as example currents.
-                if data and data != {'C39': 4, 'D39': 8, 'E39': 12}:
-                    filled = True
-            elif sheet.title.casefold() != 'listado':
-                generic |= any(row >= 2 and str(value).strip() for row, col, value in values)
+                filled = filled or sheet_filled
+            else:
+                generic = generic or sheet_generic
         fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str, separators=(',', ':')).encode('utf-8')).hexdigest()
         return fingerprint, bool(filled if forms else generic)
     finally:
@@ -254,10 +287,11 @@ def mark_motor(document):
     return document
 
 
-def registration_data(document, *, inspect=False):
+def registration_data(document, *, inspect=False, fingerprint=None, filled=None):
     if not document.is_motor:
         return {'is_motor': False, 'can_register': False}
-    fingerprint, filled = inspect_motor(document.content) if inspect else (None, None)
+    if inspect and (fingerprint is None or filled is None):
+        fingerprint, filled = inspect_motor(document.content)
     saved = SavedMotor.objects.filter(uuid=document.origin_uuid).first() if document.origin_uuid else None
     if saved is None and inspect:
         saved = SavedMotor.objects.filter(fingerprint=fingerprint).first()

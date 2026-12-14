@@ -506,7 +506,7 @@ def source_workbook_data(marker, assign_url):
     from .pdf_views import workbook_data
 
     return {
-        **workbook_data(marker.source_workbook, sheets=False, context='button-source'),
+        **workbook_data(marker.source_workbook, sheets=False, context='button-source', preferred_sheet=marker.source_sheet),
         'preferred_sheet': marker.source_sheet,
         'select_source_url': assign_url,
     }

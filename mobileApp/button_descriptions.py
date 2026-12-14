@@ -1,6 +1,9 @@
 """Optional button notes. Template values follow the last edit of the linked cell or note."""
+from collections import OrderedDict
+from hashlib import blake2b
 from pathlib import Path
 import re
+from threading import Lock
 import unicodedata
 from uuid import uuid4
 
@@ -8,7 +11,7 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 
 from .models import Motor, PdfMarker, WorkbookDocument
-from .workbook_service import formatted_value, load_document
+from .workbook_service import extract_single_sheet_zip, formatted_value, load_document
 
 
 # The location is relative to the matching label on the standard motor form.
@@ -32,6 +35,11 @@ MAX_VALUE = 2000
 def label_key(value):
     text = unicodedata.normalize('NFKD', str(value or '').casefold()).replace('°', 'o')
     return ' '.join(re.sub(r'[^a-z0-9 ]', '', text).split())
+
+
+_TEMPLATE_VALUES_CACHE = OrderedDict()
+_TEMPLATE_VALUES_LOCK = Lock()
+_MAX_TEMPLATE_CACHE = 256
 
 
 class TemplateReader:
@@ -60,10 +68,39 @@ class TemplateReader:
         key = (identifier, name)
         if key not in self.values:
             try:
-                if identifier not in self.books:
-                    self.books[identifier] = load_document(self.document(identifier).content, read_only=True, data_only=True)
-                book = self.books[identifier]
-                self.values[key] = template_values(book[name], book.epoch) if name in book.sheetnames else {}
+                doc = self.document(identifier)
+                ref = doc.__dict__.get('content')
+                raw = None
+                if isinstance(ref, str) and ref:
+                    content_key = ref
+                else:
+                    raw = bytes(doc.content)
+                    content_key = blake2b(raw, digest_size=16).digest()
+                cache_key = (content_key, name)
+                with _TEMPLATE_VALUES_LOCK:
+                    cached = _TEMPLATE_VALUES_CACHE.get(cache_key)
+                    if cached is not None:
+                        _TEMPLATE_VALUES_CACHE.move_to_end(cache_key)
+                        self.values[key] = dict(cached)
+                        return self.values[key]
+
+                if raw is None:
+                    raw = bytes(doc.content)
+                single = extract_single_sheet_zip(raw, name)
+                if single is None:
+                    extracted = {}
+                else:
+                    book = load_document(single, read_only=True, data_only=True)
+                    try:
+                        extracted = template_values(book[name], book.epoch) if name in book.sheetnames else {}
+                    finally:
+                        book.close()
+                with _TEMPLATE_VALUES_LOCK:
+                    _TEMPLATE_VALUES_CACHE[cache_key] = dict(extracted)
+                    _TEMPLATE_VALUES_CACHE.move_to_end(cache_key)
+                    if len(_TEMPLATE_VALUES_CACHE) > _MAX_TEMPLATE_CACHE:
+                        _TEMPLATE_VALUES_CACHE.popitem(last=False)
+                self.values[key] = dict(extracted)
             except (ValidationError, OSError):
                 self.values[key] = {}
         return self.values[key]
