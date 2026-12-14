@@ -466,7 +466,11 @@
             }
         }
 
-        visibleSheets() { return this.metadata?.sheets.filter((sheet) => !['hidden', 'veryHidden'].includes(sheet.state)) || []; }
+        visibleSheets() {
+            const sheets = this.metadata?.sheets || [];
+            const visible = sheets.filter((sheet) => !['hidden', 'veryHidden'].includes(sheet.state));
+            return visible.length ? visible : sheets;
+        }
 
         currentSheet() {
             return this.metadata?.sheets.find((sheet) => sheet.name === this.sheet);
@@ -553,7 +557,7 @@
             this.selectedRow = saved?.row || 1;
             this.selectedCol = saved?.col || 1;
             const sheet = this.currentSheet();
-            this.formMode = saved?.formMode ?? (sheet.layout?.presentation === 'form');
+            this.formMode = Boolean((saved?.formMode ?? (sheet.layout?.presentation === 'form')) && sheet.layout?.content_bounds);
             this.zoom = saved?.zoom || 1;
             this.fitMode = saved?.fitMode || null;
             this.canvas.style.zoom = this.zoom;
@@ -561,7 +565,7 @@
             this.rowCount = Math.min(MAX_ROWS, Math.max(100, sheet.rows + 30, this.selectedRow + 10));
             this.colCount = Math.min(MAX_COLUMNS, Math.max(26, sheet.columns + 5, this.selectedCol + 5));
             this.prepareLayout();
-            if (this.formMode && !saved) {
+            if (this.formMode && this.layout?.content_bounds && !saved) {
                 this.selectedRow = this.layout.content_bounds.min_row;
                 this.selectedCol = this.layout.content_bounds.min_col;
             }
@@ -577,9 +581,9 @@
         }
 
         updateCanvasSize() {
-            const bounds = this.layout.content_bounds;
-            this.sheetWidth = this.headerWidth + this.colAxis.offset((this.formMode ? bounds.max_col : this.colCount) + 1) - this.originX;
-            this.sheetHeight = this.headerHeight + this.rowAxis.offset((this.formMode ? bounds.max_row : this.rowCount) + 1) - this.originY;
+            const bounds = this.formMode && this.layout?.content_bounds ? this.layout.content_bounds : null;
+            this.sheetWidth = this.headerWidth + this.colAxis.offset((bounds ? bounds.max_col : this.colCount) + 1) - this.originX;
+            this.sheetHeight = this.headerHeight + this.rowAxis.offset((bounds ? bounds.max_row : this.rowCount) + 1) - this.originY;
             this.canvas.style.width = `${this.sheetWidth}px`;
             this.canvas.style.height = `${this.sheetHeight}px`;
             this.borderLayer.setAttribute('width', this.sheetWidth);
@@ -601,9 +605,9 @@
             this.originX = this.formMode && layout.content_bounds ? this.colAxis.offset(layout.content_bounds.min_col) : 0;
             this.originY = this.formMode && layout.content_bounds ? this.rowAxis.offset(layout.content_bounds.min_row) : 0;
             this.panel.classList.toggle('is-form-view', this.formMode);
-            this.presentationButton.hidden = layout.presentation !== 'form';
+            this.presentationButton.hidden = layout.presentation !== 'form' || !layout.content_bounds;
             this.presentationButton.textContent = this.formMode ? 'Ver cuadrícula' : 'Vista ficha';
-            this.fitPageButton.hidden = layout.presentation !== 'form';
+            this.fitPageButton.hidden = layout.presentation !== 'form' || !layout.content_bounds;
             this.canvas.classList.toggle('without-gridlines', this.formMode || layout.show_gridlines === false);
             this.imageLayer.replaceChildren();
             for (const image of [...layout.images || [], ...layout.charts || []]) {
@@ -622,9 +626,11 @@
 
         updateChartStrokes() {
             for (const image of this.imageLayer.querySelectorAll('[data-original-src]')) {
-                const xml = atob(image.dataset.originalSrc.split(',')[1]);
-                const adjusted = xml.replace(/stroke-width="([\d.e+-]+)"/gi, (_, value) => `stroke-width="${Math.max(Number(value), 1 / this.zoom)}"`);
-                image.src = 'data:image/svg+xml;base64,' + btoa(adjusted);
+                try {
+                    const xml = atob(image.dataset.originalSrc.split(',')[1]);
+                    const adjusted = xml.replace(/stroke-width="([\d.e+-]+)"/gi, (_, value) => `stroke-width="${Math.max(Number(value), 1 / this.zoom)}"`);
+                    image.src = 'data:image/svg+xml;base64,' + btoa(adjusted);
+                } catch (_) {}
             }
         }
 
@@ -786,7 +792,7 @@
             if (!this.visible || !this.sheet) return;
             const top = this.viewport.scrollTop / this.zoom;
             const left = this.viewport.scrollLeft / this.zoom;
-            const bounds = this.formMode ? this.layout.content_bounds : { min_row: 1, min_col: 1, max_row: this.rowCount, max_col: this.colCount };
+            const bounds = this.formMode && this.layout?.content_bounds ? this.layout.content_bounds : { min_row: 1, min_col: 1, max_row: this.rowCount, max_col: this.colCount };
             const rowStart = Math.max(bounds.min_row, this.rowAxis.at(Math.max(0, top + this.originY - ROW_HEIGHT), this.rowCount));
             const colStart = Math.max(bounds.min_col, this.colAxis.at(Math.max(0, left + this.originX - COLUMN_WIDTH), this.colCount));
             const rowEnd = Math.min(bounds.max_row, this.rowCount, this.rowAxis.at(top + this.originY + this.viewport.clientHeight / this.zoom + ROW_HEIGHT * 2, this.rowCount));
@@ -1170,7 +1176,7 @@
             if (this.hasUnsavedChanges &&
                 !(await window.confirmAppAction('Recargar ficha', 'Al recargar se descartarán los cambios sin guardar.', 'Recargar ficha', { danger: true }))) return;
             if (epoch !== this.epoch || this.busy) return;
-            const metadata = { ...this.metadata, context: this.context, preferred_sheet: this.sheet,
+            const metadata = { ...this.metadata, context: this.context, preferred_sheet: this.sheet || this.metadata.preferred_sheet,
                 piece_edit:this.pieceEdit, piece_unpublished:this.pieceUnpublished,
                 piece_name:this.context === 'piece-import' ? this.pieceNameInput.value : this.pieceDraftName, piece_category_id:this.pieceCategoryId,
                 removeMarker: this.removeMarker, select_source_url: this.selectSourceUrl };

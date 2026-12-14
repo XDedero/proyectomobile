@@ -1,17 +1,14 @@
 """Optional button notes. Template values follow the last edit of the linked cell or note."""
-from io import BytesIO
+from pathlib import Path
 import re
 import unicodedata
 from uuid import uuid4
-from zipfile import BadZipFile
 
 from django.core.exceptions import ValidationError
 from django.db.models import Q
-from openpyxl import load_workbook
-from openpyxl.utils.exceptions import InvalidFileException
 
 from .models import Motor, PdfMarker, WorkbookDocument
-from .workbook_service import formatted_value
+from .workbook_service import formatted_value, load_document
 
 
 # The location is relative to the matching label on the standard motor form.
@@ -64,10 +61,10 @@ class TemplateReader:
         if key not in self.values:
             try:
                 if identifier not in self.books:
-                    self.books[identifier] = load_workbook(BytesIO(self.document(identifier).content), read_only=True, data_only=True)
+                    self.books[identifier] = load_document(self.document(identifier).content, read_only=True, data_only=True)
                 book = self.books[identifier]
                 self.values[key] = template_values(book[name], book.epoch) if name in book.sheetnames else {}
-            except (OSError, BadZipFile, InvalidFileException, KeyError, ValueError):
+            except (ValidationError, OSError):
                 self.values[key] = {}
         return self.values[key]
 

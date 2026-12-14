@@ -5,25 +5,28 @@ from io import BytesIO, StringIO
 from pathlib import Path
 import re
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 from openpyxl.utils.exceptions import IllegalCharacterError
 
 MAX_CSV_CELLS = 500_000
 _XML_PREFIX = r'(?:[A-Za-z_][\w.-]*:)?'
 _CELL_XML = re.compile(r'<(?P<tag>' + _XML_PREFIX + r'c)\b(?P<attrs>[^>]*?)(?:\s*/>|>(?P<body>.*?)</(?P=tag)\s*>)', re.S)
-_FORMULA_XML = re.compile(r'<(?P<tag>' + _XML_PREFIX + r'f)\b[^>]*(?:\s*/>|>.*?</(?P=tag)\s*>)', re.S)
-_VALUE_XML = re.compile(r'<(?P<tag>' + _XML_PREFIX + r'v)\b[^>]*(?:\s*/>|>(?P<body>.*?)</(?P=tag)\s*>)', re.S)
+_FORMULA_XML = re.compile(r'<(?P<tag>' + _XML_PREFIX + r'f)\b[^>]*?(?:\s*/>|>.*?</(?P=tag)\s*>)', re.S)
+_VALUE_XML = re.compile(r'<(?P<tag>' + _XML_PREFIX + r'v)\b[^>]*?(?:\s*/>|>(?P<body>.*?)</(?P=tag)\s*>)', re.S)
 _TYPE_ATTR = re.compile(r'\s+t\s*=\s*([\'"])(.*?)\1')
 
 
 def _strip_sheet_formulas(payload):
     if b'<f' not in payload and b':f' not in payload:
         return payload
-    xml = payload.decode('utf-8')
+    try:
+        xml = payload.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return payload
 
     def replace_cell(match):
         body = match['body']
@@ -57,36 +60,48 @@ def _strip_sheet_formulas(payload):
 def flatten_xlsx_formulas(content):
     """Strip formula tags while retaining Excel's cached static values and all styles/drawings."""
     raw = bytes(content)
-    with ZipFile(BytesIO(raw)) as archive:
-        names = archive.namelist()
-        parts = {name: archive.read(name) for name in names}
+    try:
+        with ZipFile(BytesIO(raw)) as archive:
+            names = archive.namelist()
+            parts = {name: archive.read(name) for name in names}
+    except (BadZipFile, KeyError, OSError):
+        return raw
 
     changed = False
     for name in list(names):
-        if name.startswith('xl/worksheets/') and name.endswith('.xml'):
+        lower = name.lower()
+        if lower.startswith('xl/worksheets/') and lower.endswith('.xml'):
             stripped = _strip_sheet_formulas(parts[name])
             if stripped != parts[name]:
                 parts[name] = stripped
                 changed = True
 
-    if 'xl/calcChain.xml' in parts:
-        parts.pop('xl/calcChain.xml')
-        names = [n for n in names if n != 'xl/calcChain.xml']
+    by_lower = {name.lower(): name for name in names}
+    calc_chain = by_lower.get('xl/calcchain.xml')
+    if calc_chain:
+        parts.pop(calc_chain, None)
+        names = [n for n in names if n != calc_chain]
         changed = True
-        rels_path = 'xl/_rels/workbook.xml.rels'
-        if rels_path in parts:
-            rels_root = ET.fromstring(parts[rels_path])
-            for rel in list(rels_root):
-                if (rel.get('Type') or '').endswith('/calcChain') or 'calcChain.xml' in (rel.get('Target') or ''):
-                    rels_root.remove(rel)
-            parts[rels_path] = ET.tostring(rels_root, encoding='utf-8', xml_declaration=True)
-        ct_path = '[Content_Types].xml'
-        if ct_path in parts:
-            ct_root = ET.fromstring(parts[ct_path])
-            for item in list(ct_root):
-                if item.get('PartName') == '/xl/calcChain.xml':
-                    ct_root.remove(item)
-            parts[ct_path] = ET.tostring(ct_root, encoding='utf-8', xml_declaration=True)
+        rels_path = by_lower.get('xl/_rels/workbook.xml.rels')
+        if rels_path:
+            try:
+                rels_root = ET.fromstring(parts[rels_path])
+                for rel in list(rels_root):
+                    if (rel.get('Type') or '').lower().endswith('/calcchain') or 'calcchain.xml' in (rel.get('Target') or '').lower():
+                        rels_root.remove(rel)
+                parts[rels_path] = ET.tostring(rels_root, encoding='utf-8', xml_declaration=True)
+            except ET.ParseError:
+                pass
+        ct_path = by_lower.get('[content_types].xml')
+        if ct_path:
+            try:
+                ct_root = ET.fromstring(parts[ct_path])
+                for item in list(ct_root):
+                    if (item.get('PartName') or '').lower() == '/xl/calcchain.xml':
+                        ct_root.remove(item)
+                parts[ct_path] = ET.tostring(ct_root, encoding='utf-8', xml_declaration=True)
+            except ET.ParseError:
+                pass
 
     if not changed:
         return raw
@@ -147,6 +162,7 @@ def csv_workbook(upload):
 
 def inspect_button_file(upload, selected=None, *, preview=False, allow_default=False, flatten_formulas=True, return_sheets=False):
     from .views import validate_excel
+    from .workbook_service import load_document, sanitize_col_level
 
     suffix = Path(upload.name).suffix.lower()
     if suffix == '.csv':
@@ -156,11 +172,10 @@ def inspect_button_file(upload, selected=None, *, preview=False, allow_default=F
         content = xls_to_xlsx(upload)
     else:
         validate_excel(upload)
-        from .workbook_service import sanitize_col_level
         content = sanitize_col_level(upload.read())
         if flatten_formulas:
             content = flatten_xlsx_formulas(content)
-    workbook = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
+    workbook = load_document(content, read_only=True, data_only=True)
     try:
         sheets = [sheet.title for sheet in workbook.worksheets if sheet.sheet_state == 'visible']
         if not sheets:

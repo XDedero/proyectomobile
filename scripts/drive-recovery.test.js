@@ -60,8 +60,9 @@ test('recovery creates a new Excel with the same association', async () => {
         associationKey: 'project_one', localRecordKey: 'project_one_xlsx', driveTarget: { missing: true } });
     assert.equal(result.action, 'created');
     assert.equal(uploads[0].method, 'POST');
-    assert.match(uploads[0].body, /"associationKey":"project_one"/);
-    assert.match(uploads[0].body, /bG9jYWwteGxzeA==/);
+    const uploadBody = Buffer.isBuffer(uploads[0].body) ? uploads[0].body.toString('utf8') : uploads[0].body;
+    assert.match(uploadBody, /"associationKey":"project_one"/);
+    assert.ok(Buffer.isBuffer(uploads[0].body) ? uploads[0].body.includes(Buffer.from('local-xlsx')) : /bG9jYWwteGxzeA==/.test(uploadBody));
 });
 
 test('recovery refuses to overwrite an Excel recreated by another device', async () => {
@@ -90,7 +91,8 @@ test('explicit forced save replaces a newer Excel at the same Drive ID', async (
     assert.equal(result.action, 'updated');
     assert.equal(uploads[0].method, 'PATCH');
     assert.match(uploads[0].url, /files\/original-excel\?/);
-    assert.match(uploads[0].body, /bG9jYWwtY29ycmVjdA==/);
+    const patchBody = Buffer.isBuffer(uploads[0].body) ? uploads[0].body.toString('utf8') : uploads[0].body;
+    assert.ok(Buffer.isBuffer(uploads[0].body) ? uploads[0].body.includes(Buffer.from('local-correct')) : /bG9jYWwtY29ycmVjdA==/.test(patchBody));
 });
 
 test('an identical published PDF reuses its ID and only patches its name', async () => {
@@ -134,7 +136,7 @@ test('a different PDF still uploads its bytes to the validated original ID', asy
         _fetchWithAuth: async (url, options) => {
             assert.match(url, /\/upload\/drive\/v3\/files\/pdf1\?/);
             assert.equal(options.method, 'PATCH');
-            assert.ok(options.body.includes(content.toString('base64')));
+            assert.ok(Buffer.isBuffer(options.body) ? options.body.includes(content) : options.body.includes(content.toString('base64')));
             return {ok: true, json: async () => file};
         },
     };

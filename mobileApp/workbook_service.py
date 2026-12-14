@@ -8,20 +8,24 @@ import colorsys
 from fractions import Fraction
 from functools import lru_cache
 from io import BytesIO
+import logging
 import math
 import posixpath
 import re
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from django.core.exceptions import ValidationError
 from openpyxl import load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Font
 from openpyxl.styles.colors import COLOR_INDEX
 from openpyxl.styles.numbers import is_date_format
 from openpyxl.utils.cell import column_index_from_string, get_column_letter
 from openpyxl.utils.datetime import from_excel
+
+logger = logging.getLogger(__name__)
 
 MAX_ROWS = 1_048_576
 MAX_COLUMNS = 16_384
@@ -35,12 +39,37 @@ def positive_integer(value, name, maximum=None):
     return value
 
 
-_COL_TAG_RE = re.compile(rb'<(?:[A-Za-z_][\w.-]*:)?col\b[^>]*>')
-_COL_LEVEL_ATTR_RE = re.compile(rb'\s+level=(?:"[^"]*"|\'[^\']*\')')
+_COL_TAG_RE = re.compile(rb'<(?:[A-Za-z_][\w.-]*:)?(?:col|row)\b[^>]*>')
+_COL_LEVEL_ATTR_RE = re.compile(rb'\s+level=(?:"([^"]*)"|\'([^\']*)\')')
+_ALLOWED_COL_ATTRS = {'min', 'max', 'width', 'bestFit', 'hidden', 'outlineLevel', 'collapsed', 'style', 'customWidth'}
+_DROP_ALWAYS_REL_SUFFIXES = (
+    '/calcChain', '/externalLink', '/pivotCacheDefinition', '/pivotTable',
+    '/chartsheet', '/comments', '/threadedComments',
+)
+_DROP_EXTRAS_REL_SUFFIXES = ('/drawing', '/table', '/vmlDrawing', '/chart', '/image')
+_DROP_WORKSHEET_EXTRAS = {
+    'drawing', 'legacyDrawing', 'legacyDrawingHF', 'autoFilter', 'dataValidations',
+    'conditionalFormatting', 'tableParts', 'hyperlinks', 'pageSetup', 'pageMargins',
+    'printOptions', 'headerFooter', 'scenarios', 'extLst', 'controls', 'oleObjects',
+    'customProperties', 'ignoredErrors', 'protectedRanges', 'sheetViews', 'sheetPr',
+}
+
+
+def _clean_tag_level(match):
+    tag = match.group(0)
+    if b'level=' not in tag:
+        return tag
+    level_match = _COL_LEVEL_ATTR_RE.search(tag)
+    level_value = (level_match.group(1) if level_match.group(1) is not None else level_match.group(2)) if level_match else b''
+    cleaned = _COL_LEVEL_ATTR_RE.sub(b'', tag)
+    if b'outlineLevel=' not in cleaned and level_value.isdigit():
+        suffix = b'/>' if cleaned.endswith(b'/>') else b'>'
+        cleaned = cleaned[:-len(suffix)] + b' outlineLevel="' + level_value + b'"' + suffix
+    return cleaned
 
 
 def sanitize_col_level(content):
-    """Strip non-standard `level` attributes emitted by SheetJS on <col> elements."""
+    """Strip non-standard `level` attributes emitted by SheetJS on <col>/<row> elements."""
     raw = bytes(content)
     changed = False
     with ZipFile(BytesIO(raw)) as archive:
@@ -48,8 +77,9 @@ def sanitize_col_level(content):
         parts = {}
         for name in names:
             data = archive.read(name)
-            if name.startswith('xl/worksheets/') and name.endswith('.xml') and b'level=' in data:
-                cleaned = _COL_TAG_RE.sub(lambda match: _COL_LEVEL_ATTR_RE.sub(b'', match.group(0)), data)
+            lower = name.lower()
+            if lower.startswith('xl/worksheets/') and lower.endswith('.xml') and b'level=' in data:
+                cleaned = _COL_TAG_RE.sub(_clean_tag_level, data)
                 if cleaned != data:
                     changed = True
                     data = cleaned
@@ -63,18 +93,338 @@ def sanitize_col_level(content):
     return output.getvalue()
 
 
+def _resolve_zip_member(base_part, target, by_lower):
+    normalized = (target or '').replace('\\', '/')
+    if not normalized:
+        return None
+    if normalized.startswith('/'):
+        candidate = normalized.lstrip('/')
+    else:
+        base_dir = posixpath.dirname(base_part)
+        candidate = posixpath.normpath(posixpath.join(base_dir, normalized)) if base_dir else posixpath.normpath(normalized)
+    return by_lower.get(candidate.lower())
+
+
+def _int_in_range(value, minimum, maximum=None):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed < minimum or (maximum is not None and parsed > maximum):
+        return None
+    return parsed
+
+
+def _finite_number(value, minimum=0.0):
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= minimum else None
+
+
+def _clean_styles_xml(styles_bytes):
+    try:
+        root = ET.fromstring(styles_bytes)
+    except ET.ParseError:
+        return None, 0, 0
+    for font in root.iter():
+        if font.tag.split('}')[-1] != 'font':
+            continue
+        for child in list(font):
+            if child.tag.split('}')[-1] == 'family':
+                if _int_in_range(child.get('val'), 0, 14) is None:
+                    font.remove(child)
+    for border in root.iter():
+        if border.tag.split('}')[-1] == 'border':
+            for edge in border:
+                if edge.get('style') in ('', 'none'):
+                    edge.attrib.pop('style', None)
+    for align in root.iter():
+        if align.tag.split('}')[-1] == 'alignment' and 'textRotation' in align.attrib:
+            rot = _int_in_range(align.get('textRotation'), 0, 255)
+            if rot is None or (rot > 180 and rot != 255):
+                align.attrib.pop('textRotation', None)
+    cell_xf_count = sum(
+        len(el) for el in root if el.tag.split('}')[-1] == 'cellXfs'
+    )
+    dxf_count = sum(
+        len(el) for el in root if el.tag.split('}')[-1] == 'dxfs'
+    )
+    return ET.tostring(root, encoding='utf-8', xml_declaration=True), cell_xf_count, dxf_count
+
+
+def _clean_rels_xml(rels_bytes, owner_part, by_lower, dropped_lower, *, strip_extras):
+    try:
+        root = ET.fromstring(rels_bytes)
+    except ET.ParseError:
+        return None, set(), set(), set()
+    kept_rids = set()
+    dropped_rids = set()
+    chartsheet_rids = set()
+    blocked_suffixes = _DROP_ALWAYS_REL_SUFFIXES + (_DROP_EXTRAS_REL_SUFFIXES if strip_extras else ())
+    for rel in list(root):
+        rid = rel.get('Id', '')
+        rel_type = rel.get('Type', '')
+        if any(rel_type.endswith(suffix) for suffix in blocked_suffixes):
+            if rel_type.endswith('/chartsheet') and rid:
+                chartsheet_rids.add(rid)
+            if rid:
+                dropped_rids.add(rid)
+            root.remove(rel)
+            continue
+        if rel.get('TargetMode') == 'External':
+            if rid:
+                kept_rids.add(rid)
+            continue
+        member = _resolve_zip_member(owner_part, rel.get('Target', ''), by_lower)
+        if not member or member.lower() in dropped_lower:
+            if rid:
+                dropped_rids.add(rid)
+            root.remove(rel)
+            continue
+        owner_dir = posixpath.dirname(owner_part)
+        rel.set('Target', posixpath.relpath(member, owner_dir) if owner_dir else member)
+        if rid:
+            kept_rids.add(rid)
+    return ET.tostring(root, encoding='utf-8', xml_declaration=True), kept_rids, dropped_rids, chartsheet_rids
+
+
+def _clean_worksheet_xml(ws_bytes, kept_rids, cell_xf_count, dxf_count, shared_count, *, strip_extras, strip_styles):
+    try:
+        root = ET.fromstring(ws_bytes)
+    except ET.ParseError:
+        return ws_bytes
+    for child in list(root):
+        local = child.tag.split('}')[-1]
+        if strip_extras and local in _DROP_WORKSHEET_EXTRAS:
+            root.remove(child)
+            continue
+        if local == 'cols':
+            for col in list(child):
+                if col.tag.split('}')[-1] != 'col':
+                    continue
+                if 'level' in col.attrib and 'outlineLevel' not in col.attrib:
+                    lvl = _int_in_range(col.get('level'), 0, 7)
+                    if lvl is not None:
+                        col.set('outlineLevel', str(lvl))
+                for attr in list(col.attrib):
+                    if attr not in _ALLOWED_COL_ATTRS:
+                        col.attrib.pop(attr, None)
+                if _int_in_range(col.get('min'), 1, MAX_COLUMNS) is None:
+                    child.remove(col)
+                    continue
+                if 'max' in col.attrib and _int_in_range(col.get('max'), 1, MAX_COLUMNS) is None:
+                    child.remove(col)
+                    continue
+                if 'width' in col.attrib and _finite_number(col.get('width'), 0.0) is None:
+                    col.attrib.pop('width', None)
+                if 'outlineLevel' in col.attrib and _int_in_range(col.get('outlineLevel'), 0) is None:
+                    col.attrib.pop('outlineLevel', None)
+                if 'style' in col.attrib and (strip_styles or _int_in_range(col.get('style'), 0, max(cell_xf_count - 1, -1)) is None):
+                    col.attrib.pop('style', None)
+            if not len(child):
+                root.remove(child)
+        elif local == 'sheetViews':
+            for sv in child:
+                if sv.tag.split('}')[-1] == 'sheetView' and 'zoomScale' in sv.attrib:
+                    if _int_in_range(sv.get('zoomScale'), 10, 400) is None:
+                        sv.attrib.pop('zoomScale', None)
+        elif local == 'conditionalFormatting':
+            for rule in list(child):
+                if rule.tag.split('}')[-1] == 'cfRule' and 'dxfId' in rule.attrib:
+                    if strip_styles or _int_in_range(rule.get('dxfId'), 0, max(dxf_count - 1, -1)) is None:
+                        child.remove(rule)
+            if not len(child):
+                root.remove(child)
+        elif local == 'mergeCells':
+            for mc in list(child):
+                ref = mc.get('ref', '')
+                if not re.fullmatch(r'[A-Za-z]{1,3}\d+:[A-Za-z]{1,3}\d+', ref):
+                    child.remove(mc)
+            if len(child):
+                child.set('count', str(len(child)))
+            else:
+                root.remove(child)
+        elif local in ('hyperlinks', 'tableParts'):
+            for item in list(child):
+                rid = next((v for k, v in item.attrib.items() if k.split('}')[-1] == 'id'), None)
+                if rid and rid not in kept_rids:
+                    child.remove(item)
+            if not len(child):
+                root.remove(child)
+            elif local == 'tableParts':
+                child.set('count', str(len(child)))
+        elif local == 'drawing':
+            rid = next((v for k, v in child.attrib.items() if k.split('}')[-1] == 'id'), None)
+            if rid and rid not in kept_rids:
+                root.remove(child)
+        elif local == 'sheetData':
+            for row in child:
+                if row.tag.split('}')[-1] != 'row':
+                    continue
+                if 'level' in row.attrib and 'outlineLevel' not in row.attrib:
+                    lvl = _int_in_range(row.get('level'), 0, 7)
+                    if lvl is not None:
+                        row.set('outlineLevel', str(lvl))
+                row.attrib.pop('level', None)
+                if 'ht' in row.attrib and _finite_number(row.get('ht'), 0.0) is None:
+                    row.attrib.pop('ht', None)
+                if 'outlineLevel' in row.attrib and _int_in_range(row.get('outlineLevel'), 0) is None:
+                    row.attrib.pop('outlineLevel', None)
+                if 's' in row.attrib and (strip_styles or _int_in_range(row.get('s'), 0, max(cell_xf_count - 1, -1)) is None):
+                    row.attrib.pop('s', None)
+                for cell in row:
+                    if cell.tag.split('}')[-1] != 'c':
+                        continue
+                    if 's' in cell.attrib and (strip_styles or _int_in_range(cell.get('s'), 0, max(cell_xf_count - 1, -1)) is None):
+                        cell.attrib.pop('s', None)
+                    if cell.get('t') == 's':
+                        v_node = next((el for el in cell if el.tag.split('}')[-1] == 'v'), None)
+                        idx = _int_in_range(v_node.text if v_node is not None else None, 0, max(shared_count - 1, -1))
+                        if idx is None:
+                            cell.attrib.pop('t', None)
+                            if v_node is not None:
+                                cell.remove(v_node)
+    return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+
+def _sanitize_for_openpyxl(raw, *, strip_extras=False, strip_styles=False):
+    """Build a sanitized in-memory XLSX copy when openpyxl rejects quirkier OOXML parts."""
+    with ZipFile(BytesIO(raw)) as archive:
+        names = archive.namelist()
+        by_lower = {name.lower(): name for name in names}
+        if 'xl/workbook.xml' not in by_lower:
+            return raw
+        parts = {name: archive.read(name) for name in names}
+
+    dropped_lower = {'docprops/core.xml', 'docprops/custom.xml', 'xl/calcchain.xml'}
+    if strip_styles:
+        dropped_lower.add('xl/styles.xml')
+
+    cell_xf_count = dxf_count = 0
+    styles_member = by_lower.get('xl/styles.xml')
+    if styles_member and not strip_styles:
+        cleaned_styles, cell_xf_count, dxf_count = _clean_styles_xml(parts[styles_member])
+        if cleaned_styles is None:
+            dropped_lower.add('xl/styles.xml')
+            strip_styles = True
+        else:
+            parts[styles_member] = cleaned_styles
+
+    shared_count = 0
+    shared_member = by_lower.get('xl/sharedstrings.xml')
+    if shared_member:
+        try:
+            shared_root = ET.fromstring(parts[shared_member])
+            shared_count = len(shared_root)
+        except ET.ParseError:
+            dropped_lower.add('xl/sharedstrings.xml')
+
+    rels_kept = {}
+    chartsheet_rids = set()
+    wb_kept_rids = set()
+    wb_rels_member = by_lower.get('xl/_rels/workbook.xml.rels')
+    if wb_rels_member:
+        cleaned_wb_rels, wb_kept_rids, _, chartsheet_rids = _clean_rels_xml(
+            parts[wb_rels_member], by_lower['xl/workbook.xml'], by_lower, dropped_lower, strip_extras=strip_extras,
+        )
+        if cleaned_wb_rels is not None:
+            parts[wb_rels_member] = cleaned_wb_rels
+
+    root_rels_member = by_lower.get('_rels/.rels')
+    if root_rels_member:
+        cleaned_root_rels, _, _, _ = _clean_rels_xml(
+            parts[root_rels_member], '', by_lower, dropped_lower, strip_extras=strip_extras,
+        )
+        if cleaned_root_rels is not None:
+            parts[root_rels_member] = cleaned_root_rels
+
+    wb_member = by_lower['xl/workbook.xml']
+    try:
+        wb_root = ET.fromstring(parts[wb_member])
+        for child in list(wb_root):
+            local = child.tag.split('}')[-1]
+            if local in ('externalReferences', 'pivotCaches') or (strip_extras and local == 'definedNames'):
+                wb_root.remove(child)
+            elif local == 'sheets' and (chartsheet_rids or wb_kept_rids):
+                kept_sheets = [
+                    sheet for sheet in child
+                    if (rid := next((v for k, v in sheet.attrib.items() if k.split('}')[-1] == 'id'), None)) not in chartsheet_rids
+                    and (not wb_kept_rids or not rid or rid in wb_kept_rids)
+                ]
+                if kept_sheets and len(kept_sheets) < len(child):
+                    child[:] = kept_sheets
+        parts[wb_member] = ET.tostring(wb_root, encoding='utf-8', xml_declaration=True)
+    except ET.ParseError:
+        pass
+
+    for name in list(names):
+        lower = name.lower()
+        if lower.startswith('xl/worksheets/') and lower.endswith('.xml'):
+            rels_name = posixpath.join(posixpath.dirname(name), '_rels', posixpath.basename(name) + '.rels')
+            rels_member = by_lower.get(rels_name.lower())
+            ws_kept = set()
+            if rels_member:
+                cleaned_ws_rels, ws_kept, _, _ = _clean_rels_xml(
+                    parts[rels_member], name, by_lower, dropped_lower, strip_extras=strip_extras,
+                )
+                if cleaned_ws_rels is not None:
+                    parts[rels_member] = cleaned_ws_rels
+                    rels_kept[name] = ws_kept
+            parts[name] = _clean_worksheet_xml(
+                parts[name], ws_kept, cell_xf_count, dxf_count, shared_count,
+                strip_extras=strip_extras, strip_styles=strip_styles,
+            )
+
+    ct_member = by_lower.get('[content_types].xml')
+    if ct_member:
+        try:
+            ct_root = ET.fromstring(parts[ct_member])
+            for item in list(ct_root):
+                part_name = (item.get('PartName') or '').lstrip('/').lower()
+                if part_name in dropped_lower:
+                    ct_root.remove(item)
+            parts[ct_member] = ET.tostring(ct_root, encoding='utf-8', xml_declaration=True)
+        except ET.ParseError:
+            pass
+
+    output = BytesIO()
+    with ZipFile(output, 'w', compression=ZIP_DEFLATED) as target:
+        for name in names:
+            if name.lower() in dropped_lower:
+                continue
+            target.writestr(name, parts[name])
+    return output.getvalue()
+
+
 def load_document(content, *, read_only=True, data_only=False):
     raw = bytes(content)
     try:
-        return load_workbook(BytesIO(raw), read_only=read_only, data_only=data_only, keep_links=True)
-    except TypeError as exc:
-        if 'level' in str(exc):
-            try:
-                return load_workbook(BytesIO(sanitize_col_level(raw)), read_only=read_only, data_only=data_only, keep_links=True)
-            except Exception as retry_exc:
-                raise ValidationError('No se pudo leer el libro Excel guardado.') from retry_exc
+        workbook = load_workbook(BytesIO(raw), read_only=read_only, data_only=data_only, keep_links=False)
+        if workbook.sheetnames:
+            return workbook
+        workbook.close()
+        raise ValueError('Workbook loaded without sheets')
+    except BadZipFile as exc:
         raise ValidationError('No se pudo leer el libro Excel guardado.') from exc
     except Exception as exc:
+        for stage, options in (
+            ('sanitized', {}),
+            ('strip_extras', {'strip_extras': True}),
+            ('strip_styles', {'strip_extras': True, 'strip_styles': True}),
+        ):
+            try:
+                candidate = _sanitize_for_openpyxl(raw, **options)
+                workbook = load_workbook(BytesIO(candidate), read_only=read_only, data_only=data_only, keep_links=False)
+                if not workbook.sheetnames:
+                    workbook.close()
+                    continue
+                logger.warning('Recovered workbook during load_document (%s fallback; initial=%s)', stage, type(exc).__name__)
+                return workbook
+            except Exception:
+                continue
+        logger.warning('Failed to read saved Excel workbook (%s: %s)', type(exc).__name__, exc)
         raise ValidationError('No se pudo leer el libro Excel guardado.') from exc
 
 
@@ -256,33 +606,46 @@ def _column_pixels(width, digit_width=7):
 
 def sheet_metadata(sheet, workbook):
     metadata = sheet_dimensions(sheet)
-    normal = workbook._fonts[0]
+    normal = workbook._fonts[0] if workbook._fonts else Font()
     digit_width = _digit_width(normal.name, normal.sz or 11, normal.bold, normal.italic)
-    default_row = (sheet.sheet_format.defaultRowHeight or 15) * 96 / 72
+    raw_default_row = getattr(sheet.sheet_format, 'defaultRowHeight', None)
+    default_row = (raw_default_row if isinstance(raw_default_row, (int, float)) and math.isfinite(raw_default_row) and raw_default_row > 0 else 15) * 96 / 72
     # With no explicit defaultColWidth, 8.43 is the UI character count, not
     # col@width. It needs padding once (explicit XML widths already have it).
-    default_width = sheet.sheet_format.defaultColWidth
+    default_width = getattr(sheet.sheet_format, 'defaultColWidth', None)
+    if not isinstance(default_width, (int, float)) or not math.isfinite(default_width) or default_width <= 0:
+        default_width = None
     default_col = _column_pixels(default_width if default_width is not None else 8.43 + 5 / digit_width, digit_width)
-    row_heights = {str(index): dimension.height * 96 / 72 for index, dimension in sheet.row_dimensions.items() if dimension.height is not None}
+    row_heights = {
+        str(index): dimension.height * 96 / 72
+        for index, dimension in sheet.row_dimensions.items()
+        if isinstance(dimension.height, (int, float)) and math.isfinite(dimension.height) and dimension.height > 0
+    }
     column_widths = {}
     hidden_columns = []
     for key, dimension in sheet.column_dimensions.items():
-        first = dimension.min or column_index_from_string(key)
+        try:
+            first = dimension.min or column_index_from_string(key)
+        except ValueError:
+            continue
         last = dimension.max or first
         for index in range(first, min(last, MAX_COLUMNS) + 1):
-            if dimension.width is not None:
+            if isinstance(dimension.width, (int, float)) and math.isfinite(dimension.width) and dimension.width > 0:
                 column_widths[str(index)] = _column_pixels(dimension.width, digit_width)
             if dimension.hidden:
                 hidden_columns.append(index)
     hidden_rows = [index for index, dimension in sheet.row_dimensions.items() if dimension.hidden]
     merges = [dict(min_row=merged.min_row, max_row=merged.max_row, min_col=merged.min_col, max_col=merged.max_col) for merged in sheet.merged_cells.ranges]
+    view = sheet.views.sheetView[0] if getattr(sheet, 'views', None) and getattr(sheet.views, 'sheetView', None) else None
+    raw_zoom = getattr(view, 'zoomScale', None) if view is not None else None
+    zoom_scale = raw_zoom / 100 if isinstance(raw_zoom, (int, float)) and math.isfinite(raw_zoom) and raw_zoom > 0 else 1.0
     layout = {
         'default_row_height': default_row, 'default_column_width': default_col,
         'row_heights': row_heights, 'column_widths': column_widths,
         'hidden_rows': hidden_rows, 'hidden_columns': hidden_columns,
-        'merges': merges, 'show_gridlines': sheet.sheet_view.showGridLines is not False,
-        'default_style': _font_style(workbook._fonts[0], workbook), 'images': [],
-        'charts': [], 'zoom_scale': (sheet.sheet_view.zoomScale or 100) / 100,
+        'merges': merges, 'show_gridlines': (view.showGridLines is not False) if view is not None else True,
+        'default_style': _font_style(normal, workbook), 'images': [],
+        'charts': [], 'zoom_scale': zoom_scale,
     }
     bordered = [cell for cell in sheet._cells.values() if any(getattr(cell.border, side) and getattr(cell.border, side).style for side in ('left', 'right', 'top', 'bottom'))]
     standard_form = 'FICHA' in str(sheet['B6'].value or '').upper() and str(sheet['B18'].value or '').strip().casefold() == 'marca'
@@ -573,7 +936,12 @@ def _patch_row(match, edits, row_index, prefix):
     tag = match['tag'] if match else prefix + 'row'
     attributes = match['attrs'] if match else f' r="{row_index}"'
     body = match['body'] or '' if match else ''
-    existing = {column_index_from_string(re.match(r'[A-Z]+', _attribute(cell['attrs'], 'r'))[0]): cell for cell in _CELL_XML.finditer(body) if _attribute(cell['attrs'], 'r')}
+    existing = {}
+    for cell in _CELL_XML.finditer(body):
+        ref = _attribute(cell['attrs'], 'r')
+        letters = re.match(r'[A-Za-z]+', ref) if ref else None
+        if letters:
+            existing[column_index_from_string(letters[0].upper())] = cell
     replacements = []
     for edit in edits:
         col = edit['col']
@@ -622,7 +990,7 @@ def _expand_edited_shared_formulas(xml, edits, sheet):
 def _patch_sheet_xml(payload, edits, sheet):
     xml = payload.decode('utf-8')
     xml = _expand_edited_shared_formulas(xml, edits, sheet)
-    match = re.search(r'<(?P<tag>' + _XML_PREFIX + r'sheetData)\b[^>]*(?:\s*/>|>(?P<body>.*?)</(?P=tag)\s*>)', xml, re.S)
+    match = re.search(r'<(?P<tag>' + _XML_PREFIX + r'sheetData)\b(?P<attrs>[^>]*?)(?:\s*/>|>(?P<body>.*?)</(?P=tag)\s*>)', xml, re.S)
     if match is None:
         raise ValidationError('El Excel no contiene una tabla de celdas válida.')
     prefix = match['tag'][:-9]
@@ -642,7 +1010,7 @@ def _patch_sheet_xml(payload, edits, sheet):
             replacements.append((position, position, index, replacement))
     for start, end, index, replacement in sorted(replacements, key=lambda item: (item[0], item[1], item[2]), reverse=True):
         body = body[:start] + replacement + body[end:]
-    xml = xml[:match.start()] + f'<{match["tag"]}>{body}</{match["tag"]}>' + xml[match.end():]
+    xml = xml[:match.start()] + f'<{match["tag"]}{match["attrs"]}>{body}</{match["tag"]}>' + xml[match.end():]
     # Update the used range so new cells remain visible after reopening.
     dimension = sheet.calculate_dimension()
     xml = re.sub(r'(<' + _XML_PREFIX + r'dimension\b[^>]*\bref\s*=\s*)([\'"])(.*?)\2', lambda item: item[1] + quoteattr(dimension), xml, count=1)
@@ -673,18 +1041,28 @@ def _lossless_values(content, edits, workbook):
 def _sheet_paths(archive):
     namespace = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
     rel_namespace = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
-    book = ET.fromstring(archive.read('xl/workbook.xml'))
-    targets = {item.get('Id'): item.get('Target') for item in ET.fromstring(archive.read('xl/_rels/workbook.xml.rels'))}
+    by_lower = {name.lower(): name for name in archive.namelist()}
+    book_name = by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+    rels_name = by_lower.get('xl/_rels/workbook.xml.rels', 'xl/_rels/workbook.xml.rels')
+    book = ET.fromstring(archive.read(book_name))
+    targets = {item.get('Id'): item.get('Target') for item in ET.fromstring(archive.read(rels_name))} if rels_name in by_lower.values() else {}
     paths = {}
     for item in book.find(namespace + 'sheets'):
-        target = targets[item.get(rel_namespace + 'id')]
-        paths[item.get('name')] = target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl', target))
+        target = targets.get(item.get(rel_namespace + 'id'))
+        if not target:
+            continue
+        target = target.replace('\\', '/')
+        resolved = target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl', target))
+        paths[item.get('name')] = by_lower.get(resolved.lower(), resolved)
     return paths
 
 
 def _extend_styles(original, generated):
     """Append any styles materialized by merged cells, keeping original styles."""
-    original_root, generated_root = ET.fromstring(original), ET.fromstring(generated)
+    try:
+        original_root, generated_root = ET.fromstring(original), ET.fromstring(generated)
+    except ET.ParseError:
+        return generated
     xml = original.decode('utf-8')
     for name in ('numFmts', 'fonts', 'fills', 'borders', 'cellStyleXfs', 'cellXfs', 'cellStyles', 'dxfs'):
         namespace = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
@@ -702,6 +1080,8 @@ def _extend_styles(original, generated):
             # A newly needed numFmts collection belongs before fonts.
             replacement = f'<{name} xmlns="{namespace[1:-1]}" count="{len(after)}">{extra}</{name}>'
             position = re.search(r'<' + _XML_PREFIX + r'fonts\b', xml) if name == 'numFmts' else re.search(r'</' + _XML_PREFIX + r'styleSheet\s*>', xml)
+            if position is None:
+                continue
             xml = xml[:position.start()] + replacement + xml[position.start():]
     return xml.encode('utf-8')
 
@@ -738,11 +1118,18 @@ def _lossless_structural(content, operations, edits, workbook):
                         if point:
                             old_xml = old_xml[:point.start()] + fragment + old_xml[point.start():]
             changed[old_paths[name]] = old_xml.encode('utf-8')
-        changed['xl/styles.xml'] = _extend_styles(original.read('xl/styles.xml'), generated.read('xl/styles.xml'))
+        old_names = set(original.namelist())
+        new_names = set(generated.namelist())
+        if 'xl/styles.xml' in old_names and 'xl/styles.xml' in new_names:
+            changed['xl/styles.xml'] = _extend_styles(original.read('xl/styles.xml'), generated.read('xl/styles.xml'))
+        elif 'xl/styles.xml' in new_names:
+            changed['xl/styles.xml'] = generated.read('xl/styles.xml')
         with ZipFile(output, 'w') as target:
             target.comment = original.comment
             for info in original.infolist():
                 target.writestr(info, changed.get(info.filename, original.read(info.filename)))
+            if 'xl/styles.xml' in changed and 'xl/styles.xml' not in old_names:
+                target.writestr('xl/styles.xml', changed['xl/styles.xml'])
     return output.getvalue()
 
 

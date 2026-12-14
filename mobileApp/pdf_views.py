@@ -84,15 +84,18 @@ def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=
             result['piece_registrations'] = {name:{'registered':True, 'is_motor':True, 'name':records[str(identifier)].name}
                 for name, identifier in origins.items() if str(identifier) in records}
         from .motor_service import registration_data
-        if document.plan_mode and sheet_name and context != 'listing':
-            from .plan_workbook import selected_motor_document, known_sheet
-            result['motor_registration'] = registration_data(selected_motor_document(document, sheet_name), inspect=True)
-            if not result['motor_registration'].get('registered') and result['motor_registration'].get('has_data'):
-                record = known_sheet(document.content, sheet_name)
-                if record:
-                    result['motor_registration'].update(registered=True, saved_motor_id=record.pk, name=record.name, can_register=False)
-        else:
-            result['motor_registration'] = registration_data(document, inspect=True)
+        try:
+            if document.plan_mode and sheet_name and context != 'listing':
+                from .plan_workbook import selected_motor_document, known_sheet
+                result['motor_registration'] = registration_data(selected_motor_document(document, sheet_name), inspect=True)
+                if not result['motor_registration'].get('registered') and result['motor_registration'].get('has_data'):
+                    record = known_sheet(document.content, sheet_name)
+                    if record:
+                        result['motor_registration'].update(registered=True, saved_motor_id=record.pk, name=record.name, can_register=False)
+            else:
+                result['motor_registration'] = registration_data(document, inspect=True)
+        except ValidationError:
+            result['motor_registration'] = {'is_motor': False, 'can_register': False}
     return result
 
 
@@ -374,7 +377,8 @@ def list_workbooks(request):
 
 def uploaded_document(upload, user):
     validate_excel(upload)
-    content = upload.read()
+    from .workbook_service import sanitize_col_level
+    content = sanitize_col_level(upload.read())
     return WorkbookDocument.objects.create(name=upload.name, content=content, updated_by=user)
 
 
@@ -385,10 +389,12 @@ def upload_workbook(request):
     if not upload:
         return error_response('Seleccione un archivo .xlsx.')
     try:
-        document = uploaded_document(upload, request.user)
+        with transaction.atomic():
+            document = uploaded_document(upload, request.user)
+            payload = workbook_data(document)
     except ValidationError as exc:
         return error_response(exc)
-    return JsonResponse({'workbook': workbook_data(document)}, status=201)
+    return JsonResponse({'workbook': payload}, status=201)
 
 
 @require_POST

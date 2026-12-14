@@ -33,12 +33,16 @@ def _relationships_path(part):
 def single_sheet(content, name):
     """Keep a sheet's original chart/image XML; discard other sheets' data."""
     from .workbook_service import _sheet_paths
+    from .xlsx_package import xml as package_xml
     with ZipFile(BytesIO(bytes(content))) as archive:
+        by_lower = {item.lower(): item for item in archive.namelist()}
         paths = _sheet_paths(archive)
         if name not in paths:
             raise ValidationError('La hoja de la ficha no existe.')
         replacements = {}
-        workbook = ET.fromstring(archive.read('xl/workbook.xml'))
+        wb_member = by_lower.get('xl/workbook.xml', 'xl/workbook.xml')
+        raw_workbook = archive.read(wb_member)
+        workbook = ET.fromstring(raw_workbook)
         sheets = workbook.find('{' + S + '}sheets')
         original_index = next(index for index, item in enumerate(sheets) if item.get('name') == name)
         selected = list(sheets)[original_index]
@@ -47,6 +51,10 @@ def single_sheet(content, name):
             if item is not selected:
                 sheets.remove(item)
         selected.set('state', 'visible')
+        for container_tag in ('{' + S + '}pivotCaches', '{' + S + '}externalReferences'):
+            node = workbook.find(container_tag)
+            if node is not None:
+                workbook.remove(node)
         for view in workbook.findall('.//{' + S + '}workbookView'):
             view.set('activeTab', '0')
             view.set('firstSheet', '0')
@@ -59,13 +67,16 @@ def single_sheet(content, name):
                     item.set('localSheetId', '0')
                 elif '!' in (item.text or '') and name + '!' not in item.text and "'" + name + "'!" not in item.text:
                     definitions.remove(item)
-        replacements['xl/workbook.xml'] = ET.tostring(workbook, encoding='utf-8', xml_declaration=True)
-        rel_path = _relationships_path('xl/workbook.xml')
-        relations = ET.fromstring(archive.read(rel_path))
-        for item in list(relations):
-            if item.get('Type', '').endswith('/calcChain') or (item.get('Type', '').endswith('/worksheet') and item.get('Id') != relationship_id):
-                relations.remove(item)
-        replacements[rel_path] = ET.tostring(relations, encoding='utf-8', xml_declaration=True)
+        replacements[wb_member] = package_xml(workbook, raw_workbook)
+        rel_path = by_lower.get(_relationships_path(wb_member).lower(), _relationships_path(wb_member))
+        if rel_path in archive.namelist():
+            relations = ET.fromstring(archive.read(rel_path))
+            for item in list(relations):
+                rel_type = item.get('Type', '')
+                if rel_type.endswith(('/calcChain', '/externalLink', '/pivotCacheDefinition', '/chartsheet')) or (
+                        rel_type.endswith('/worksheet') and item.get('Id') != relationship_id):
+                    relations.remove(item)
+            replacements[rel_path] = package_xml(relations)
         keep, pending = {'[Content_Types].xml'}, ['']
         while pending:
             part = pending.pop()
@@ -73,23 +84,27 @@ def single_sheet(content, name):
                 if part in keep:
                     continue
                 keep.add(part)
-            relation_path = _relationships_path(part)
-            if relation_path not in archive.namelist():
+            relation_path = by_lower.get(_relationships_path(part).lower())
+            if not relation_path:
                 continue
             keep.add(relation_path)
             root = ET.fromstring(replacements.get(relation_path, archive.read(relation_path)))
             for relation in root:
                 if relation.get('TargetMode') == 'External':
                     continue
-                target = relation.get('Target', '')
+                target = (relation.get('Target') or '').replace('\\', '/')
                 resolved = target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join(posixpath.dirname(part), target))
-                if resolved in archive.namelist():
-                    pending.append(resolved)
-        types = ET.fromstring(archive.read('[Content_Types].xml'))
+                matched = by_lower.get(resolved.lower())
+                if matched:
+                    pending.append(matched)
+        ct_member = by_lower.get('[content_types].xml', '[Content_Types].xml')
+        keep.add(ct_member)
+        types = ET.fromstring(archive.read(ct_member))
+        keep_lower = {item.lower() for item in keep}
         for item in list(types):
-            if item.tag.endswith('Override') and item.get('PartName', '').lstrip('/') not in keep:
+            if item.tag.endswith('Override') and (item.get('PartName') or '').lstrip('/').lower() not in keep_lower:
                 types.remove(item)
-        replacements['[Content_Types].xml'] = ET.tostring(types, encoding='utf-8', xml_declaration=True)
+        replacements[ct_member] = package_xml(types)
         output = BytesIO()
         with ZipFile(output, 'w') as result:
             for item in archive.infolist():

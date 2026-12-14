@@ -14,7 +14,7 @@ from django.db import transaction
 from django.db.models import Count
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 
 from .models import ButtonCategory, Motor, PdfMarker, Plan, PlanWorkbookSheet, SavedMotor, WorkbookDocument
 from .motor_service import inspect_motor, single_sheet, template_bytes, read_origin
@@ -48,7 +48,8 @@ def discard_empty_sheet(document, content):
     plan = plan_for_workbook(document)
     if not row or (plan and markers(plan).filter(sheet_name=EMPTY_SHEET).exists()):
         return content
-    workbook = load_workbook(BytesIO(document.content), read_only=True)
+    from .workbook_service import load_document
+    workbook = load_document(document.content, read_only=True)
     try:
         if any(value is not None for values in workbook.active.values for value in values):
             return content
@@ -243,7 +244,7 @@ def workspace_data(plan, user=None, *, document=None, summary=False, allow_unava
         if document and not summary:
             by_name = {row.name: row for row in rows}
             rows = [by_name[name] for name in _cached_sheet_names(document) if name in by_name]
-    except OSError:
+    except (OSError, ValidationError):
         if not allow_unavailable:
             raise
         return {'workbook': None, 'workbook_mode': '', 'sheet_options': [], 'listings': [], 'listing': None,

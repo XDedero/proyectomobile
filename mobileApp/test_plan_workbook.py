@@ -779,3 +779,163 @@ class SharedPlanWorkbookTests(TestCase):
             next((c['display'] for c in cells_after.json()['cells'] if c['row'] == 6 and c['col'] == 4), None),
             'BOMBA RECIRCULACION ASTILLADORA',
         )
+
+    def test_append_sheet_handles_missing_styles_oob_style_empty_shared_string_and_backslashes(self):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        from openpyxl import Workbook
+        from .plan_workbook import empty_workbook
+        from .workbook_service import document_sheets, read_cells
+        from .xlsx_package import append_sheet
+
+        wb = Workbook()
+        sheet = wb.active
+        sheet.title = 'Hoja1'
+        sheet['A1'] = 'Motor A'
+        raw = BytesIO()
+        wb.save(raw)
+        wb.close()
+
+        quirky = BytesIO()
+        with ZipFile(BytesIO(raw.getvalue())) as src, ZipFile(quirky, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                if name == 'xl/styles.xml':
+                    continue
+                data = src.read(name)
+                if name == 'xl/_rels/workbook.xml.rels':
+                    data = data.replace(b'Target="worksheets/sheet1.xml"', b'Target="worksheets\\sheet1.xml"')
+                elif name == 'xl/worksheets/sheet1.xml':
+                    data = data.replace(b'<sheetData>', b'<cols><col min="1" max="1" width="14" level="1"/></cols><sheetData>')
+                    data = data.replace(b'</row>', b'<c r="B1" t="s" s="999"/></row>')
+                dst.writestr(name, data)
+
+        merged, merged_name = append_sheet(empty_workbook(), quirky.getvalue(), 'Hoja1', 'Motor Quirky')
+        sheets = document_sheets(merged)
+        self.assertIn(merged_name, [item['name'] for item in sheets])
+        cells = read_cells(merged, merged_name, 1, 1, 5, 5)
+        self.assertEqual(next(c['display'] for c in cells['cells'] if c['row'] == 1 and c['col'] == 1), 'Motor A')
+
+    def test_workbook_metadata_button_details_and_save_on_quirky_button_workbook(self):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        from openpyxl import Workbook
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = 'Hoja1'
+        ws['B4'] = 'TAG'
+        ws['D6'] = 'MOTORES VTI 17-11-2026-2de2'
+        raw = BytesIO()
+        wb.save(raw)
+        wb.close()
+
+        dirty = BytesIO()
+        with ZipFile(BytesIO(raw.getvalue())) as src, ZipFile(dirty, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == 'xl/workbook.xml':
+                    data = data.replace(b'</sheets>', b'</sheets><externalReferences><externalReference r:id="rId99"/></externalReferences>')
+                elif name == 'xl/_rels/workbook.xml.rels':
+                    data = data.replace(b'</Relationships>', b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/></Relationships>')
+                elif name == 'xl/styles.xml':
+                    data = data.replace(b'<family val="2" />', b'<family val="52" />').replace(b'<family val="2"/>', b'<family val="52"/>')
+                elif name == 'xl/worksheets/sheet1.xml':
+                    data = data.replace(b'<sheetData>', b'<cols><col min="1" max="1" width="12" customWidth="1" MDW="7" level="0"/></cols><sheetData>')
+                    data = data.replace(b'<row r="4">', b'<row r="4" level="1">')
+                dst.writestr(name, data)
+            dst.writestr('xl/externalLinks/externalLink1.xml', b'<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>')
+
+        plan = self.plan()
+        marker = self.marker(plan)
+        assigned = self.client.post(
+            marker['assign_url'],
+            {'action': 'import_file', 'source_sheet': 'Hoja1', 'file': SimpleUploadedFile('MOTORES VTI 17-11-2026-2de2.xlsx', dirty.getvalue())},
+        )
+        self.assertEqual(assigned.status_code, 200, assigned.content[:300])
+        updated_marker = assigned.json()['marker']
+        wb_info = updated_marker['workbook']
+
+        self.assertEqual(self.client.get(updated_marker['details_url']).status_code, 200)
+        meta = self.client.get(wb_info['metadata_url'], {'sheet': updated_marker['sheet_name'], 'context': 'motor'})
+        self.assertEqual(meta.status_code, 200, meta.content[:300])
+        cells = self.client.get(wb_info['cells_url'], {'sheet': updated_marker['sheet_name'], 'row': 1, 'col': 1, 'rows': 50, 'cols': 20})
+        self.assertEqual(cells.status_code, 200, cells.content[:300])
+        self.assertEqual(next(c['display'] for c in cells.json()['cells'] if c['row'] == 6 and c['col'] == 4), 'MOTORES VTI 17-11-2026-2de2')
+
+        saved_cell = self.post(wb_info['save_url'], {
+            'revision': meta.json()['revision'], 'sheet': updated_marker['sheet_name'],
+            'edits': [{'sheet': updated_marker['sheet_name'], 'row': 6, 'col': 4, 'value': 'ACTUALIZADO'}],
+        })
+        self.assertEqual(saved_cell.status_code, 200, saved_cell.content[:300])
+        after_cells = self.client.get(wb_info['cells_url'], {'sheet': updated_marker['sheet_name'], 'row': 1, 'col': 1, 'rows': 50, 'cols': 20})
+        self.assertEqual(after_cells.status_code, 200)
+        self.assertEqual(next(c['display'] for c in after_cells.json()['cells'] if c['row'] == 6 and c['col'] == 4), 'ACTUALIZADO')
+
+    def test_workbook_metadata_opens_when_sheet_record_missing_and_rejects_macros(self):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        from django.core.exceptions import ValidationError
+        from openpyxl import Workbook
+        from .views import validate_excel
+
+        plan = self.plan()
+        marker = self.marker(plan)
+        doc = PdfMarker.objects.get(pk=marker['id']).workbook
+        doc.plan_sheets.filter(name=marker['sheet_name']).delete()
+        meta = self.client.get(marker['workbook']['metadata_url'], {'sheet': marker['sheet_name'], 'context': 'motor'})
+        self.assertEqual(meta.status_code, 200, meta.content[:300])
+        self.assertFalse(meta.json()['motor_registration']['can_register'])
+        meta_missing = self.client.get(marker['workbook']['metadata_url'], {'sheet': 'HojaInexistente', 'context': 'motor'})
+        self.assertEqual(meta_missing.status_code, 200, meta_missing.content[:300])
+        self.assertEqual(meta_missing.json()['motor_registration'], {'is_motor': False, 'can_register': False})
+
+        wb = Workbook()
+        wb.active['A1'] = 'Test'
+        buf = BytesIO()
+        wb.save(buf)
+        wb.close()
+        macro = BytesIO()
+        with ZipFile(BytesIO(buf.getvalue())) as src, ZipFile(macro, 'w', compression=ZIP_DEFLATED) as dst:
+            for item in src.namelist():
+                dst.writestr(item, src.read(item))
+            dst.writestr('xl/vbaProject.bin', b'macro')
+        with self.assertRaises(ValidationError):
+            validate_excel(SimpleUploadedFile('macro.xlsx', macro.getvalue()))
+
+    def test_cloud_save_sheet_hashes_handles_empty_shared_string_cell_and_oob_style(self):
+        from types import SimpleNamespace
+        from zipfile import ZIP_DEFLATED
+        from .cloud_save import _sheet_hashes
+
+        wb = Workbook()
+        wb.active.title = 'Hoja1'
+        wb.active['A1'] = 'Texto'
+        raw = BytesIO()
+        wb.save(raw)
+        wb.close()
+
+        patched = BytesIO()
+        with ZipFile(BytesIO(raw.getvalue())) as src, ZipFile(patched, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == 'xl/worksheets/sheet1.xml':
+                    data = data.replace(b'</row>', b'<c r="B1" t="s" s="999"/></row>')
+                dst.writestr(name, data)
+
+        hashes = _sheet_hashes(patched.getvalue(), [SimpleNamespace(pk=1, name='Hoja1')])
+        self.assertIn('1', hashes)
+
+    def test_motor_workbook_metadata_resolves_when_motor_workbook_drifted_to_none(self):
+        cad_plan = self.plan('dxf')
+        category = ButtonCategory.objects.filter(maintenance_required=False).first() or ButtonCategory.objects.create(
+            name='Libre Test Drift', maintenance_required=False,
+        )
+        created = self.post(cad_plan['markers_url'], {
+            'origin': 'blank', 'name': 'Bomba NULL', 'svg_x': 1, 'svg_y': 2,
+            'category_id': str(category.pk),
+        })
+        self.assertEqual(created.status_code, 201, created.content[:300])
+        motor = Motor.objects.get(pk=created.json()['motor']['id'])
+        self.assertTrue(motor.sheet_name)
+        Motor.objects.filter(pk=motor.pk).update(workbook=None)
+
+        resp = self.client.get(reverse('motor_workbook_metadata', args=[motor.pk]))
+        self.assertEqual(resp.status_code, 200, resp.content[:300])
+        self.assertEqual(resp.json()['preferred_sheet'], motor.sheet_name)

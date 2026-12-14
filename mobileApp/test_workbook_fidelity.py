@@ -1,7 +1,7 @@
 from datetime import date
 from io import BytesIO
 import re
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from django.core.exceptions import ValidationError
 from django.test import SimpleTestCase
@@ -10,7 +10,7 @@ from openpyxl.drawing.image import Image
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from PIL import Image as PillowImage
 
-from .workbook_service import document_sheets, edited_document, formatted_value, read_cells
+from .workbook_service import document_sheets, edited_document, formatted_value, load_document, read_cells
 
 
 def styled_workbook():
@@ -214,3 +214,266 @@ class WorkbookFidelityTests(SimpleTestCase):
         self.assertEqual(reopened.active['B1'].value, 99)
         self.assertEqual(reopened.active['B2'].value, '=A2*2')
         reopened.close()
+
+    def test_load_document_and_editing_recover_quirky_ooxml_parts(self):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = 'Motor 1'
+        ws['A1'] = 'TAG'
+        ws['B1'] = 'M-101'
+        stream = BytesIO()
+        wb.save(stream)
+        wb.close()
+        raw = stream.getvalue()
+
+        def patch_zip(mutator):
+            out = BytesIO()
+            with ZipFile(BytesIO(raw)) as src, ZipFile(out, 'w', compression=ZIP_DEFLATED) as dst:
+                parts = {name: src.read(name) for name in src.namelist()}
+                mutator(parts)
+                for name, data in parts.items():
+                    dst.writestr(name, data)
+            return out.getvalue()
+
+        def add_ext_link(p):
+            p['xl/workbook.xml'] = p['xl/workbook.xml'].replace(
+                b'</sheets>', b'</sheets><externalReferences><externalReference r:id="rId99"/></externalReferences>',
+            )
+            p['xl/_rels/workbook.xml.rels'] = p['xl/_rels/workbook.xml.rels'].replace(
+                b'</Relationships>',
+                b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/externalLink1.xml"/></Relationships>',
+            )
+            p['xl/externalLinks/externalLink1.xml'] = b'<?xml version="1.0" encoding="UTF-8"?><externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><ddeLink ddeService="Excel" ddeTopic="Book1"/></externalLink>'
+
+        def add_col_and_row_attrs(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(
+                b'<sheetData>', b'<cols><col min="1" max="1" width="12" customWidth="1" MDW="7" phonetic="1" level="1"/></cols><sheetData>',
+            ).replace(b'<row r="1">', b'<row r="1" level="1">')
+
+        def bad_font_family(p):
+            p['xl/styles.xml'] = p['xl/styles.xml'].replace(b'<family val="2" />', b'<family val="52" />').replace(b'<family val="2"/>', b'<family val="52"/>')
+
+        def oob_style(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(b'<c r="A1"', b'<c r="A1" s="999"')
+
+        def broken_hyperlink(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(
+                b'<worksheet ', b'<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+            ).replace(b'</worksheet>', b'<hyperlinks><hyperlink ref="A1" r:id="rIdMissing"/></hyperlinks></worksheet>')
+
+        def broken_drawing_img(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(
+                b'<worksheet ', b'<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+            ).replace(b'</worksheet>', b'<drawing r:id="rIdDraw1"/></worksheet>')
+            p['xl/worksheets/_rels/sheet1.xml.rels'] = b'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>'
+            p['xl/drawings/drawing1.xml'] = b'<?xml version="1.0" encoding="UTF-8"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Pic"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdMissingImg"/></xdr:blipFill><xdr:spPr/></xdr:pic><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>'
+
+        def broken_chart(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(
+                b'<worksheet ', b'<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+            ).replace(b'</worksheet>', b'<drawing r:id="rIdDraw1"/></worksheet>')
+            p['xl/worksheets/_rels/sheet1.xml.rels'] = b'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>'
+            p['xl/drawings/drawing1.xml'] = b'<?xml version="1.0" encoding="UTF-8"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdChart1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>'
+            p['xl/drawings/_rels/drawing1.xml.rels'] = b'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdChart1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>'
+            p['xl/charts/chart1.xml'] = b'<?xml version="1.0" encoding="UTF-8"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="badDir"/></c:barChart></c:plotArea></c:chart></c:chartSpace>'
+
+        def oob_cf_dxf(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(
+                b'</worksheet>', b'<conditionalFormatting sqref="A1"><cfRule type="cellIs" dxfId="5" priority="1" operator="equal"><formula>1</formula></cfRule></conditionalFormatting></worksheet>',
+            )
+
+        def bad_autofilter(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(
+                b'</sheetData>', b'</sheetData><autoFilter ref="A1:B1"><filterColumn colId="0"><filters><dateGroupItem year="2026" dateTimeGrouping="invalidGroup"/></filters></filterColumn></autoFilter>',
+            )
+
+        def bad_table_rel(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(
+                b'<worksheet ', b'<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+            ).replace(b'</worksheet>', b'<tableParts count="1"><tablePart r:id="rIdTbl1"/></tableParts></worksheet>')
+
+        def bad_props(p):
+            p['docProps/core.xml'] = p['docProps/core.xml'].replace(b'Z</dcterms:created>', b'-03:00</dcterms:created>')
+            p['docProps/custom.xml'] = b'<not-valid-xml'
+
+        def empty_views(p):
+            p['xl/worksheets/sheet1.xml'] = p['xl/worksheets/sheet1.xml'].replace(
+                b'<sheetViews><sheetView workbookViewId="0" /></sheetViews>', b'<sheetViews/>',
+            )
+
+        def corrupt_styles(p):
+            p['xl/styles.xml'] = b'<styleSheet><broken'
+
+        cases = [
+            ('external_link', add_ext_link), ('col_row_attrs', add_col_and_row_attrs),
+            ('font_family_52', bad_font_family), ('oob_style', oob_style),
+            ('broken_hyperlink', broken_hyperlink), ('broken_drawing_img', broken_drawing_img),
+            ('broken_chart', broken_chart), ('oob_cf_dxf', oob_cf_dxf),
+            ('bad_autofilter', bad_autofilter), ('bad_table_rel', bad_table_rel),
+            ('bad_props', bad_props), ('empty_views', empty_views),
+            ('corrupt_styles', corrupt_styles),
+        ]
+        for label, mutator in cases:
+            with self.subTest(case=label):
+                payload = patch_zip(mutator)
+                sheets = document_sheets(payload)
+                self.assertEqual([s['name'] for s in sheets], ['Motor 1'])
+                cells = read_cells(payload, 'Motor 1', 1, 1, 5, 5)
+                self.assertEqual(next(c['value'] for c in cells['cells'] if c['row'] == 1 and c['col'] == 2), 'M-101')
+                updated, _ = edited_document(payload, [{'sheet': 'Motor 1', 'row': 1, 'col': 2, 'value': 'M-999'}], [])
+                after = read_cells(updated, 'Motor 1', 1, 1, 5, 5)
+                self.assertEqual(next(c['value'] for c in after['cells'] if c['row'] == 1 and c['col'] == 2), 'M-999')
+
+    def test_prefixed_worksheet_edit_after_structural_insert_preserves_sheetdata_xmlns(self):
+        wb = Workbook()
+        wb.active.title = 'Ficha'
+        wb.active['A1'] = 'Motor'
+        stream = BytesIO()
+        wb.save(stream)
+        wb.close()
+        prefixed = BytesIO()
+        with ZipFile(BytesIO(stream.getvalue())) as src, ZipFile(prefixed, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == 'xl/worksheets/sheet1.xml':
+                    xml = data.decode('utf-8')
+                    xml = xml.replace('xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"',
+                                      'xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"')
+                    xml = re.sub(r'<(/?)(?!(?:\?|/))', r'<\1x:', xml)
+                    data = xml.encode('utf-8')
+                dst.writestr(name, data)
+        inserted, _ = edited_document(prefixed.getvalue(), [], [{'sheet': 'Ficha', 'type': 'insert_row', 'index': 1}])
+        edited, _ = edited_document(inserted, [{'sheet': 'Ficha', 'row': 1, 'col': 1, 'value': 'Prefixed OK'}], [])
+        with ZipFile(BytesIO(edited)) as archive:
+            self.assertIn(b'<sheetData xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">', archive.read('xl/worksheets/sheet1.xml'))
+        after = read_cells(edited, 'Ficha', 1, 1, 5, 5)
+        self.assertEqual(next(c['value'] for c in after['cells'] if c['row'] == 1 and c['col'] == 1), 'Prefixed OK')
+
+    def test_non_zip_workbook_remains_rejected(self):
+        with self.assertRaises(ValidationError):
+            load_document(b'not a valid xlsx archive')
+
+    def test_flatten_xlsx_formulas_handles_self_closing_shared_formula_str_and_case_paths(self):
+        from .button_import import flatten_xlsx_formulas
+
+        wb = Workbook()
+        wb.active.title = 'Datos'
+        wb.active['A1'] = '=1+1'
+        raw = BytesIO()
+        wb.save(raw)
+        wb.close()
+
+        patched = BytesIO()
+        with ZipFile(BytesIO(raw.getvalue())) as src, ZipFile(patched, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == 'xl/worksheets/sheet1.xml':
+                    data = (
+                        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                        b'<row r="1">'
+                        b'<c r="A1" t="str"><f t="shared" si="0"/><v>OK &amp; Listo</v></c>'
+                        b'<c r="B1"><f/><v/></c>'
+                        b'</row></sheetData></worksheet>'
+                    )
+                    dst.writestr('XL/WORKSHEETS/SHEET1.XML', data)
+                else:
+                    dst.writestr(name, data)
+            dst.writestr('XL/CALCCHAIN.XML', b'<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>')
+
+        flattened = flatten_xlsx_formulas(patched.getvalue())
+        with ZipFile(BytesIO(flattened)) as out_zip:
+            lower_names = {n.lower(): n for n in out_zip.namelist()}
+            self.assertNotIn('xl/calcchain.xml', lower_names)
+            sheet_xml = out_zip.read(lower_names['xl/worksheets/sheet1.xml'])
+            self.assertNotIn(b'<f', sheet_xml)
+        cells = read_cells(flattened, 'Datos', 1, 1, 5, 5)
+        self.assertEqual(next(c['display'] for c in cells['cells'] if c['row'] == 1 and c['col'] == 1), 'OK & Listo')
+
+    def test_xls_to_xlsx_spreadsheetml_tolerates_automatic_color_and_bad_width(self):
+        from .xls_converter import xls_to_xlsx
+
+        xml_xls = (
+            '<?xml version="1.0"?>'
+            '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" '
+            'xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">'
+            '<Styles><Style ss:ID="s1">'
+            '<Font ss:FontName="Arial" ss:Size="10" ss:Color="Automatic"/>'
+            '</Style></Styles>'
+            '<Worksheet ss:Name="Hoja1"><Table>'
+            '<Column ss:Index="1" ss:Width="not-a-number"/>'
+            '<Row ss:Index="1"><Cell ss:StyleID="s1"><Data ss:Type="String">Dato</Data></Cell></Row>'
+            '</Table></Worksheet></Workbook>'
+        ).encode('utf-8')
+        converted = xls_to_xlsx(xml_xls)
+        cells = read_cells(converted, 'Hoja1', 1, 1, 5, 5)
+        self.assertEqual(next(c['display'] for c in cells['cells'] if c['row'] == 1 and c['col'] == 1), 'Dato')
+
+    def test_add_chart_layouts_handles_percent_gradient_and_broken_chart_without_crashing(self):
+        from .workbook_charts import add_chart_layouts
+
+        wb = Workbook()
+        wb.active.title = 'Hoja1'
+        wb.active['A1'] = 'Etiqueta'
+        raw = BytesIO()
+        wb.save(raw)
+        wb.close()
+
+        patched = BytesIO()
+        chart1 = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+            b'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            b'<c:spPr><a:gradFill><a:gsLst><a:gs pos="50%"><a:srgbClr val="FF0000"/></a:gs></a:gsLst></a:gradFill></c:spPr>'
+            b'<c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>'
+            b'<c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>S1</c:v></c:tx>'
+            b'<c:cat><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:cat>'
+            b'<c:val><c:numRef><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>10</c:v></c:pt></c:numCache></c:numRef></c:val>'
+            b'</c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart><c:valAx><c:axId val="2"/></c:valAx></c:plotArea></c:chart>'
+            b'</c:chartSpace>'
+        )
+        drawing = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+            b'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            b'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            b'<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+            b'<xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>10</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>'
+            b'<xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="1" name="C1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
+            b'<a:graphic><a:graphicData><c:chart r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame></xdr:twoCellAnchor>'
+            b'<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+            b'<xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>10</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>'
+            b'<xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="C2"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
+            b'<a:graphic><a:graphicData><c:chart r:id="rId2"/></a:graphicData></a:graphic></xdr:graphicFrame></xdr:twoCellAnchor>'
+            b'</xdr:wsDr>'
+        )
+        drawing_rels = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>'
+            b'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/broken.xml"/>'
+            b'</Relationships>'
+        )
+        sheet_rels = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+            b'</Relationships>'
+        )
+        with ZipFile(BytesIO(raw.getvalue())) as src, ZipFile(patched, 'w', compression=ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == 'xl/worksheets/sheet1.xml':
+                    data = data.replace(b'</worksheet>', b'<drawing r:id="rId1"/></worksheet>')
+                    if b'xmlns:r=' not in data:
+                        data = data.replace(b'<worksheet ', b'<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ', 1)
+                dst.writestr(name, data)
+            dst.writestr('xl/worksheets/_rels/sheet1.xml.rels', sheet_rels)
+            dst.writestr('xl/drawings/drawing1.xml', drawing)
+            dst.writestr('xl/drawings/_rels/drawing1.xml.rels', drawing_rels)
+            dst.writestr('xl/charts/chart1.xml', chart1)
+            dst.writestr('xl/charts/broken.xml', b'<c:chartSpace invalid')
+
+        sheets = document_sheets(patched.getvalue())
+        self.assertEqual(len(sheets[0]['layout']['charts']), 1)
