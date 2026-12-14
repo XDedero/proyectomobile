@@ -11,7 +11,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from openpyxl import load_workbook
 
-from .models import ButtonCategory, PdfMarker
+from .models import ButtonCategory, PdfMarker, PdfPlan, PlanWorkbookSheet
 from .motor_service import template_bytes
 from .test_pdf import excel_upload, pdf_upload
 from .workbook_service import edited_document
@@ -151,3 +151,57 @@ class ButtonDescriptionTests(TestCase):
             corrupt_response = self.client.get(template_button['details_url'])
         self.assertEqual(corrupt_response.status_code, 200, corrupt_response.content)
         self.assertEqual(corrupt_response.json()['descriptions'], [])
+
+    def test_marker_with_sheet_name_and_null_workbook_id_resolves_plan_workbook_and_heals(self):
+        from django.contrib.auth import get_user_model
+        from .plan_workbook import organize_project_sheets, resolve_button_workbook, selected_motor_document
+
+        button = self.button(enabled=True, upload=excel_upload())
+        saved = self.post(self.plan['save_project_url'], {})
+        self.assertEqual(saved.status_code, 200, saved.content)
+
+        marker = PdfMarker.objects.select_related('plan', 'plan__workbook').get(pk=button['id'])
+        plan = marker.plan
+        sheet_name = marker.sheet_name
+        self.assertTrue(sheet_name)
+        self.assertIsNotNone(plan.workbook_id)
+
+        # Simulate an orphaned DB state: sheet_name is intact while marker.workbook_id is NULL.
+        PdfMarker.objects.filter(pk=marker.pk).update(workbook=None, source_workbook=None)
+
+        detail_resp = self.client.get(plan and reverse('detail_pdf', args=[plan.pk]))
+        self.assertEqual(detail_resp.status_code, 200)
+        payload_marker = next(item for item in detail_resp.json()['markers'] if item['id'] == marker.pk)
+        self.assertIsNotNone(payload_marker['workbook'])
+        self.assertEqual(payload_marker['workbook']['id'], plan.workbook_id)
+        self.assertEqual(payload_marker['workbook']['preferred_sheet'], sheet_name)
+
+        meta_resp = self.client.get(payload_marker['workbook']['metadata_url'])
+        self.assertEqual(meta_resp.status_code, 200, meta_resp.content)
+        self.assertEqual([s['name'] for s in meta_resp.json()['sheets']], [sheet_name])
+
+        post_details = self.post(button['details_url'], {'name': 'Juan reparado', 'color': ''})
+        self.assertEqual(post_details.status_code, 200, post_details.content)
+        self.assertIsNotNone(post_details.json()['button']['workbook'])
+        self.assertEqual(post_details.json()['button']['workbook']['id'], plan.workbook_id)
+
+        # Missing PlanWorkbookSheet row still resolves non-listing sheet from workbook bytes.
+        deleted_count, _ = PlanWorkbookSheet.objects.filter(workbook=plan.workbook, name=sheet_name).delete()
+        self.assertEqual(deleted_count, 1)
+        resolved_doc = selected_motor_document(plan.workbook, sheet_name)
+        self.assertEqual(resolved_doc.name, f'{sheet_name}.xlsx')
+        PlanWorkbookSheet.objects.create(workbook=plan.workbook, name=sheet_name)
+
+        # source_sheet fallback when sheet_name is empty and both workbook FKs are NULL.
+        PdfMarker.objects.filter(pk=marker.pk).update(workbook=None, source_workbook=None, sheet_name='', source_sheet=sheet_name)
+        orphaned_source = PdfMarker.objects.select_related('plan', 'plan__workbook').get(pk=marker.pk)
+        doc, resolved_sheet, is_source = resolve_button_workbook(orphaned_source)
+        self.assertFalse(is_source)
+        self.assertEqual(doc.pk, plan.workbook_id)
+        self.assertEqual(resolved_sheet, sheet_name)
+
+        # organize_project_sheets heals marker.workbook_id back to plan.workbook_id in DB.
+        PdfMarker.objects.filter(pk=marker.pk).update(workbook=None, source_workbook=None, sheet_name=sheet_name)
+        user = get_user_model().objects.first()
+        self.assertTrue(organize_project_sheets(plan, user))
+        self.assertEqual(PdfMarker.objects.get(pk=marker.pk).workbook_id, plan.workbook_id)

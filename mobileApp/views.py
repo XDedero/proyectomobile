@@ -126,25 +126,24 @@ def auth_logout(request):
     return JsonResponse(session_data(request))
 
 
-def motor_data(motor):
+def motor_data(motor, *, plan_workbook=None, plan_sheet_names=None):
     from .maintenance import schedule_data
+    from .plan_workbook import resolve_button_workbook, source_workbook_data
 
     excel = None
-    if motor.source_workbook_id:
-        from .plan_workbook import source_workbook_data
-
+    document, sheet_name, is_source = resolve_button_workbook(
+        motor, plan_workbook=plan_workbook, plan_sheet_names=plan_sheet_names,
+    )
+    if is_source:
         excel = source_workbook_data(motor, reverse('motor_excel', args=[motor.pk]))
         excel['url'] = excel['download_url']
-    elif motor.workbook_id:
+    elif document is not None:
         # Imported here because the PDF API also uses validate_excel.
         from .pdf_views import workbook_data
-        excel = workbook_data(motor.workbook, sheets=False, sheet_name=motor.sheet_name)
-        from .workbook_service import document_sheets
-        excel['sheets'] = [motor.sheet_name] if motor.sheet_name else motor.excel_sheets
+        excel = workbook_data(document, sheets=False, sheet_name=sheet_name)
+        excel['sheets'] = [sheet_name] if sheet_name else motor.excel_sheets
         excel['url'] = excel['download_url']
         excel['preview_url'] = reverse('motor_excel_preview', args=[motor.pk])
-        if motor.workbook.plan_mode and not motor.sheet_name:
-            excel = None
     elif motor.excel:
         excel = {
             'name': motor.excel_name, 'sheets': motor.excel_sheets,
@@ -154,7 +153,8 @@ def motor_data(motor):
         }
     return {
         'id': motor.pk, 'name': motor.name,
-        'entity_key': motor.entity_key, 'sheet_name': motor.sheet_name,
+        'entity_key': motor.entity_key,
+        'sheet_name': motor.sheet_name if is_source else (sheet_name or motor.sheet_name),
         'button_color': motor.button_color, 'show_description': motor.show_description,
         'maintenance': schedule_data(motor),
         'maintenance_required': motor.maintenance_required,
@@ -193,7 +193,14 @@ def plan_data(plan, detail=False):
     from .project_views import project_plan_data
     data.update(project_plan_data('dxf', plan, document, detail=detail))
     if detail:
-        data['motors'] = [motor_data(motor) for motor in plan.motors.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')]
+        plan_sheet_names = (
+            {row['name'] for row in data.get('sheet_options', []) if not row.get('is_listing')}
+            if document is not None and not data.get('workbook_error') else None
+        )
+        data['motors'] = [
+            motor_data(motor, plan_workbook=document, plan_sheet_names=plan_sheet_names)
+            for motor in plan.motors.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')
+        ]
     data['motor_count'] = sum(data['binding_counts'].values())
     return data
 

@@ -353,6 +353,38 @@ def initialize_button(marker, user, origin, upload):
         initialize_marker(marker, user)
 
 
+def resolve_button_workbook(button, *, plan_workbook=None, plan_sheet_names=None):
+    """Resolve (document, sheet_name, is_source) even if button.workbook_id drifted to NULL."""
+    if button.source_workbook_id:
+        return button.source_workbook, button.source_sheet, True
+    sheet = button.sheet_name or ''
+    document = button.workbook if button.workbook_id else None
+    fallback = plan_workbook
+    if fallback is None and button.plan_id and button.plan.workbook_id:
+        fallback = button.plan.workbook
+
+    def sheet_in_fallback(name):
+        if not fallback or not name:
+            return False
+        if plan_sheet_names is not None:
+            return name in plan_sheet_names
+        return fallback.plan_sheets.filter(name=name, is_listing=False).exists()
+
+    if sheet:
+        if document is None and fallback is not None:
+            document = fallback
+        elif (document is not None and fallback is not None and document.pk != fallback.pk
+              and sheet_in_fallback(sheet)
+              and not document.plan_sheets.filter(name=sheet, is_listing=False).exists()):
+            document = fallback
+    elif button.source_sheet and fallback is not None and sheet_in_fallback(button.source_sheet):
+        document = fallback
+        sheet = button.source_sheet
+    if document is not None and (sheet or not document.plan_mode):
+        return document, sheet, False
+    return None, '', False
+
+
 def copy_button(marker, user, source_id):
     from .maintenance import require_schedule
 
@@ -372,14 +404,16 @@ def copy_button(marker, user, source_id):
     book, sheet, content, pieces = source.source_workbook, source.source_sheet, None, {}
     if book:
         content, pieces = book.content, book.source_pieces
-    elif source.workbook and (source.sheet_name or not source.workbook.plan_mode):
-        book = source.workbook
-        sheet = source.sheet_name or sheet_names(book.content)[0]
-        content = single_sheet(book.content, sheet)
-    elif isinstance(source, Motor) and source.excel:
-        with source.excel.open('rb') as stream:
-            content = stream.read()
-        sheet = sheet_names(content)[0]
+    else:
+        resolved_book, resolved_sheet, _ = resolve_button_workbook(source)
+        if resolved_book is not None:
+            book = resolved_book
+            sheet = resolved_sheet or sheet_names(book.content)[0]
+            content = single_sheet(book.content, sheet)
+        elif isinstance(source, Motor) and source.excel:
+            with source.excel.open('rb') as stream:
+                content = stream.read()
+            sheet = sheet_names(content)[0]
 
     if content is not None:
         marker.source_workbook = WorkbookDocument.objects.create(
@@ -631,7 +665,13 @@ def organize_project_sheets(plan, user):
                 renamed[name] = title
     names = sheet_names(content)
     ordered.extend(name for name in names if name not in rows or (name not in categorized and not rows[name].is_listing))
+    repaired = [button for button in buttons if button.sheet_name and button.workbook_id != document.pk]
     if not renamed and ordered == names and content == bytes(document.content) and not removed:
+        if repaired:
+            for button in repaired:
+                button.workbook = document
+            markers(plan).bulk_update(repaired, ['workbook'])
+            return True
         return False
     result = arrange_sheets(content, renamed, ordered)
     store(document, result, user)
@@ -640,13 +680,15 @@ def organize_project_sheets(plan, user):
         PlanWorkbookSheet.objects.filter(pk=row.pk).update(name=uuid4().hex[:31])
         row.name = renamed[row.name]
     PlanWorkbookSheet.objects.bulk_update(changing, ['name'])
-    fields = ['sheet_name', 'source_output']
+    fields = ['workbook', 'sheet_name', 'source_output']
     if plan._meta.model_name == 'plan':
         fields.append('excel_sheets')
     for button in buttons:
         original = button.sheet_name
         target = targets.get(button.pk, original)
         button.sheet_name = renamed.get(target, target)
+        if button.sheet_name and button.workbook_id != document.pk:
+            button.workbook = document
         if button.source_output == original:
             button.source_output = button.sheet_name
         if isinstance(button, Motor) and button.sheet_name:
@@ -943,7 +985,10 @@ def delete_listing(plan, record_id, user):
 def selected_motor_document(document, name):
     row = document.plan_sheets.filter(name=name, is_listing=False).first()
     if not row:
-        raise ValidationError('Seleccione una hoja de motor del plano.')
+        if not name or name not in sheet_names(document.content) or document.plan_sheets.filter(name=name, is_listing=True).exists():
+            raise ValidationError('Seleccione una hoja de motor del plano.')
+        content = single_sheet(document.content, name)
+        return WorkbookDocument(name=f'{name}.xlsx', content=content, is_motor=True)
     content = write_sheet_origins(single_sheet(document.content, name), {name: row.origin_uuid} if row.origin_uuid else {})
     return WorkbookDocument(name=f'{name}.xlsx', content=content,
         is_motor=True, origin_uuid=row.origin_uuid)

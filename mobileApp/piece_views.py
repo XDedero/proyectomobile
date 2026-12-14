@@ -107,11 +107,10 @@ def piece_source_plan(user, kind, plan_id):
 
 
 def button_workbook(button):
-    if button.source_workbook_id and button.source_sheet:
-        return button.source_workbook, button.source_sheet
-    if button.workbook_id and (button.sheet_name or not button.workbook.plan_mode):
-        return button.workbook, button.sheet_name
-    return None, ''
+    from .plan_workbook import resolve_button_workbook
+
+    document, sheet, _ = resolve_button_workbook(button)
+    return document, sheet
 
 
 @require_GET

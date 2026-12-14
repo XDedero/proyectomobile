@@ -108,6 +108,8 @@ def effective_descriptions(button, reader, *, final=False):
         source = reader.document(button.source_workbook_id)
         if source.revision != button.source_revision or not sheet:
             workbook, sheet = source.pk, button.source_sheet
+    if workbook is None and sheet and button.plan_id and button.plan.workbook_id:
+        workbook = button.plan.workbook_id
     values = reader.read(workbook, sheet)
     if stored is None:
         if not values:

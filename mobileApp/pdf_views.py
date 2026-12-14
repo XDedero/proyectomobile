@@ -96,15 +96,20 @@ def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=
     return result
 
 
-def marker_data(marker):
+def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None):
     from .maintenance import schedule_data
-    from .plan_workbook import source_workbook_data
+    from .plan_workbook import resolve_button_workbook, source_workbook_data
 
     assign_url = reverse('assign_marker_workbook', args=[marker.pk])
-    if marker.source_workbook_id:
+    document, sheet_name, is_source = resolve_button_workbook(
+        marker, plan_workbook=plan_workbook, plan_sheet_names=plan_sheet_names,
+    )
+    if is_source:
         workbook = source_workbook_data(marker, assign_url)
+    elif document is not None:
+        workbook = workbook_data(document, sheets=False, sheet_name=sheet_name)
     else:
-        workbook = workbook_data(marker.workbook, sheets=False, sheet_name=marker.sheet_name) if marker.workbook_id and (marker.sheet_name or not marker.workbook.plan_mode) else None
+        workbook = None
     return {
         'id': marker.pk, 'page': marker.page, 'x': marker.x, 'y': marker.y, 'label': marker.label,
         'sector_id': marker.sector_id,
@@ -115,7 +120,7 @@ def marker_data(marker):
         'has_unscheduled_maintenance_result': marker.has_unscheduled_maintenance_result,
         'details_url': reverse('button_details', args=['pdf', marker.pk]),
         '_plan_button': True,
-        'sheet_name': marker.sheet_name,
+        'sheet_name': marker.sheet_name if is_source else (sheet_name or marker.sheet_name),
         'category_id': marker.category_id,
         'category_name': marker.category.name if marker.category_id else '',
         'has_area': bool(marker.has_area),
@@ -147,7 +152,14 @@ def pdf_data(plan, *, detail=True):
     from .project_views import project_plan_data
     result.update(project_plan_data('pdf', plan, document, detail=detail))
     if detail:
-        result['markers'] = [marker_data(marker) for marker in plan.markers.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')]
+        plan_sheet_names = (
+            {row['name'] for row in result.get('sheet_options', []) if not row.get('is_listing')}
+            if document is not None and not result.get('workbook_error') else None
+        )
+        result['markers'] = [
+            marker_data(marker, plan_workbook=document, plan_sheet_names=plan_sheet_names)
+            for marker in plan.markers.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')
+        ]
     return result
 
 

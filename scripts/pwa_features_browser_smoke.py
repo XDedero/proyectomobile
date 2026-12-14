@@ -98,6 +98,7 @@ def check(url, directory):
         page.locator('#newButtonFile').set_input_files(xlsx_path)
         page.locator('#btnConfirmNewButton').click()
         page.wait_for_function('projectWorkspace.active.viewer.placing')
+        page.locator('#pdfViewport').scroll_into_view_if_needed()
         box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
 
         def slow_marker_create(route):
@@ -140,6 +141,7 @@ def check(url, directory):
         page.locator('#newButtonFile').set_input_files(xlsx_path)
         page.locator('#btnConfirmNewButton').click()
         page.wait_for_function('projectWorkspace.active.viewer.placing')
+        page.locator('#pdfViewport').scroll_into_view_if_needed()
         with page.expect_response('**/markers/') as created_live:
             page.mouse.click(box['x'] + box['width'] * .55, box['y'] + box['height'] * .35)
         assert created_live.value.ok
@@ -295,8 +297,10 @@ def check(url, directory):
         page.route('**/changes/**', lambda route: route.fulfill(status=204, body=''))
         page.evaluate("""(markerId) => {
             const m = projectWorkspace.active.plan.markers.find(item => item.id === markerId);
-            window.__savedMarkerWorkbook = m.workbook;
+            window.__savedMarkerState = { workbook: m.workbook, sheet_name: m.sheet_name, source_sheet: m.source_sheet };
             m.workbook = null;
+            m.sheet_name = '';
+            m.source_sheet = '';
         }""", details_marker_id)
         details_pin.click()
         page.locator('#buttonDetailsModal.show').wait_for(timeout=5000)
@@ -304,16 +308,39 @@ def check(url, directory):
         expect(page.locator('#buttonDetailsExcel')).to_be_disabled()
         page.evaluate("""(markerId) => {
             const plan = projectWorkspace.active.plan;
-            const wb = window.__savedMarkerWorkbook;
-            delete window.__savedMarkerWorkbook;
+            const saved = window.__savedMarkerState;
+            delete window.__savedMarkerState;
             window.buttonDetails.refreshLive({
                 ...plan,
-                markers: plan.markers.map(item => item.id === markerId ? { ...item, workbook: wb } : item),
+                markers: plan.markers.map(item => item.id === markerId ? { ...item, ...saved } : item),
             });
         }""", details_marker_id)
         page.wait_for_function('!document.getElementById("buttonDetailsExcel").disabled', timeout=5000)
         page.locator('#buttonDetailsExcel').click()
         page.wait_for_function('window.workbookEditor?.visible === true && !window.workbookEditor.busy', timeout=8000)
+        page.locator('#workbookEditorClose').click()
+        page.wait_for_function('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
+
+        # (e) Marker with sheet_name intact and marker.workbook === null still resolves plan.workbook
+        page.evaluate("""(markerId) => {
+            const m = projectWorkspace.active.plan.markers.find(item => item.id === markerId);
+            window.__savedMarkerWb = m.workbook;
+            m.workbook = null;
+        }""", details_marker_id)
+        details_pin.click()
+        page.locator('#buttonDetailsModal.show').wait_for(timeout=5000)
+        page.wait_for_function('!bootstrap.Modal.getInstance(document.getElementById("buttonDetailsModal"))?._isTransitioning')
+        expect(page.locator('#buttonDetailsStatus')).not_to_contain_text('todavía no tiene una hoja vinculada')
+        expect(page.locator('#buttonDetailsAssign')).to_be_hidden()
+        expect(page.locator('#buttonDetailsExcel')).to_be_enabled()
+        page.locator('#buttonDetailsExcel').click()
+        page.wait_for_function('window.workbookEditor?.visible === true && !window.workbookEditor.busy', timeout=8000)
+        assert details_sheet in page.evaluate('window.workbookEditor.metadata?.sheets?.map(s => s.name) || []')
+        page.evaluate("""(markerId) => {
+            const m = projectWorkspace.active.plan.markers.find(item => item.id === markerId);
+            if (m && window.__savedMarkerWb) m.workbook = window.__savedMarkerWb;
+            delete window.__savedMarkerWb;
+        }""", details_marker_id)
         page.unroute('**/changes/**')
         page.locator('#workbookEditorClose').click()
         page.wait_for_function('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
