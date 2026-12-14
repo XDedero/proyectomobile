@@ -13,9 +13,9 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
-from .models import ButtonCategory, Motor, PdfMarker, PdfPlan, Plan, PlanWorkbookSheet, SavedMotor, SavedProject, WorkbookDocument
+from .models import ButtonCategory, PdfMarker, PdfPlan, PlanWorkbookSheet, SavedMotor, SavedProject, WorkbookDocument
 from .test_pdf import pdf_upload
-from .tests import dxf_file, plan_fixture
+from .tests import plan_fixture
 
 
 def source_workbook():
@@ -42,32 +42,31 @@ class SharedPlanWorkbookTests(TestCase):
     def test_two_users_share_saved_plans_and_current_excel_in_both_formats(self):
         reader = Client()
         reader.force_login(self.other)
-        for kind, model in [('pdf', PdfPlan), ('dxf', Plan)]:
-            with self.subTest(kind=kind):
-                plan = self.plan(kind)
-                self.imported(plan, as_listing=True)
-                self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-                library = reader.get(reverse('saved_projects'))
-                self.assertEqual(library.status_code, 200)
-                entry = next(row for row in library.json()['plans'] if row['kind'] == kind and row['plan_id'] == plan['id'])
-                self.assertEqual(reader.get(entry['detail_url']).status_code, 200)
-                document = model.objects.get(pk=plan['id']).workbook
-                download_url = reverse('workbook_download', args=[document.pk])
-                response = reader.get(download_url)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(b''.join(response.streaming_content), document.content)
-                response.close()
-                revision = document.revision
-                self.assertEqual(self.post(plan['assign_listing_url'], {'action': 'add'}).status_code, 200)
-                self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-                document.refresh_from_db()
-                self.assertGreater(document.revision, revision)
-                response = reader.get(download_url)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(b''.join(response.streaming_content), document.content)
-                self.assertEqual(int(response['X-Reloncavi-Workbook-Revision']), document.revision)
-                response.close()
-                self.assertEqual(reader.post(plan['save_project_url'], '{}', content_type='application/json').status_code, 403)
+        kind, model = 'pdf', PdfPlan
+        plan = self.plan(kind)
+        self.imported(plan, as_listing=True)
+        self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+        library = reader.get(reverse('saved_projects'))
+        self.assertEqual(library.status_code, 200)
+        entry = next(row for row in library.json()['plans'] if row['kind'] == kind and row['plan_id'] == plan['id'])
+        self.assertEqual(reader.get(entry['detail_url']).status_code, 200)
+        document = model.objects.get(pk=plan['id']).workbook
+        download_url = reverse('workbook_download', args=[document.pk])
+        response = reader.get(download_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(b''.join(response.streaming_content), document.content)
+        response.close()
+        revision = document.revision
+        self.assertEqual(self.post(plan['assign_listing_url'], {'action': 'add'}).status_code, 200)
+        self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+        document.refresh_from_db()
+        self.assertGreater(document.revision, revision)
+        response = reader.get(download_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(b''.join(response.streaming_content), document.content)
+        self.assertEqual(int(response['X-Reloncavi-Workbook-Revision']), document.revision)
+        response.close()
+        self.assertEqual(reader.post(plan['save_project_url'], '{}', content_type='application/json').status_code, 403)
 
     @classmethod
     def setUpTestData(cls):
@@ -88,8 +87,8 @@ class SharedPlanWorkbookTests(TestCase):
         return self.client.post(url, json.dumps(data or {}), content_type='application/json')
 
     def plan(self, kind='pdf'):
-        response = plan_fixture(self.client, kind, pdf_upload() if kind == 'pdf' else dxf_file())
-        self.assertEqual(response.status_code, 201 if kind == 'pdf' else 200, response.content[:500])
+        response = plan_fixture(self.client, kind, pdf_upload())
+        self.assertEqual(response.status_code, 201, response.content[:500])
         return response.json()
 
     def marker(self, plan):
@@ -103,50 +102,44 @@ class SharedPlanWorkbookTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content[:500])
         return response.json(), content
 
-    def test_resaving_removes_deleted_and_replaced_button_sheets_in_both_plan_formats(self):
-        for kind, model in [('pdf', PdfPlan), ('dxf', Plan)]:
-            with self.subTest(kind=kind):
-                plan = self.plan(kind)
-                if kind == 'pdf':
-                    self.marker(plan)
-                    self.marker(plan)
-                state = self.client.get(plan['detail_url']).json()
-                buttons = state['markers' if kind == 'pdf' else 'motors']
-                category = ButtonCategory.objects.get(name='Motores')
-                for button in buttons:
-                    self.assertEqual(self.post(button['assign_url'], {'action': 'set_category', 'category_id': str(category.pk)}).status_code, 200)
-                self.assertEqual(self.post(plan['assign_listing_url'], {'action': 'add'}).status_code, 200)
-                self.assertEqual(self.post(plan['assign_listing_url'], {'action': 'add'}).status_code, 200)
-                self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-                for button in buttons[:-1]:
-                    self.assertEqual(self.post(button['delete_url']).status_code, 200)
-                survivor = buttons[-1]
-                self.assertEqual(self.post(survivor['assign_url'], {'blank': True}).status_code, 200)
-                document = model.objects.get(pk=plan['id']).workbook
-                before = document.plan_sheets.count()
-                with patch('mobileApp.terminal_monitor.queue_saved_project_sync') as publish:
-                    response = self.post(plan['save_project_url'])
-                self.assertEqual(response.status_code, 200, response.content[:500])
-                self.assertGreater(before, 3)
-                document.refresh_from_db()
-                self.assertEqual(set(document.plan_sheets.values_list('name', flat=True)), {'Listado', 'Listado motores 2', 'Motores'})
-                marker_model = PdfMarker if kind == 'pdf' else Motor
-                current = marker_model.objects.get(pk=survivor['id'])
-                self.assertEqual(current.sheet_name, 'Motores')
-                if kind == 'dxf':
-                    self.assertEqual(current.excel_sheets, ['Motores'])
-                snapshot = SavedProject.objects.get(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan['id']})
-                self.assertEqual(publish.call_args.args[2], bytes(snapshot.content))
-                with ZipFile(BytesIO(bytes(snapshot.content))) as archive:
-                    manifest = json.loads(archive.read('manifest.json'))
-                    self.assertEqual([button['sheet'] for button in manifest['markers']], ['Motores'])
-                    book = load_workbook(BytesIO(archive.read('workbooks/w1.xlsx')))
-                    try:
-                        self.assertEqual(book.sheetnames, ['Listado', 'Listado motores 2', 'Motores'])
-                        self.assertEqual(len(book['Motores']._images), 1)
-                        self.assertEqual(len(book['Motores']._charts), 2)
-                    finally:
-                        book.close()
+    def test_resaving_removes_deleted_and_replaced_button_sheets(self):
+        plan = self.plan('pdf')
+        self.marker(plan)
+        self.marker(plan)
+        state = self.client.get(plan['detail_url']).json()
+        buttons = state['markers']
+        category = ButtonCategory.objects.get(name='Motores')
+        for button in buttons:
+            self.assertEqual(self.post(button['assign_url'], {'action': 'set_category', 'category_id': str(category.pk)}).status_code, 200)
+        self.assertEqual(self.post(plan['assign_listing_url'], {'action': 'add'}).status_code, 200)
+        self.assertEqual(self.post(plan['assign_listing_url'], {'action': 'add'}).status_code, 200)
+        self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+        for button in buttons[:-1]:
+            self.assertEqual(self.post(button['delete_url']).status_code, 200)
+        survivor = buttons[-1]
+        self.assertEqual(self.post(survivor['assign_url'], {'blank': True}).status_code, 200)
+        document = PdfPlan.objects.get(pk=plan['id']).workbook
+        before = document.plan_sheets.count()
+        with patch('mobileApp.terminal_monitor.queue_saved_project_sync') as publish:
+            response = self.post(plan['save_project_url'])
+        self.assertEqual(response.status_code, 200, response.content[:500])
+        self.assertGreater(before, 3)
+        document.refresh_from_db()
+        self.assertEqual(set(document.plan_sheets.values_list('name', flat=True)), {'Listado', 'Listado motores 2', 'Motores'})
+        current = PdfMarker.objects.get(pk=survivor['id'])
+        self.assertEqual(current.sheet_name, 'Motores')
+        snapshot = SavedProject.objects.get(pdf_plan_id=plan['id'])
+        self.assertEqual(publish.call_args.args[2], bytes(snapshot.content))
+        with ZipFile(BytesIO(bytes(snapshot.content))) as archive:
+            manifest = json.loads(archive.read('manifest.json'))
+            self.assertEqual([button['sheet'] for button in manifest['markers']], ['Motores'])
+            book = load_workbook(BytesIO(archive.read('workbooks/w1.xlsx')))
+            try:
+                self.assertEqual(book.sheetnames, ['Listado', 'Listado motores 2', 'Motores'])
+                self.assertEqual(len(book['Motores']._images), 1)
+                self.assertEqual(len(book['Motores']._charts), 2)
+            finally:
+                book.close()
 
     def test_shared_sheet_survives_until_its_last_button_is_deleted(self):
         from .plan_workbook import EMPTY_SHEET
@@ -220,13 +213,16 @@ class SharedPlanWorkbookTests(TestCase):
         self.assertEqual(list(document.plan_sheets.values_list('id', 'name')), rows)
 
     def test_default_drawings_use_one_book_and_independent_empty_motor_sheets(self):
-        cad = self.plan('dxf')
+        plan = self.plan('pdf')
+        self.marker(plan)
+        self.marker(plan)
+        state = self.client.get(plan['detail_url']).json()
         self.assertEqual(WorkbookDocument.objects.count(), 1)
-        self.assertEqual(len({motor['excel']['id'] for motor in cad['motors']}), 1)
-        self.assertEqual(len({motor['sheet_name'] for motor in cad['motors']}), len(cad['motors']))
+        self.assertEqual(len({marker['workbook']['id'] for marker in state['markers']}), 1)
+        self.assertEqual(len({marker['sheet_name'] for marker in state['markers']}), len(state['markers']))
         workbook = load_workbook(BytesIO(bytes(WorkbookDocument.objects.get().content)))
         try:
-            self.assertIsNone(cad['listing'])
+            self.assertIsNone(state['listing'])
             self.assertNotIn('Listado', workbook.sheetnames)
             for name in workbook.sheetnames:
                 self.assertEqual(len(workbook[name]._charts), 2)
@@ -401,49 +397,48 @@ class SharedPlanWorkbookTests(TestCase):
         self.assertEqual(self.post(plan['assign_listing_url'], {'workbook_id': result['workbook']['id']}).status_code, 400)
 
     def test_renamed_listings_survive_save_and_pdf_project_roundtrip(self):
-        for kind, model in [('pdf', PdfPlan), ('dxf', Plan)]:
-            with self.subTest(kind=kind):
-                plan = self.plan(kind)
-                self.imported(plan, as_listing=True)
-                state = self.post(plan['assign_listing_url'], {'action': 'add'}).json()
-                names = ['Tableros eléctricos', "Equipos d'Ochoa"]
-                records = state['listings']
-                document = model.objects.get(pk=plan['id']).workbook
-                revision = document.revision
-                for record, name in zip(records, names):
-                    response = self.post(plan['assign_listing_url'], {
-                        'action': 'rename', 'listing_id': record['id'], 'name': name,
-                    })
-                    self.assertEqual(response.status_code, 200, response.content[:500])
-                state = response.json()
-                self.assertEqual([row['name'] for row in state['listings']], names)
-                self.assertEqual([row['id'] for row in state['listings']], [row['id'] for row in records])
-                self.assertEqual([row['is_primary'] for row in state['listings']], [True, False])
-                metadata = self.client.get(state['listing']['metadata_url']).json()
-                self.assertEqual([sheet['name'] for sheet in metadata['sheets']], names)
-                document.refresh_from_db()
-                self.assertEqual(document.revision, revision + 2)
-                self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-                saved = self.client.get(plan['detail_url']).json()
-                self.assertEqual([row['name'] for row in saved['listings']], names)
-                exported = self.client.get(plan['export_project_url'])
-                archive_bytes = b''.join(exported.streaming_content)
-                exported.close()
-                restored = self.client.post(reverse('upload_project'), {
-                    'file': SimpleUploadedFile('Nombres.planproj', archive_bytes),
-                })
-                if kind == 'pdf':
-                    self.assertEqual(restored.status_code, 201, restored.content[:500])
-                    self.assertEqual([row['name'] for row in restored.json()['plan']['listings']], names)
-                else:
-                    self.assertEqual(restored.status_code, 400, restored.content[:500])
-                document.refresh_from_db()
-                book = load_workbook(BytesIO(bytes(document.content)))
-                try:
-                    self.assertEqual(book[names[0]]['B2'].value, 'Compresor')
-                    self.assertEqual(len(book[names[1]]._images), 1)
-                finally:
-                    book.close()
+        kind, model = 'pdf', PdfPlan
+        plan = self.plan(kind)
+        self.imported(plan, as_listing=True)
+        state = self.post(plan['assign_listing_url'], {'action': 'add'}).json()
+        names = ['Tableros eléctricos', "Equipos d'Ochoa"]
+        records = state['listings']
+        document = model.objects.get(pk=plan['id']).workbook
+        revision = document.revision
+        for record, name in zip(records, names):
+            response = self.post(plan['assign_listing_url'], {
+                'action': 'rename', 'listing_id': record['id'], 'name': name,
+            })
+            self.assertEqual(response.status_code, 200, response.content[:500])
+        state = response.json()
+        self.assertEqual([row['name'] for row in state['listings']], names)
+        self.assertEqual([row['id'] for row in state['listings']], [row['id'] for row in records])
+        self.assertEqual([row['is_primary'] for row in state['listings']], [True, False])
+        metadata = self.client.get(state['listing']['metadata_url']).json()
+        self.assertEqual([sheet['name'] for sheet in metadata['sheets']], names)
+        document.refresh_from_db()
+        self.assertEqual(document.revision, revision + 2)
+        self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+        saved = self.client.get(plan['detail_url']).json()
+        self.assertEqual([row['name'] for row in saved['listings']], names)
+        exported = self.client.get(plan['export_project_url'])
+        archive_bytes = b''.join(exported.streaming_content)
+        exported.close()
+        restored = self.client.post(reverse('upload_project'), {
+            'file': SimpleUploadedFile('Nombres.planproj', archive_bytes),
+        })
+        if kind == 'pdf':
+            self.assertEqual(restored.status_code, 201, restored.content[:500])
+            self.assertEqual([row['name'] for row in restored.json()['plan']['listings']], names)
+        else:
+            self.assertEqual(restored.status_code, 400, restored.content[:500])
+        document.refresh_from_db()
+        book = load_workbook(BytesIO(bytes(document.content)))
+        try:
+            self.assertEqual(book[names[0]]['B2'].value, 'Compresor')
+            self.assertEqual(len(book[names[1]]._images), 1)
+        finally:
+            book.close()
 
     def test_listing_rename_preserves_formulas_formatting_and_print_area(self):
         book = load_workbook(BytesIO(source_workbook()))
@@ -922,23 +917,27 @@ class SharedPlanWorkbookTests(TestCase):
         hashes = _sheet_hashes(patched.getvalue(), [SimpleNamespace(pk=1, name='Hoja1')])
         self.assertIn('1', hashes)
 
-    def test_motor_workbook_metadata_resolves_when_motor_workbook_drifted_to_none(self):
-        cad_plan = self.plan('dxf')
+    def test_marker_workbook_metadata_resolves_when_marker_workbook_drifted_to_none(self):
+        pdf_plan = self.plan('pdf')
         category = ButtonCategory.objects.filter(maintenance_required=False).first() or ButtonCategory.objects.create(
             name='Libre Test Drift', maintenance_required=False,
         )
-        created = self.post(cad_plan['markers_url'], {
-            'origin': 'blank', 'name': 'Bomba NULL', 'svg_x': 1, 'svg_y': 2,
+        created = self.post(pdf_plan['markers_url'], {
+            'origin': 'blank', 'label': 'Bomba NULL', 'page': 1, 'x': .2, 'y': .3,
             'category_id': str(category.pk),
         })
         self.assertEqual(created.status_code, 201, created.content[:300])
-        motor = Motor.objects.get(pk=created.json()['motor']['id'])
-        self.assertTrue(motor.sheet_name)
-        Motor.objects.filter(pk=motor.pk).update(workbook=None)
+        marker = PdfMarker.objects.get(pk=created.json()['marker']['id'])
+        self.assertTrue(marker.sheet_name)
+        PdfMarker.objects.filter(pk=marker.pk).update(workbook=None)
 
-        resp = self.client.get(reverse('motor_workbook_metadata', args=[motor.pk]))
+        detail = self.client.get(pdf_plan['detail_url']).json()
+        resolved = next(item for item in detail['markers'] if item['id'] == marker.pk)
+        self.assertIsNotNone(resolved['workbook'])
+        self.assertEqual(resolved['workbook']['preferred_sheet'], marker.sheet_name)
+        resp = self.client.get(resolved['workbook']['metadata_url'], {'preferred_sheet': resolved['workbook']['preferred_sheet']})
         self.assertEqual(resp.status_code, 200, resp.content[:300])
-        self.assertEqual(resp.json()['preferred_sheet'], motor.sheet_name)
+        self.assertEqual(resp.json()['preferred_sheet'], marker.sheet_name)
 
     def test_multisheet_metadata_embeds_initial_tile_and_lazy_layout_sheet(self):
         uploaded = self.client.post(

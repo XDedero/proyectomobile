@@ -141,8 +141,7 @@ def can_access_plan(user, plan, action='can_view'):
     roles = roles_for(user)
     if not has_role_configuration(user):
         return True
-    relation = 'pdf_plans' if plan._meta.model_name == 'pdfplan' else 'cad_plans'
-    return roles.filter(**{action: True}).filter(Q(all_plans=True) | Q(**{relation: plan})).exists()
+    return roles.filter(**{action: True}).filter(Q(all_plans=True) | Q(pdf_plans=plan)).exists()
 
 
 def visible_plans(user, queryset):
@@ -150,9 +149,7 @@ def visible_plans(user, queryset):
     profile = application_profile(user)
     if profile is not None:
         if profile.role == 'viewer':
-            condition = Q(saved_project__isnull=False) | Q(imported_by=user)
-            if queryset.model._meta.model_name == 'pdfplan':
-                condition |= ~Q(cloud_origin='')
+            condition = Q(saved_project__isnull=False) | Q(imported_by=user) | ~Q(cloud_origin='')
             return queryset.filter(condition)
         return queryset
     if is_administrator(user):
@@ -160,17 +157,14 @@ def visible_plans(user, queryset):
     roles = roles_for(user)
     if not has_role_configuration(user) or roles.filter(can_view=True, all_plans=True).exists():
         return queryset
-    relation = 'pdf_plans' if queryset.model._meta.model_name == 'pdfplan' else 'cad_plans'
-    ids = roles.filter(can_view=True).values_list(relation, flat=True)
+    ids = roles.filter(can_view=True).values_list('pdf_plans', flat=True)
     return queryset.filter(Q(pk__in=ids) | Q(imported_by=user, owner_username='') | Q(owner_username=user.get_username()))
 
 
 def workbook_plans(document):
-    from .models import Plan, PdfPlan
+    from .models import PdfPlan
     condition = Q(workbook=document) | Q(listing=document)
-    cad = Plan.objects.defer('svg').filter(condition | Q(motors__workbook=document) | Q(motors__source_workbook=document)).distinct()
-    pdf = PdfPlan.objects.filter(condition | Q(markers__workbook=document) | Q(markers__source_workbook=document)).distinct()
-    return [*cad, *pdf]
+    return list(PdfPlan.objects.filter(condition | Q(markers__workbook=document) | Q(markers__source_workbook=document)).distinct())
 
 
 def can_edit_workbook(user, document, *, plans=None):
@@ -210,7 +204,7 @@ def capabilities(user, plan=None):
     result = {key: edit for key in (
         'can_assign', 'can_change_excel', 'can_save_plan', 'can_save_pdf_plan',
         'can_change_plan', 'can_delete_plan', 'can_change_pdf_plan', 'can_delete_pdf_plan',
-        'can_delete_cad_marker', 'can_delete_pdf_marker')}
+        'can_delete_pdf_marker')}
     delete = active and (edit if plan is None else can_delete_plan(user, plan))
     result.update(can_assign=add, can_save_plan=add, can_save_pdf_plan=add, can_edit_sectors=edit,
                   can_create_sectors=bool(create_sectors),
@@ -229,20 +223,16 @@ def capabilities(user, plan=None):
 
 
 def _target(view_name, kwargs):
-    from .models import Motor, PdfMarker, Plan, PdfPlan, WorkbookDocument
+    from .models import PdfMarker, PdfPlan, WorkbookDocument
     if 'plan_id' in kwargs:
-        kind = kwargs.get('kind') or ('pdf' if 'pdf' in view_name or view_name == 'create_marker' else 'dxf')
-        if kind not in ('pdf', 'dxf'):
+        if kwargs.get('kind', 'pdf') != 'pdf':
             return None, None
-        queryset = PdfPlan.objects.all() if kind == 'pdf' else Plan.objects.defer('svg')
-        return get_object_or_404(queryset, pk=kwargs['plan_id']), None
-    if 'motor_id' in kwargs or 'marker_id' in kwargs or 'button_id' in kwargs:
-        key = next(key for key in ('motor_id', 'marker_id', 'button_id') if key in kwargs)
-        model = Motor if key == 'motor_id' or kwargs.get('kind') == 'dxf' else PdfMarker
-        queryset = model.objects.select_related('plan')
-        if model is Motor:
-            queryset = queryset.defer('plan__svg')
-        return get_object_or_404(queryset, pk=kwargs[key]), None
+        return get_object_or_404(PdfPlan.objects.all(), pk=kwargs['plan_id']), None
+    if 'marker_id' in kwargs or 'button_id' in kwargs:
+        if kwargs.get('kind', 'pdf') != 'pdf':
+            return None, None
+        key = 'marker_id' if 'marker_id' in kwargs else 'button_id'
+        return get_object_or_404(PdfMarker.objects.select_related('plan'), pk=kwargs[key]), None
     if 'workbook_id' in kwargs:
         return None, get_object_or_404(WorkbookDocument.objects.defer('content'), pk=kwargs['workbook_id'])
     return None, None
@@ -256,7 +246,7 @@ def api_permissions(*permissions, allow_add=False):
             if not request.user.is_authenticated or not request.user.is_active:
                 return JsonResponse({'error': 'Inicie sesión con su usuario de Django.'}, status=401)
             plan, document = _target(view.__name__, kwargs)
-            button = plan if any(key in kwargs for key in ('motor_id', 'marker_id', 'button_id')) else None
+            button = plan if any(key in kwargs for key in ('marker_id', 'button_id')) else None
             if button is not None:
                 plan = button.plan
             plans = workbook_plans(document) if document is not None else []
@@ -270,7 +260,7 @@ def api_permissions(*permissions, allow_add=False):
             if mutation and profile is not None and profile.role == 'viewer' and view.__name__ not in (
                     'import_pdf', 'upload_project', 'open_cloud_project', 'refresh_project', 'clear_local_project'):
                 return JsonResponse({'error': 'El espectador solo puede consultar e importar planos.'}, status=403)
-            if mutation and plan is not None and view.__name__ in ('delete_plan', 'delete_pdf_plan') and not can_delete_plan(request.user, plan):
+            if mutation and plan is not None and view.__name__ == 'delete_pdf_plan' and not can_delete_plan(request.user, plan):
                 return JsonResponse({'error': 'Solo puede eliminar sus propios planos. Un administrador puede eliminar cualquier plano.'}, status=403)
             if mutation and plan is not None and not local_action:
                 allowed = can_edit_plan if allow_add else can_edit_plan_fully
@@ -282,7 +272,7 @@ def api_permissions(*permissions, allow_add=False):
                 return JsonResponse({'error': 'Su rol no permite crear planos.'}, status=403)
             if plan is not None and view.__name__ == 'download_project' and not can_access_plan(request.user, plan, 'can_export'):
                 return JsonResponse({'error': 'Su rol no permite exportar este plano.'}, status=403)
-            if view.__name__ in ('workbook_download', 'workbook_csv', 'motor_excel_download'):
+            if view.__name__ in ('workbook_download', 'workbook_csv'):
                 if not can_export_workbook(request.user, [plan] if plan is not None else plans):
                     return JsonResponse({'error': 'Su rol no permite exportar el Excel de este plano.'}, status=403)
             if permissions and plan is None and not request.user.has_perms(permissions):
@@ -300,18 +290,16 @@ def api_permissions(*permissions, allow_add=False):
                 data = json.loads(response.content)
                 def attach(value, editable=False, target_plan=None):
                     if isinstance(value, dict):
-                        if 'workbook_url' in value and 'kind' in value and 'id' in value:
-                            from .models import Plan, PdfPlan
-                            kind = PdfPlan if value['kind'] == 'pdf' else Plan
-                            if (request.method in ('GET', 'HEAD') and isinstance(target_plan, kind)
+                        if 'workbook_url' in value and 'kind' in value and 'id' in value and value['kind'] == 'pdf':
+                            from .models import PdfPlan
+                            if (request.method in ('GET', 'HEAD') and isinstance(target_plan, PdfPlan)
                                     and target_plan.pk == value['id']):
                                 obj = target_plan
-                            elif view.__name__ in ('plans', 'list_pdf_plans') and 'permissions' in value:
+                            elif view.__name__ == 'list_pdf_plans' and 'permissions' in value:
                                 # Plan lists already serialize their own permissions and carry no buttons.
                                 obj = None
                             else:
-                                queryset = kind.objects.all() if kind is PdfPlan else kind.objects.defer('svg')
-                                obj = queryset.filter(pk=value['id']).first()
+                                obj = PdfPlan.objects.filter(pk=value['id']).first()
                             if obj:
                                 value['permissions'] = capabilities(request.user, obj)
                                 editable = value['permissions']['can_change_plan']

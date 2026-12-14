@@ -18,7 +18,7 @@ from .maintenance_reports import (
     review_report, upload_evidence,
 )
 from .maintenance_storage import EvidenceDrive, EvidenceUnavailable, prepared_images
-from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotification, MaintenanceSubmission, Motor, PdfMarker, RepairEvidence
+from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotification, MaintenanceSubmission, PdfMarker, RepairEvidence
 from .pwa import asset_version
 from .tenant_runtime import offline_user_id, workspace
 
@@ -70,15 +70,14 @@ def notifications(request):
     review_keys = set(pending.values_list('maintenance_key', flat=True)) if admin else set()
     users = eligible_users() if own_keys or review_keys else []
     buttons, authorized_keys = {}, set()
-    for model in (Motor, PdfMarker):
-        candidates = current_buttons(model).filter(maintenance_key__in=own_keys | review_keys).select_related('plan')
-        if not own_keys and admin:
-            candidates = assigned_buttons(candidates, request.user)
-        for button in candidates:
-            responsible, supervisors = roles_for_button(button, users)
-            buttons[button.maintenance_key] = (button, responsible, supervisors)
-            if request.user in supervisors:
-                authorized_keys.add(button.maintenance_key)
+    candidates = current_buttons(PdfMarker).filter(maintenance_key__in=own_keys | review_keys).select_related('plan')
+    if not own_keys and admin:
+        candidates = assigned_buttons(candidates, request.user)
+    for button in candidates:
+        responsible, supervisors = roles_for_button(button, users)
+        buttons[button.maintenance_key] = (button, responsible, supervisors)
+        if request.user in supervisors:
+            authorized_keys.add(button.maintenance_key)
     waiting = set(open_reports.filter(maintenance_key__in=own_keys).values_list('maintenance_key', flat=True))
     for item in own_notices:
         button, responsible, supervisors = buttons.get(item.maintenance_key, (None, [], []))

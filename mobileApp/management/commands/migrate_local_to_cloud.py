@@ -63,20 +63,17 @@ def local_original(record, field, media, source_alias):
         raise CommandError('Una referencia de archivo sale de la carpeta media; se cancela la copia.')
     if path.is_file():
         return path.read_bytes()
-    kind = {'mobileapp.pdfplan': 'pdf', 'mobileapp.plan': 'dxf'}.get(record['model'].lower())
-    if kind:
+    if record['model'].lower() == 'mobileapp.pdfplan':
         saved_model = apps.get_model('mobileApp', 'SavedProject')
-        saved = saved_model.objects.using(source_alias).filter(
-            **{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': record['pk']}
-        ).only('content').first()
+        saved = saved_model.objects.using(source_alias).filter(pdf_plan_id=record['pk']).only('content').first()
         content = local_original({'model': 'mobileapp.savedproject', 'pk': saved.pk, 'content': saved.__dict__['content']},
                                  'content', media, source_alias) if saved and saved.__dict__['content'] else b''
         if content:
             try:
                 with ZipFile(BytesIO(bytes(content))) as archive:
                     manifest = json.loads(archive.read('manifest.json'))
-                    source = f'plan/source.{kind}'
-                    if (manifest.get('format') == 'motor-plan-project' and manifest.get('kind') == kind
+                    source = 'plan/source.pdf'
+                    if (manifest.get('format') == 'motor-plan-project' and manifest.get('kind') == 'pdf'
                             and manifest.get('source') == source
                             and 0 < archive.getinfo(source).file_size <= settings.PLAN_UPLOAD_MAX_BYTES):
                         return archive.read(source)
@@ -92,7 +89,7 @@ def copy_installation(source_alias, media, storage):
     objects = (obj for model in models for obj in model.objects.using(source_alias).order_by('pk').iterator())
     payload = json.loads(serializers.serialize('json', objects, use_natural_foreign_keys=True))
     # Serializer model labels are lowercase, including the legacy mixed-case app label.
-    file_fields = {'mobileApp.plan': 'source', 'mobileApp.pdfplan': 'source', 'mobileApp.motor': 'excel'}
+    file_fields = {'mobileApp.pdfplan': 'source'}
     file_fields.update({'mobileApp.workbookdocument': 'content', 'mobileApp.savedproject': 'content'})
     file_fields.update({name.lower(): value for name, value in list(file_fields.items())})
     uploads = []

@@ -19,9 +19,7 @@ def menu(page, action):
 def check_browser(url, directory):
     from playwright.sync_api import sync_playwright, expect
     from scripts.browser_smoke import login
-    from scripts.generate_demo import generate
     from scripts.generate_pdf_demo import generate as generate_pdf
-    generate(directory)
     generate_pdf(directory)
     errors = []
     with sync_playwright() as playwright:
@@ -44,16 +42,19 @@ def check_browser(url, directory):
             bounds = page.locator('#planFullscreen').bounding_box()
             assert bounds['x'] == 0 and bounds['y'] == 0 and bounds['width'] >= 400 and bounds['height'] >= 900, bounds
             menu(page, 'add')
+            page.locator('#newButtonCategory').select_option(label='Motores')
+            page.locator('#newButtonOrigin').select_option('upload')
+            page.locator('#newButtonFile').set_input_files(directory / 'equipos_pdf.xlsx')
+            page.locator('#btnConfirmNewButton').click()
+            expect(page.locator('#newPlanButton')).to_be_hidden()
+            page.wait_for_function('projectWorkspace.active.viewer.placing')
             stage = page.locator('#pdfViewport .pdf-plan-page')
             box = stage.bounding_box()
-            page.touchscreen.tap(box['x'] + box['width']*.3, box['y'] + box['height']*.35)
-            expect(page.locator('#workbookEditorSheet')).to_have_value('1')
-            page.locator('#workbookEditorClose').click()
-            page.locator('#fullscreenAssignExcel').click()
-            expect(page.locator('#pdfMarkerDialog')).to_be_visible()
-            with page.expect_response('**/api/pdf/markers/*/workbook/') as assigned:
-                page.locator('#pdfExcelFileInput').set_input_files(directory / 'equipos_pdf.xlsx')
-            marker = assigned.value.json()['marker']
+            with page.expect_response('**/api/pdf/plans/*/markers/') as created_marker:
+                page.touchscreen.tap(box['x'] + box['width']*.3, box['y'] + box['height']*.35)
+            marker = created_marker.value.json()['marker']
+            page.locator(f'[data-pdf-marker-id="{marker["id"]}"]').tap()
+            page.wait_for_function('workbookEditor.visible && !workbookEditor.busy')
             expect(page.locator('#workbookEditorSheet')).to_be_visible()
             page.locator('#workbookEditorAddress').fill('B2')
             page.locator('#workbookEditorGo').click()
@@ -78,9 +79,9 @@ def check_browser(url, directory):
             print('PASS: mobile fullscreen fills the device; floating menu adds, assigns, edits and moves a PDF motor button', flush=True)
 
             menu(page, 'assign-listing')
-            expect(page.locator('#btnCreatePlanListing')).to_be_visible()
+            expect(page.locator('#btnDefaultPlanListing')).to_be_visible()
             with page.expect_response('**/api/projects/pdf/*/listing/') as listing_response:
-                page.locator('#btnCreatePlanListing').click()
+                page.locator('#btnDefaultPlanListing').click()
             listing = listing_response.value.json()['listing']
             expect(page.locator('#workbookEditorSheet')).to_have_value('Listado')
             expect(page.locator('.wbe-sheet-image')).to_have_count(1)
@@ -104,6 +105,8 @@ def check_browser(url, directory):
                 page.locator('#workbookEditorDownload').click()
             assert xlsx_download.value.suggested_filename.endswith('.xlsx')
             page.locator('#workbookEditorClose').click()
+            page.locator('#fullscreenSavePlan').click()
+            page.wait_for_function('!projectWorkspace.active.plan._projectDirty')
             with page.expect_download() as pdf_export:
                 menu(page, 'export')
             pdf_bundle = Path(pdf_export.value.path()).read_bytes()
@@ -118,83 +121,27 @@ def check_browser(url, directory):
             print('PASS: plan-level template matches the list, supports columns and exports CSV/XLSX; PDF archive contains every attachment', flush=True)
 
             page.locator('#btnPdfBack').click()
-            page.locator('#btnGoToImportSection').click()
-            with page.expect_response('**/api/plans/import/') as cad_response:
-                page.locator('#autocadFileInput').set_input_files(directory / 'motores_demo.dxf')
-            cad = cad_response.value.json()
-            expect(page.locator('#dxfViewport svg')).to_be_visible()
-            page.locator('#btnCadFullscreen').click()
-            menu(page, 'add')
-            point = page.evaluate('''() => {
-                const svg=document.querySelector('#dxfViewport svg'), box=svg.viewBox.baseVal;
-                const p=svg.createSVGPoint(); p.x=box.x+box.width*.55; p.y=box.y+box.height*.45;
-                const screen=p.matrixTransform(svg.getScreenCTM()); return {x:screen.x,y:screen.y};
-            }''')
-            with page.expect_response('**/api/plans/*/markers/') as cad_marker_response:
-                page.touchscreen.tap(point['x'], point['y'])
-            manual = cad_marker_response.value.json()['motor']
-            expect(page.locator('.motor-target')).to_have_count(4)
-            with page.expect_file_chooser() as chooser:
-                page.locator('#fullscreenAssignExcel').click()
-            with page.expect_response(f'**/api/motors/{manual["id"]}/excel/'):
-                chooser.value.set_files(directory / 'motor_01.xlsx')
-            menu(page, 'move')
-            pin = page.locator(f'[data-motor-id="{manual["id"]}"] .motor-pin')
-            box = pin.bounding_box()
-            start = (box['x']+box['width']/2, box['y']+box['height']/2)
-            with page.expect_response(f'**/api/motors/{manual["id"]}/position/') as cad_moved:
-                page.mouse.move(*start)
-                page.mouse.down()
-                page.mouse.move(start[0]+22, start[1]+15, steps=8)
-                page.mouse.up()
-            assert cad_moved.value.status == 200, cad_moved.value.text()
-            moved_cad = cad_moved.value.json()['motor']
-            menu(page, 'assign-listing')
-            page.locator('#btnCreatePlanListing').click()
-            expect(page.locator('#workbookEditorSheet')).to_have_value('Listado')
-            page.locator('#workbookEditorSave').click()
-            expect(page.locator('#workbookEditorStatus')).to_contain_text('Sin cambios pendientes')
-            page.locator('#workbookEditorClose').click()
-            with page.expect_download() as cad_export:
-                menu(page, 'export')
-            cad_bundle = Path(cad_export.value.path()).read_bytes()
-            page.screenshot(path=str(ROOT / '.test-artifacts/project-cad-fullscreen.png'))
-            page.locator('#btnExitPlanFullscreen').click()
-            page.locator('#btnBackToMainMenu').click()
             page.locator('#btnSavedPlans').click()
-            expect(page.locator('#savedPlansContainer .project-kind-badge')).to_have_count(2)
-            assert set(page.locator('#savedPlansContainer .project-kind-badge').all_text_contents()) == {'PDF', 'DXF'}
-            page.locator('#savedPlansContainer button').filter(has_text=cad['name']).click()
-            expect(page.locator('#viewImportAutoCAD')).to_be_visible()
-            expect(page.locator('.motor-target')).to_have_count(4)
-            print('PASS: DXF fullscreen placement/movement and assigned files persist; one saved library opens both PDF and DXF with format badges', flush=True)
+            expect(page.locator('#savedPlansContainer .project-kind-badge')).to_have_count(1)
+            assert all(text.startswith('PDF') for text in page.locator('#savedPlansContainer .project-kind-badge').all_text_contents())
+            page.locator('#savedPlansContainer button').filter(has_text=pdf['name']).click()
+            expect(page.locator('#viewImportPDF')).to_be_visible()
 
-            page.locator('#btnBackToMainMenu').click()
+            page.locator('#btnPdfBack').click()
             page.locator('#btnGoToPdfSection').click()
-            for kind, bundle in [('dxf', cad_bundle), ('pdf', pdf_bundle)]:
-                with page.expect_response('**/api/projects/import/') as restored_response:
-                    page.locator('#projectFileInput').set_input_files({'name': f'{kind}.planproj', 'mimeType': 'application/zip', 'buffer': bundle})
-                response = restored_response.value
-                assert response.status == 201, response.text()
-                restored = response.json()['plan']
-                assert restored['listing'] is not None
-                if kind == 'dxf':
-                    expect(page.locator('#viewImportAutoCAD')).to_be_visible()
-                    expect(page.locator('.motor-target')).to_have_count(4)
-                    assert any(motor['excel'] for motor in restored['motors'])
-                    restored_manual = next(motor for motor in restored['motors'] if motor['entity_key'] == moved_cad['entity_key'])
-                    assert abs(restored_manual['x']-moved_cad['x']) < 1e-8
-                    assert abs(restored_manual['y']-moved_cad['y']) < 1e-8
-                    page.locator('#btnBackToMainMenu').click()
-                    page.locator('#btnGoToPdfSection').click()
-                else:
-                    expect(page.locator('#viewImportPDF')).to_be_visible()
-                    assert abs(restored['markers'][0]['x']-moved['x']) < 1e-8
-                    assert restored['markers'][0]['workbook']
-                    listing_cells = page.request.get(url.rstrip('/') + restored['listing']['cells_url'] + '?sheet=Listado&row=7&col=9&rows=1&cols=1').json()['cells']
-                    assert listing_cells[0]['value'] == 'Columna adicional'
+            with page.expect_response('**/api/projects/import/') as restored_response:
+                page.locator('#projectFileInput').set_input_files({'name': 'pdf.planproj', 'mimeType': 'application/zip', 'buffer': pdf_bundle})
+            response = restored_response.value
+            assert response.status == 201, response.text()
+            restored = response.json()['plan']
+            assert restored['listing'] is not None
+            expect(page.locator('#viewImportPDF')).to_be_visible()
+            assert abs(restored['markers'][0]['x']-moved['x']) < 1e-8
+            assert restored['markers'][0]['workbook']
+            listing_cells = page.request.get(url.rstrip('/') + restored['listing']['cells_url'] + '?sheet=Listado&row=7&col=9&rows=1&cols=1').json()['cells']
+            assert listing_cells[0]['value'] == 'Columna adicional'
             assert not errors, errors
-            print('PASS: importing either complete project from the PDF section restores its source format, marker coordinates, motor sheets and plan listing', flush=True)
+            print('PASS: importing a complete project from the PDF section restores marker coordinates, motor sheets and plan listing', flush=True)
 
             reader_context = browser.new_context(viewport={'width': 1280, 'height': 900})
             reader = reader_context.new_page()
@@ -208,19 +155,24 @@ def check_browser(url, directory):
             reader.locator('#btnPlanFullscreenMenu').click()
             expect(reader.locator('#fullscreenMoveMarker')).to_be_hidden()
             reader.screenshot(path=str(ROOT / '.test-artifacts/project-desktop-menu.png'))
-            reader.locator('#fullscreenPlanMenu [data-project-action="explore"]').click()
-            reader.locator(f'[data-pdf-marker-id="{marker["id"]}"]').click()
+            reader.locator('#btnPlanFullscreenMenu').click()
+            marker_pin = reader.locator('[data-pdf-marker-id]').first
+            marker_pin.click()
+            if not reader.locator('#workbookEditorClose').is_visible():
+                marker_pin.click()
+            reader.wait_for_function('workbookEditor.visible && !workbookEditor.busy')
             expect(reader.locator('#workbookEditorSave')).to_be_hidden()
             expect(reader.locator('#workbookEditorAddColumn')).to_be_hidden()
-            with reader.expect_download() as reader_csv:
-                reader.locator('#workbookEditorCsv').click()
-            assert reader_csv.value.suggested_filename.endswith('.csv')
-            assert 'Motor actualizado en pantalla completa' in Path(reader_csv.value.path()).read_text(encoding='utf-8-sig')
+            expect(reader.locator('#workbookEditorCsv')).to_be_hidden()
+            reader.locator('#workbookEditorAddress').fill('B2')
+            reader.locator('#workbookEditorGo').click()
+            expect(reader.locator('#workbookEditorFormula')).to_have_value('Motor actualizado en pantalla completa')
+            assert reader.locator('#workbookEditorFormula').get_attribute('readonly') is not None
             reader.locator('#workbookEditorClose').click()
             reader.locator('#btnExitPlanFullscreen').click()
             reader_context.close()
             assert not errors, errors
-            print('PASS: desktop fullscreen menu honors modification rights; readers export motor CSV while cells and movement remain protected', flush=True)
+            print('PASS: desktop fullscreen menu honors modification rights; readers view edits read-only while cells, export and movement remain protected', flush=True)
         finally:
             browser.close()
 

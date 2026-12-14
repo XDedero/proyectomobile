@@ -20,15 +20,14 @@ _lock = Lock()
 _scheduled = set()
 
 EDIT_VIEWS = {
-    'project_display', 'plan_sectors', 'button_details', 'update_plan', 'create_cad_marker',
-    'move_cad_marker', 'delete_cad_marker', 'motor_excel', 'update_pdf_plan', 'create_marker',
+    'project_display', 'plan_sectors', 'button_details', 'update_pdf_plan', 'create_marker',
     'update_marker', 'delete_marker', 'assign_marker_workbook', 'workbook_save',
     'assign_plan_listing', 'plan_workbook',
 }
 
 
 def target(plan):
-    return {'pdf_plan_id' if isinstance(plan, PdfPlan) else 'cad_plan_id': plan.pk}
+    return {'pdf_plan_id': plan.pk}
 
 
 def queue_backup(state_id):
@@ -75,13 +74,12 @@ def backup(state_id):
     state = LivePlanState.objects.filter(pk=state_id).first()
     if not state:
         return
-    plan = state.pdf_plan or state.cad_plan
-    plan = type(plan).objects.select_for_update().get(pk=plan.pk)
+    plan = PdfPlan.objects.select_for_update().get(pk=state.pdf_plan_id)
     state.refresh_from_db()
     if state.archived_revision == state.revision:
         return
     target_revision = state.revision
-    persist_project('pdf' if state.pdf_plan_id else 'dxf', plan, state.editor or plan.imported_by, live=True)
+    persist_project('pdf', plan, state.editor or plan.imported_by, live=True)
     LivePlanState.objects.filter(pk=state.pk).update(archived_revision=target_revision)
 
 
@@ -104,7 +102,7 @@ def edit(request, view, args, kwargs):
     from .project_service import plan_model
     from .project_views import project_sync_receipt
 
-    if (view.__name__ in ('assign_plan_listing', 'assign_marker_workbook', 'motor_excel')
+    if (view.__name__ in ('assign_plan_listing', 'assign_marker_workbook')
             and request.FILES.get('file') and request.POST.get('action') == 'inspect'):
         return view(request, *args, **kwargs)
 
@@ -112,10 +110,9 @@ def edit(request, view, args, kwargs):
     if header:
         # Bind queued operations to the original object, even when a numeric ID was reused.
         kind, _, key = header.partition('/')
-        if kind not in ('pdf', 'dxf'):
+        if kind != 'pdf':
             return JsonResponse({'error': 'Plano no válido.'}, status=400)
-        plan = get_object_or_404(plan_model(kind).objects.select_for_update().defer(
-            *(['svg'] if kind == 'dxf' else [])), cloud_key=key, draft_of__isnull=True)
+        plan = get_object_or_404(plan_model('pdf').objects.select_for_update(), cloud_key=key, draft_of__isnull=True)
         if not can_access_plan(request.user, plan):
             transaction.set_rollback(True)
             return JsonResponse({'error': 'No tiene acceso al plano.'}, status=403)
@@ -125,7 +122,7 @@ def edit(request, view, args, kwargs):
             transaction.set_rollback(True)
             return JsonResponse({'error': 'Identificador de operación no válido.'}, status=400)
         if not new:
-            if receipt.kind != kind or receipt.plan_id != plan.pk:
+            if receipt.kind != 'pdf' or receipt.plan_id != plan.pk:
                 transaction.set_rollback(True)
                 return JsonResponse({'error': 'La operación pertenece a otro plano.'}, status=409)
             rev = LivePlanState.objects.filter(**target(plan)).values_list('revision', flat=True).first() or 0
@@ -140,7 +137,7 @@ def edit(request, view, args, kwargs):
                 status=409,
             )
     obj, book = _target(view.__name__, kwargs)
-    if any(k in kwargs for k in ('motor_id', 'marker_id', 'button_id')):
+    if any(k in kwargs for k in ('marker_id', 'button_id')):
         obj = obj.plan
     related = [obj] if obj else workbook_plans(book) if book else []
     if header and plan not in related:
@@ -155,7 +152,7 @@ def edit(request, view, args, kwargs):
         transaction.set_rollback(True)
         return response
     if header:
-        receipt.kind, receipt.plan_id = kind, plan.pk
+        receipt.kind, receipt.plan_id = 'pdf', plan.pk
         receipt.save(update_fields=['kind', 'plan_id'])
         response['X-Live-Applied'] = str(receipt.token)
     latest_revision = 0
@@ -172,15 +169,11 @@ def edit(request, view, args, kwargs):
 def changes(request, kind, plan_id):
     from .authorization import can_access_plan, capabilities, plan_edit_grant
     from .pdf_views import pdf_data
-    from .project_service import plan_model
-    from .views import plan_data
 
-    if not request.user.is_authenticated or kind not in ('dxf', 'pdf'):
+    if not request.user.is_authenticated or kind != 'pdf':
         return HttpResponse(status=403)
-    base_fields = ('id', 'auto_save', 'sectors', 'cloud_key', 'draft_of_id', 'imported_by_id', 'owner_username')
-    if kind == 'pdf':
-        base_fields = (*base_fields, 'cloud_origin')
-    plan = get_object_or_404(plan_model(kind).objects.only(*base_fields), pk=plan_id, draft_of__isnull=True)
+    base_fields = ('id', 'auto_save', 'sectors', 'cloud_key', 'draft_of_id', 'imported_by_id', 'owner_username', 'cloud_origin')
+    plan = get_object_or_404(PdfPlan.objects.only(*base_fields), pk=plan_id, draft_of__isnull=True)
     if not can_access_plan(request.user, plan):
         return HttpResponse(status=403)
     state = LivePlanState.objects.filter(**target(plan)).values('pk', 'revision', 'archived_revision').first()
@@ -192,12 +185,10 @@ def changes(request, kind, plan_id):
     revision = f'{rev}.{arch}.{int(plan.auto_save)}.{level or ""}.{allowed_sector}'
     if request.GET.get('since') == revision:
         return HttpResponse(status=204)
-    full_plan = plan_model(kind).objects.select_related('workbook', 'listing', 'imported_by').defer(
-        *(['svg'] if kind == 'dxf' else []),
-    ).get(pk=plan.pk)
-    data = pdf_data(full_plan) if kind == 'pdf' else plan_data(full_plan, detail=True)
+    full_plan = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by').get(pk=plan.pk)
+    data = pdf_data(full_plan)
     data['permissions'] = capabilities(request.user, full_plan)
-    for button in data.get('markers', data.get('motors', [])):
+    for button in data.get('markers', []):
         button['can_edit'] = data['permissions']['can_change_plan']
     return JsonResponse({'revision': revision, 'plan': data})
 
@@ -209,7 +200,6 @@ def toggle_auto_save(request, kind, plan_id):
     from .pdf_views import error_response, json_body, pdf_data
     from .plan_drafts import PERMISSION_CHANGED, publish_draft, working_copy
     from .project_views import get_plan, persist_project
-    from .views import plan_data
 
     target_plan = get_plan(kind, plan_id)
     original = target_plan.draft_of if target_plan.draft_of_id else target_plan
@@ -220,11 +210,11 @@ def toggle_auto_save(request, kind, plan_id):
         if type(enabled) is not bool:
             raise ValidationError('Indique si desea activar o desactivar el auto guardado.')
         with transaction.atomic():
-            original = type(original).objects.select_for_update().get(pk=original.pk)
+            original = PdfPlan.objects.select_for_update().get(pk=original.pk)
             if enabled:
                 published_dirty = False
                 if target_plan.draft_of_id == original.pk and target_plan.draft_user_id == request.user.pk:
-                    working = type(target_plan).objects.select_for_update().get(pk=target_plan.pk)
+                    working = PdfPlan.objects.select_for_update().get(pk=target_plan.pk)
                     published_dirty = bool(working.draft_dirty)
                     if published_dirty:
                         original = publish_draft(working, request.user)
@@ -238,27 +228,24 @@ def toggle_auto_save(request, kind, plan_id):
                 LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=request.user)
                 state.refresh_from_db()
                 if needs_sync_save:
-                    persist_project(kind, original, request.user, live=True)
+                    persist_project('pdf', original, request.user, live=True)
                     LivePlanState.objects.filter(pk=state.pk).update(archived_revision=state.revision)
                 elif was_archived:
                     LivePlanState.objects.filter(pk=state.pk).update(archived_revision=state.revision)
                 elif state.revision != state.archived_revision:
                     transaction.on_commit(lambda pk=state.pk: queue_backup(pk))
-                plan_payload = pdf_data(original) if kind == 'pdf' else plan_data(original, detail=True)
-                return JsonResponse({'auto_save': True, 'plan': plan_payload})
+                return JsonResponse({'auto_save': True, 'plan': pdf_data(original)})
 
             original.auto_save = False
             original.save(update_fields=['auto_save'])
             state = LivePlanState.objects.filter(**target(original)).select_for_update().first()
             if state:
                 if state.revision > state.archived_revision or not SavedProject.objects.filter(**target(original)).exists():
-                    persist_project(kind, original, request.user, live=True)
+                    persist_project('pdf', original, request.user, live=True)
                 LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=request.user)
                 state.refresh_from_db(fields=['revision'])
                 LivePlanState.objects.filter(pk=state.pk).update(archived_revision=state.revision)
             working = working_copy(original, request.user)
-            plan_payload = pdf_data(working) if kind == 'pdf' else plan_data(working, detail=True)
-            published_payload = pdf_data(original) if kind == 'pdf' else plan_data(original, detail=True)
-            return JsonResponse({'auto_save': False, 'plan': plan_payload, 'published_plan': published_payload})
+            return JsonResponse({'auto_save': False, 'plan': pdf_data(working), 'published_plan': pdf_data(original)})
     except ValidationError as exc:
         return error_response(exc, status=409 if getattr(exc, 'code', '') == 'draft_conflict' else 400)

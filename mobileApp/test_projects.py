@@ -16,9 +16,9 @@ from django.urls import reverse
 from django.utils import timezone
 from openpyxl import load_workbook
 
-from .models import ButtonCategory, Motor, PdfMarker, PdfPlan, Plan, SavedProject, WorkbookDocument
+from .models import ButtonCategory, PdfMarker, PdfPlan, SavedProject, WorkbookDocument
 from .test_pdf import pdf_upload, excel_upload
-from .tests import dxf_file, plan_fixture
+from .tests import plan_fixture
 
 
 class ProjectTests(TestCase):
@@ -40,9 +40,9 @@ class ProjectTests(TestCase):
     def post(self, url, data=None):
         return self.client.post(url, json.dumps(data or {}), content_type='application/json')
 
-    def plan(self, kind):
-        response = plan_fixture(self.client, kind, pdf_upload() if kind == 'pdf' else dxf_file())
-        self.assertEqual(response.status_code, 201 if kind == 'pdf' else 200, response.content[:400])
+    def plan(self, kind='pdf'):
+        response = plan_fixture(self.client, kind, pdf_upload())
+        self.assertEqual(response.status_code, 201, response.content[:400])
         return response.json()
 
     def document(self):
@@ -63,24 +63,19 @@ class ProjectTests(TestCase):
             book = self.document()
             imported = self.client.post(plan['workbook_url'], {'file': SimpleUploadedFile('Equipos.xlsx', self.download(book['download_url'])), 'first_as_listing': 'true'})
             self.assertEqual(imported.status_code, 200, imported.content[:400])
-            if kind == 'pdf':
-                for x in (.2, .6):
-                    marker = self.post(plan['markers_url'], {'page': 2, 'x': x, 'y': .3}).json()['marker']
-                    self.assertEqual(self.post(marker['assign_url'], {'workbook_id': book['id']}).status_code, 200)
-            else:
-                for motor in plan['motors']:
-                    self.assertEqual(self.post(motor['assign_url'], {'workbook_id': book['id']}).status_code, 200)
+            for x in (.2, .6):
+                marker = self.post(plan['markers_url'], {'page': 2, 'x': x, 'y': .3}).json()['marker']
+                self.assertEqual(self.post(marker['assign_url'], {'workbook_id': book['id']}).status_code, 200)
         return self.client.get(plan['detail_url']).json(), self.download(plan['export_project_url'])
 
-    def test_both_formats_are_explicitly_saved_in_one_library_without_duplicates(self):
-        pdf, dxf = self.plan('pdf'), self.plan('dxf')
+    def test_plans_are_explicitly_saved_in_one_library_without_duplicates(self):
+        pdf = self.plan('pdf')
         self.assertEqual(self.client.get(reverse('saved_projects')).json()['plans'], [])
-        for plan in (pdf, dxf):
-            self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-            self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+        self.assertEqual(self.post(pdf['save_project_url']).status_code, 200)
+        self.assertEqual(self.post(pdf['save_project_url']).status_code, 200)
         saved = self.client.get(reverse('saved_projects')).json()['plans']
-        self.assertEqual(len(saved), 2)
-        self.assertEqual({plan['kind'] for plan in saved}, {'pdf', 'dxf'})
+        self.assertEqual(len(saved), 1)
+        self.assertEqual({plan['kind'] for plan in saved}, {'pdf'})
         for plan in saved:
             self.assertEqual(self.client.get(plan['detail_url']).status_code, 200)
             self.assertTrue(self.download(plan['export_url']).startswith(b'PK'))
@@ -184,6 +179,7 @@ class ProjectTests(TestCase):
             self.assertEqual(PdfPlan.objects.get(pk=plan['id']).cloud_workbook_version, f"{project['excelId']}:{updated_at}")
 
             project['date'] = '2026-11-06T21:06:00Z'
+            self.assertEqual(self.post(plan['markers_url'], {'page': 1, 'x': .3, 'y': .4}).status_code, 201)
             with self.captureOnCommitCallbacks(execute=True):
                 self.post(plan['save_project_url'])
             queue.call_args.args[0]()
@@ -776,48 +772,35 @@ class ProjectTests(TestCase):
     def test_copy_button_preserves_configuration_and_creates_an_independent_sheet(self):
         from .xlsx_package import sheet_names
         category = ButtonCategory.objects.get(name='Motores')
-        for kind in ('pdf', 'dxf'):
-            with self.subTest(kind=kind):
-                plan = self.plan(kind)
-                key, workbook_key = ('marker', 'workbook') if kind == 'pdf' else ('motor', 'excel')
-                if kind == 'pdf':
-                    position = {'page': 1, 'x': .25, 'y': .3}
-                    destination = {**position, 'x': .65}
-                else:
-                    first = plan['motors'][0]
-                    position = {'svg_x': first['svg_x'], 'svg_y': first['svg_y']}
-                    destination = position
-                response = self.post(plan['markers_url'], {**position, 'origin':'blank', 'category_id':str(category.pk),
-                    'button_color':'#ac3210', 'show_description':True, 'descriptions':[{'key':'Equipo','value':'Bomba'}]})
-                self.assertEqual(response.status_code,201,response.content)
-                original = response.json()[key]
-                self.assertEqual(self.post(plan['display_url'], {'button_id':original['id'],'button_scale':1.51}).status_code,400)
-                self.assertEqual(self.post(plan['display_url'], {'button_id':original['id'],'button_scale':.25}).status_code,200)
-                response = self.post(plan['markers_url'], {**destination, 'origin':'copy', 'copy_button_id':original['id']})
-                self.assertEqual(response.status_code,201,response.content)
-                clone = response.json()[key]
-                self.assertNotEqual(clone['id'],original['id'])
-                self.assertEqual((clone['button_scale'],clone['button_color'],clone['category_name']),(.25,'#ac3210','Motores'))
-                model = PdfMarker if kind == 'pdf' else Motor
-                copied = model.objects.get(pk=clone['id'])
-                source = model.objects.get(pk=original['id'])
-                self.assertEqual(copied.descriptions,source.descriptions)
-                self.assertTrue(copied.show_description)
-                self.assertNotEqual(clone[workbook_key]['id'],original[workbook_key]['id'])
-                self.assertEqual(sheet_names(copied.source_workbook.content),[source.sheet_name])
-                result = self.post(plan['save_project_url'])
-                self.assertEqual(result.status_code,200,result.content)
-                copied.refresh_from_db()
-                source.refresh_from_db()
-                self.assertNotEqual(copied.sheet_name, source.sheet_name)
-                portable = self.download(plan['export_project_url'])
-                restored = self.client.post(reverse('upload_project'), {'file':SimpleUploadedFile('Copia.planproj',portable)})
-                if kind == 'pdf':
-                    self.assertEqual(restored.status_code, 201, restored.content)
-                    self.assertEqual(restored.json()['plan']['markers'][-1]['button_scale'], .25)
-                else:
-                    self.assertEqual(restored.status_code, 400, restored.content)
-
+        plan = self.plan('pdf')
+        position = {'page': 1, 'x': .25, 'y': .3}
+        destination = {**position, 'x': .65}
+        response = self.post(plan['markers_url'], {**position, 'origin':'blank', 'category_id':str(category.pk),
+            'button_color':'#ac3210', 'show_description':True, 'descriptions':[{'key':'Equipo','value':'Bomba'}]})
+        self.assertEqual(response.status_code,201,response.content)
+        original = response.json()['marker']
+        self.assertEqual(self.post(plan['display_url'], {'button_id':original['id'],'button_scale':1.51}).status_code,400)
+        self.assertEqual(self.post(plan['display_url'], {'button_id':original['id'],'button_scale':.25}).status_code,200)
+        response = self.post(plan['markers_url'], {**destination, 'origin':'copy', 'copy_button_id':original['id']})
+        self.assertEqual(response.status_code,201,response.content)
+        clone = response.json()['marker']
+        self.assertNotEqual(clone['id'],original['id'])
+        self.assertEqual((clone['button_scale'],clone['button_color'],clone['category_name']),(.25,'#ac3210','Motores'))
+        copied = PdfMarker.objects.get(pk=clone['id'])
+        source = PdfMarker.objects.get(pk=original['id'])
+        self.assertEqual(copied.descriptions,source.descriptions)
+        self.assertTrue(copied.show_description)
+        self.assertNotEqual(clone['workbook']['id'],original['workbook']['id'])
+        self.assertEqual(sheet_names(copied.source_workbook.content),[source.sheet_name])
+        result = self.post(plan['save_project_url'])
+        self.assertEqual(result.status_code,200,result.content)
+        copied.refresh_from_db()
+        source.refresh_from_db()
+        self.assertNotEqual(copied.sheet_name, source.sheet_name)
+        portable = self.download(plan['export_project_url'])
+        restored = self.client.post(reverse('upload_project'), {'file':SimpleUploadedFile('Copia.planproj',portable)})
+        self.assertEqual(restored.status_code, 201, restored.content)
+        self.assertEqual(restored.json()['plan']['markers'][-1]['button_scale'], .25)
     def test_pdf_project_round_trip_keeps_pages_positions_listing_and_shared_xlsx_bytes(self):
         original, content = self.bundle('pdf')
         with ZipFile(BytesIO(content)) as archive:
@@ -868,13 +851,21 @@ class ProjectTests(TestCase):
                 book.close()
 
     def test_dxf_project_import_is_rejected_and_original_is_preserved(self):
-        original, content = self.bundle('dxf')
-        response = self.client.post(reverse('upload_project'), {'file': SimpleUploadedFile('cad.planproj', content)})
+        original, content = self.bundle('pdf')
+        output = BytesIO()
+        with ZipFile(BytesIO(content)) as source, ZipFile(output, 'w', ZIP_DEFLATED) as target:
+            for entry in source.infolist():
+                data = source.read(entry.filename)
+                if entry.filename == 'manifest.json':
+                    manifest = json.loads(data)
+                    manifest['kind'] = 'dxf'
+                    data = json.dumps(manifest).encode()
+                target.writestr(entry, data)
+        before = PdfPlan.objects.count()
+        response = self.client.post(reverse('upload_project'), {'file': SimpleUploadedFile('cad.planproj', output.getvalue())})
         self.assertEqual(response.status_code, 400, response.content)
-        self.assertIn('plano PDF', response.json()['error'])
-        self.assertEqual(Plan.objects.count(), 1)
+        self.assertEqual(PdfPlan.objects.count(), before)
         self.assertEqual(self.client.get(original['detail_url']).status_code, 200)
-
     def test_saved_snapshot_contains_bytes_from_save_including_excel_updates(self):
         plan, _ = self.bundle('pdf')
         self.client.force_login(self.admin)
@@ -914,7 +905,7 @@ class ProjectTests(TestCase):
         book.close()
 
     def test_creator_can_assign_listing_save_and_edit_its_cells(self):
-        plan = self.plan('dxf')
+        plan = self.plan('pdf')
         response = self.post(plan['assign_listing_url'], {'create_template': True})
         listing = response.json()['listing']
         self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
@@ -964,20 +955,6 @@ class ProjectTests(TestCase):
         self.assertEqual(rows, [['Conservar']])
         self.assertEqual(self.client.get(url, {'sheet': 'No existe'}).status_code, 400)
         self.assertTrue(self.download(url + '?sheet=Equipos'))
-
-    def test_cad_marker_drag_by_creator_keeps_excel(self):
-        plan, _ = self.bundle('dxf')
-        motor = Motor.objects.get(pk=plan['motors'][0]['id'])
-        url = reverse('move_cad_marker', args=[motor.pk])
-        target = {'svg_x': motor.svg_x + 50, 'svg_y': motor.svg_y + 50}
-        self.assertEqual(self.post(url, target).status_code, 200)
-        self.client.force_login(self.admin)
-        response = self.post(url, target)
-        self.assertEqual(response.status_code, 200, response.content[:400])
-        moved = response.json()['motor']
-        self.assertEqual(moved['excel']['id'], motor.workbook_id)
-        self.assertEqual((moved['svg_x'], moved['svg_y']), (target['svg_x'], target['svg_y']))
-        self.assertEqual(self.post(url, {'svg_x': True, 'svg_y': 0}).status_code, 400)
 
     def test_project_import_rejects_corrupt_versions_unknown_files_paths_and_missing_books_atomically(self):
         _, valid = self.bundle('pdf')

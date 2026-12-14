@@ -1210,7 +1210,7 @@
 
         refreshLive(plan) {
             if (!this.visible || this.busy || this.hasUnsavedChanges || this.activeEdit || this.formulaDirty || this.pieceEdit || this.context === 'piece-import') return;
-            const books = [plan.workbook, plan.listing, ...(plan.markers || plan.motors || []).map(button => button.workbook || button.excel)];
+            const books = [plan.workbook, plan.listing, ...(plan.markers || []).map(button => button.workbook)];
             const book = books.find(item => item?.id === this.metadata?.id);
             if (book && book.revision !== this.metadata.revision) this.reload();
         }

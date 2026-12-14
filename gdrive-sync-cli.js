@@ -188,10 +188,9 @@ async function exchangeAuthCode(rawInput) {
     const merged = Object.assign({}, existing, data);
     fs.writeFileSync(tokenPath, JSON.stringify(merged, null, 2), 'utf8');
 
-    // Actualizar google-drive.js y mobileApp/static/mobileApp/google-drive.js
+    // Actualizar google-drive.js
     const jsFiles = [
         path.join(__dirname, 'google-drive.js'),
-        path.join(__dirname, 'mobileApp', 'static', 'mobileApp', 'google-drive.js')
     ];
     for (const file of jsFiles) {
         if (fs.existsSync(file)) {

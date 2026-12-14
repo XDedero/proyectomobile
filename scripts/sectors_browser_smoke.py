@@ -9,10 +9,8 @@ sys.path.insert(0, str(ROOT))
 def check_browser(url, directory):
     from playwright.sync_api import expect, sync_playwright
     from scripts.browser_smoke import login
-    from scripts.generate_demo import generate
     from scripts.generate_pdf_demo import generate as generate_pdf
 
-    generate(directory)
     generate_pdf(directory)
     errors = []
     with sync_playwright() as playwright:
@@ -47,9 +45,10 @@ def check_browser(url, directory):
             page.screenshot(path=str(ROOT / '.test-artifacts/button-placement.png'))
             bounds = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
             with page.expect_response('**/api/pdf/plans/*/markers/'):
-                page.mouse.click(bounds['x'] + bounds['width'] * .35, bounds['y'] + bounds['height'] * .4)
+                page.mouse.click(bounds['x'] + bounds['width'] * .5, bounds['y'] + bounds['height'] * .5)
             expect(page.locator('.pdf-plan-marker')).to_have_count(1)
-            marker = page.request.get(url.rstrip('/') + pdf['detail_url']).json()['markers'][0]
+            active_detail = page.evaluate('projectWorkspace.active.plan.detail_url')
+            marker = page.request.get(url.rstrip('/') + active_detail).json()['markers'][0]
             assert marker['label'] == 'Bomba unificada' and marker['button_color'] == '#a855f7'
             details = page.request.get(url.rstrip('/') + marker['details_url']).json()
             assert details['show_description'] and details['descriptions'][0]['value'] == 'Sala norte'
@@ -63,10 +62,7 @@ def check_browser(url, directory):
             page.locator('#sectorColor').fill('#ef4444')
             page.locator('#btnStartSectorDrawing').click()
             expect(page.locator('.sector-editor-dock')).to_be_visible()
-            page.locator('.sector-editor-dock summary').click()
-            for selector, value in [('#sectorX', '35'), ('#sectorY', '40'), ('#sectorWidth', '40'), ('#sectorHeight', '45'), ('#sectorRotation', '20')]:
-                page.locator(selector).fill(value)
-            # Drag the rotation handle and a resize corner; numeric controls follow.
+            # Drag the rotation handle and a resize corner directly on the canvas.
             for selector, dx, dy in [('[data-sector-handle="rotate"]', 18, 4), ('[data-sector-handle="se"]', 12, 8)]:
                 box = page.locator(selector).bounding_box()
                 page.mouse.move(box['x'] + box['width']/2, box['y'] + box['height']/2)
@@ -107,6 +103,8 @@ def check_browser(url, directory):
             sectors = response.value.json()['sectors']
             brush = next(row for row in sectors if row['shape'] == 'brush')
             assert len(brush['strokes']) == 1 and len(brush['strokes'][0]) > 1
+            page.locator('#fullscreenSavePlan').click()
+            page.wait_for_function('!projectWorkspace.active.plan._projectDirty')
             page.locator('#btnExitPlanFullscreen').click()
             print('PASS: free painting, disconnected strokes, undo and brush persistence', flush=True)
 
@@ -130,36 +128,31 @@ def check_browser(url, directory):
             reader_context.close()
             print('PASS: sectors and member lists on mobile; readers cannot edit', flush=True)
 
-            # DXF shares the modal, persistence and transformation controls.
-            page.locator('#btnPdfBack').click()
-            page.locator('#btnGoToImportSection').click()
-            with page.expect_response('**/api/plans/import/'):
-                page.locator('#autocadFileInput').set_input_files(directory / 'motores_demo.dxf')
-            expect(page.locator('.motor-target')).to_have_count(3)
-            page.locator('#btnCadCreateSector').click()
-            page.locator('#sectorName').fill('Sector DXF')
+            # Circle sector rename and removal preserve all markers.
+            page.locator('#btnPdfCreateSector').click()
+            page.locator('#sectorName').fill('Sector circulo')
             page.locator('#sectorShape').select_option('circle')
             page.locator('#btnStartSectorDrawing').click()
             with page.expect_response('**/sectors/') as response:
                 page.locator('#btnSectorSave').click()
             assert response.value.status == 200
-            expect(page.locator('#dxfViewport [data-sector-id]')).to_have_count(1)
-            page.locator('#btnCadSectors').click()
-            page.locator('#planSectorRows button').click()
+            expect(page.locator('#pdfViewport [data-sector-id]')).to_have_count(3)
+            page.locator('#btnPdfSectors').click()
+            page.locator('#planSectorRows button').filter(has_text='Sector circulo').click()
             page.get_by_role('button', name='Editar sector', exact=True).click()
             page.locator('#sectorName').fill('Sector renombrado')
             page.locator('#btnStartSectorDrawing').click()
             with page.expect_response('**/sectors/'):
                 page.locator('#btnSectorSave').click()
-            page.locator('#btnCadSectors').click()
+            page.locator('#btnPdfSectors').click()
             expect(page.locator('#planSectorRows')).to_contain_text('Sector renombrado')
-            page.locator('#planSectorRows button').click()
+            page.locator('#planSectorRows button').filter(has_text='Sector renombrado').click()
             page.once('dialog', lambda dialog: dialog.accept())
             page.get_by_role('button', name='Eliminar sector', exact=True).click()
-            expect(page.locator('#planSectorRows')).to_contain_text('no tiene sectores')
-            expect(page.locator('.motor-target')).to_have_count(3)
+            expect(page.locator('#planSectorRows')).not_to_contain_text('Sector renombrado')
+            expect(page.locator('.pdf-plan-marker')).to_have_count(1)
             assert not errors, errors
-            print('PASS: DXF regions, rename and removal preserve all buttons; no JavaScript errors', flush=True)
+            print('PASS: PDF regions, rename and removal preserve all buttons; no JavaScript errors', flush=True)
         finally:
             browser.close()
 

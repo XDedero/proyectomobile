@@ -15,11 +15,10 @@ from .project_views import get_plan
 @api_permissions(allow_add=True)
 def edit_plan_draft(request, kind, plan_id):
     from .plan_drafts import working_copy
-    from .views import plan_data
     original = get_plan(kind, plan_id)
     parent = original.draft_of if original.draft_of_id else original
     if parent.auto_save:
-        return JsonResponse({'plan': pdf_data(parent) if kind == 'pdf' else plan_data(parent, detail=True)})
+        return JsonResponse({'plan': pdf_data(parent)})
     if json_body(request).get('discard') is True:
         parent.drafts.filter(draft_user=request.user).delete()
         original = parent
@@ -27,7 +26,7 @@ def edit_plan_draft(request, kind, plan_id):
         plan = working_copy(original, request.user)
     except PermissionError as exc:
         return error_response(exc, 403)
-    return JsonResponse({'plan': pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True)})
+    return JsonResponse({'plan': pdf_data(plan)})
 
 
 @require_http_methods(['GET', 'POST'])

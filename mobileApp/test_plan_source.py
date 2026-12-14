@@ -9,9 +9,9 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
-from .models import PdfPlan, Plan, SavedProject
+from .models import PdfPlan, SavedProject
 from .test_pdf import pdf_upload
-from .tests import dxf_file, plan_fixture
+from .tests import plan_fixture
 
 
 class PlanSourceTests(TestCase):
@@ -30,17 +30,16 @@ class PlanSourceTests(TestCase):
         self.other = Client()
         self.other.force_login(self.reader)
 
-    def plan(self, kind='pdf', saved=True):
-        upload = pdf_upload() if kind == 'pdf' else dxf_file()
+    def plan(self, saved=True):
+        upload = pdf_upload()
         original = upload.read()
         upload.seek(0)
-        response = plan_fixture(self.client, kind, upload)
-        self.assertEqual(response.status_code, 201 if kind == 'pdf' else 200)
+        response = plan_fixture(self.client, 'pdf', upload)
+        self.assertEqual(response.status_code, 201)
         data = response.json()
         if saved:
             self.assertEqual(self.client.post(data['save_project_url']).status_code, 200)
-        model = PdfPlan if kind == 'pdf' else Plan
-        Path(model.objects.get(pk=data['id']).source.path).unlink()
+        Path(PdfPlan.objects.get(pk=data['id']).source.path).unlink()
         return data, original
 
     def binary(self, response):
@@ -65,14 +64,12 @@ class PlanSourceTests(TestCase):
         self.assertEqual(Client().get(plan['source_url']).status_code, 401)
         self.assertEqual(self.other.get(plan['detail_url']).status_code, 200)
 
-    def test_export_and_resave_use_the_saved_original_for_both_formats(self):
-        for kind in ('pdf', 'dxf'):
-            with self.subTest(kind=kind):
-                plan, original = self.plan(kind)
-                content = self.binary(self.other.get(plan['export_project_url']))
-                with ZipFile(BytesIO(content)) as archive:
-                    self.assertEqual(archive.read(f'plan/source.{kind}'), original)
-                self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
+    def test_export_and_resave_use_the_saved_original(self):
+        plan, original = self.plan()
+        content = self.binary(self.other.get(plan['export_project_url']))
+        with ZipFile(BytesIO(content)) as archive:
+            self.assertEqual(archive.read('plan/source.pdf'), original)
+        self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
 
     def test_deleted_plan_cannot_be_recovered_through_the_backup(self):
         plan, original = self.plan()

@@ -143,8 +143,16 @@ class GoogleDriveStorage(Storage):
             pass
 
     def exists(self, name):
+        # References are immutable Drive IDs: a cached copy proves existence
+        # without launching a Node subprocess for every read.
+        identifier = self.identifier(name)
         try:
-            self.command('--stat', '--id', self.identifier(name))
+            if self._cache_path(name).stat().st_size > 0:
+                return True
+        except OSError:
+            pass
+        try:
+            self.command('--stat', '--id', identifier)
             return True
         except FileNotFoundError:
             return False

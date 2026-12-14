@@ -18,8 +18,8 @@ from .device_push import push_worker_wakeup, reset_push
 from .maintenance_alerts import touch_inboxes
 from .maintenance_reports import button_users, confirm_button_maintenance, published_button
 from .maintenance_storage import EvidenceDrive, EvidenceUnavailable, prepared_images
-from .models import (DefectRepair, LatestMaintenance, MaintenanceNotification, Motor, PdfMarker,
-                     PdfPlan, Plan, RepairEvidence, ResolvedDefect)
+from .models import (DefectRepair, LatestMaintenance, MaintenanceNotification, PdfMarker,
+                     PdfPlan, RepairEvidence, ResolvedDefect)
 from .pwa import asset_version
 from .repair_evidence import release_evidence, stage_evidence
 from .tenant_runtime import workspace
@@ -114,18 +114,17 @@ def submit_repair(request, repair_id):
 
 def detach_defect(task, *, resolved):
     # A working copy or another local version of the drawing may still be open.
-    for model in (Motor, PdfMarker):
-        buttons = model.objects.select_for_update().filter(maintenance_key=task.maintenance_key).order_by('pk')
-        for button in buttons.only('maintenance_defects'):
-            rows = []
-            for row in button.maintenance_defects:
-                if row.get('repair_id') != str(task.pk):
-                    rows.append(row)
-                elif not resolved:
-                    rows.append({key: value for key, value in row.items() if key != 'repair_id'})
-            if rows != button.maintenance_defects:
-                button.maintenance_defects = rows
-                button.save(update_fields=['maintenance_defects'])
+    buttons = PdfMarker.objects.select_for_update().filter(maintenance_key=task.maintenance_key).order_by('pk')
+    for button in buttons.only('maintenance_defects'):
+        rows = []
+        for row in button.maintenance_defects:
+            if row.get('repair_id') != str(task.pk):
+                rows.append(row)
+            elif not resolved:
+                rows.append({key: value for key, value in row.items() if key != 'repair_id'})
+        if rows != button.maintenance_defects:
+            button.maintenance_defects = rows
+            button.save(update_fields=['maintenance_defects'])
     if resolved:
         ResolvedDefect.objects.get_or_create(pk=task.pk)
 
@@ -226,9 +225,7 @@ def repair_history(request):
     admin = is_administrator(request.user)
     tasks = DefectRepair.objects.filter(status=DefectRepair.Status.DONE)
     if not admin:
-        accessible = Q(assignee=request.user)
-        for model in (Plan, PdfPlan):
-            accessible |= Q(plan_key__in=visible_plans(request.user, model.objects.all()).values('cloud_key'))
+        accessible = Q(assignee=request.user) | Q(plan_key__in=visible_plans(request.user, PdfPlan.objects.all()).values('cloud_key'))
         tasks = tasks.filter(accessible)
     company = workspace.get()
     return render(request, 'mobileApp/repair_history.html', {

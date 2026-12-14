@@ -16,7 +16,7 @@ from django.db import transaction
 from pypdf import PdfReader
 
 from .authorization import plan_owner_username
-from .models import ButtonCategory, PdfMarker, PdfPlan, Plan, WorkbookDocument, PlanWorkbookSheet, SavedProject
+from .models import ButtonCategory, PdfMarker, PdfPlan, WorkbookDocument, PlanWorkbookSheet, SavedProject
 
 MAX_PLAN_BUTTONS = 5_000
 
@@ -25,19 +25,21 @@ MAX_PROJECT_UNPACKED = 250 * 1024 * 1024
 
 
 def plan_model(kind):
-    if kind not in ('pdf', 'dxf'):
-        raise ValidationError('El formato del plano debe ser PDF o DXF.')
-    return PdfPlan if kind == 'pdf' else Plan
+    if kind != 'pdf':
+        raise ValidationError('Solo se admiten planos PDF.')
+    return PdfPlan
 
 
 def open_plan_source(kind, plan):
     """Use the saved original when a deployment has lost the media file."""
+    if kind != 'pdf':
+        raise ValidationError('Solo se admiten planos PDF.')
     if plan.source:
         try:
             return plan.source.open('rb')
         except FileNotFoundError:
             pass
-    record = SavedProject.objects.filter(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan.draft_of_id or plan.pk}).only('content').first()
+    record = SavedProject.objects.filter(pdf_plan_id=plan.draft_of_id or plan.pk).only('content').first()
     try:
         saved = record.content if record else b''
     except OSError:
@@ -48,10 +50,10 @@ def open_plan_source(kind, plan):
                 if archive.getinfo('manifest.json').file_size > 8 * 1024 * 1024:
                     raise ValueError('Manifest too large')
                 manifest = json.loads(archive.read('manifest.json'))
-                path = f'plan/source.{kind}'
+                path = 'plan/source.pdf'
                 if (not isinstance(manifest, dict) or manifest.get('format') != 'motor-plan-project'
                         or type(manifest.get('version')) is not int or manifest['version'] not in (1, 2, 3)
-                        or manifest.get('kind') != kind or manifest.get('source') != path):
+                        or manifest.get('kind') != 'pdf' or manifest.get('source') != path):
                     raise ValueError('Invalid source reference')
                 info = archive.getinfo(path)
                 if not 0 < info.file_size <= settings.PLAN_UPLOAD_MAX_BYTES:
@@ -59,7 +61,7 @@ def open_plan_source(kind, plan):
                 # Read only the known member; never extract archive paths.
                 with archive.open(info) as member:
                     source = member.read(settings.PLAN_UPLOAD_MAX_BYTES + 1)
-                if len(source) != info.file_size or (kind == 'pdf' and not source.startswith(b'%PDF-')):
+                if len(source) != info.file_size or not source.startswith(b'%PDF-'):
                     raise ValueError('Invalid original')
                 return BytesIO(source)
         except (BadZipFile, KeyError, ValueError, TypeError, OSError, RuntimeError, NotImplementedError, EOFError, ZlibError):
@@ -67,38 +69,46 @@ def open_plan_source(kind, plan):
     raise ValidationError('El archivo original del plano no está disponible y no hay una copia válida en el proyecto guardado. Vuelva a importar el plano.', code='plan_source_missing')
 
 
-def export_project(kind, plan, *, source=None, include_source=True):
+def build_project_manifest(plan, *, document=None):
     from .display_settings import clean_display
     from .button_descriptions import TemplateReader, snapshot_details
     from .maintenance import export_schedule
-    from .plan_workbook import ensure_workbook
-    from .xlsx_package import sheet_names
-    document = ensure_workbook(plan)
+    from .plan_workbook import _cached_sheet_names, ensure_workbook
+
+    if document is None:
+        document = ensure_workbook(plan)
     indexed = {row.name: row for row in document.plan_sheets.all()}
-    rows = [indexed[name] for name in sheet_names(document.content) if name in indexed]
-    with TemplateReader(document) as reader:
-        if kind == 'pdf':
-            markers = [{'page': item.page, 'x': item.x, 'y': item.y, 'label': item.label,
-                    'has_area': getattr(item, 'has_area', False),
-                    'area_radius_x': getattr(item, 'area_radius_x', None),
-                    'area_radius_y': getattr(item, 'area_radius_y', None),
-                    'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
-                    'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
-                    **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
-                    **category_data(item), **snapshot_details(item, reader), **export_schedule(item)}
-                       for item in plan.markers.select_related('category')]
-        else:
-            markers = [{'entity_key': item.entity_key, 'name': item.name, 'x': item.x, 'y': item.y, 'z': item.z,
-                    'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
-                    **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
-                    **category_data(item), **snapshot_details(item, reader), **export_schedule(item)}
-                       for item in plan.motors.select_related('category')]
+    rows = [indexed[name] for name in _cached_sheet_names(document) if name in indexed]
+    marker_rows = list(plan.markers.select_related('category').order_by('pk'))
+    if any(item.show_description or item.descriptions is not None for item in marker_rows):
+        with TemplateReader(document) as reader:
+            markers = [{
+                'page': item.page, 'x': item.x, 'y': item.y, 'label': item.label,
+                'has_area': getattr(item, 'has_area', False),
+                'area_radius_x': getattr(item, 'area_radius_x', None),
+                'area_radius_y': getattr(item, 'area_radius_y', None),
+                'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
+                'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+                **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
+                **category_data(item), **snapshot_details(item, reader), **export_schedule(item),
+            } for item in marker_rows]
+    else:
+        markers = [{
+            'page': item.page, 'x': item.x, 'y': item.y, 'label': item.label,
+            'has_area': getattr(item, 'has_area', False),
+            'area_radius_x': getattr(item, 'area_radius_x', None),
+            'area_radius_y': getattr(item, 'area_radius_y', None),
+            'area_color': getattr(item, 'area_color', 'rgba(59, 130, 246, 0.25)'),
+            'workbook': 'w1' if item.sheet_name else None, 'sheet': item.sheet_name,
+            **({'sector_id': item.sector_id} if item.sector_id is not None else {}),
+            **category_data(item), **snapshot_details(item, None), **export_schedule(item),
+        } for item in marker_rows]
     manifest = {
-        'format': 'motor-plan-project', 'version': 3, 'kind': kind, 'name': plan.name,
+        'format': 'motor-plan-project', 'version': 3, 'kind': 'pdf', 'name': plan.name,
         'display_settings': clean_display(plan.display_settings),
         'sectors': plan.sectors,
         'owner_username': plan_owner_username(plan),
-        'source': f'plan/source.{kind}', 'markers': markers, 'workbook': 'w1',
+        'source': 'plan/source.pdf', 'markers': markers, 'workbook': 'w1',
         'workbook_mode': document.plan_mode,
         'listing': 'w1' if any(row.is_listing for row in rows) else None,
         'listing_name': document.name,
@@ -106,16 +116,23 @@ def export_project(kind, plan, *, source=None, include_source=True):
                     'listing_order': row.listing_order, 'origin_uuid': str(row.origin_uuid) if row.origin_uuid else None} for row in rows],
         'workbooks': [{'key': 'w1', 'name': document.name, 'path': 'workbooks/w1.xlsx', 'origin_uuid': None}],
     }
+    return manifest, document, marker_rows
+
+
+def export_project(kind, plan, *, source=None, include_source=True):
+    if kind != 'pdf':
+        raise ValidationError('Solo se admiten planos PDF.')
+    manifest, document, marker_rows = build_project_manifest(plan)
     manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode('utf-8')
     content = bytes(document.content)
     if include_source:
         if source is None:
-            with open_plan_source(kind, plan) as stream:
+            with open_plan_source('pdf', plan) as stream:
                 source = stream.read()
         unpacked_size = len(source) + len(content) + len(manifest_bytes)
     else:
         unpacked_size = len(content) + len(manifest_bytes)
-    if len(markers) > MAX_PLAN_BUTTONS or len(manifest_bytes) > 8 * 1024 * 1024 or unpacked_size > MAX_PROJECT_UNPACKED:
+    if len(marker_rows) > MAX_PLAN_BUTTONS or len(manifest_bytes) > 8 * 1024 * 1024 or unpacked_size > MAX_PROJECT_UNPACKED:
         raise ValidationError('El proyecto supera el tamaño transportable permitido.')
     output = BytesIO()
     with ZipFile(output, 'w', compression=ZIP_DEFLATED) as archive:

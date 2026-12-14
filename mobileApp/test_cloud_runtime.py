@@ -96,6 +96,13 @@ class CloudConfigurationTests(SimpleTestCase):
 
 
 class DriveStorageTests(SimpleTestCase):
+    def setUp(self):
+        directory = TemporaryDirectory(prefix='drive-storage-')
+        self.addCleanup(directory.cleanup)
+        setting = override_settings(MEDIA_ROOT=directory.name)
+        setting.enable()
+        self.addCleanup(setting.disable)
+
     def test_upload_and_download_keep_bytes_while_storing_only_a_drive_reference(self):
         storage = GoogleDriveStorage()
         content = b'%PDF-private-original\x00\xff'

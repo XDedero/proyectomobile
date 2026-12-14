@@ -65,8 +65,8 @@
         if(!owner) return;
         const paths=new Set(), obsolete=[];
         function include(plan) {
-            for(const url of [plan.detail_url,plan.source_url,plan.svg_url,plan.sectors_url,plan.version_url,
-                ...[plan.workbook,...(plan.markers||plan.motors||[]).map(row=>row.workbook||row.excel)]
+            for(const url of [plan.detail_url,plan.source_url,plan.sectors_url,plan.version_url,
+                ...[plan.workbook,...(plan.markers||[]).map(row=>row.workbook)]
                     .filter(Boolean).flatMap(book=>[book.metadata_url,book.cells_url,book.download_url])]) {
                 if(url) paths.add(new URL(url,location.href).pathname);
             }
@@ -79,7 +79,7 @@
         const reads=(await all('readinfo')).filter(row=>row.key.startsWith(owner+'|'));
         for(const row of reads) {
             const path=new URL(row.key.slice(String(owner).length+1)).pathname;
-            if(!/^\/api\/(?:pdf\/)?plans\/\d+\/$/.test(path)) continue;
+            if(!/^\/api\/pdf\/plans\/\d+\/$/.test(path)) continue;
             const cached=await get('reads',row.key);
             const data=cached?await Promise.resolve().then(()=>JSON.parse(new TextDecoder().decode(cached.body))).catch(()=>null):null;
             if(data?.is_draft) include(data);
@@ -107,7 +107,7 @@
         else get('meta','session').then(row=>{account=row?.user||null;emit();}).catch(()=>{});
     });
     const key=url=>`${account.id}|${new URL(url,location.href).href}`;
-    const eligible=path=>/^\/api\/(?:plans\/(?:\d+\/(?:drawing\.svg)?)?|pdf\/plans\/(?:\d+\/(?:source\.pdf)?)?|pdf\/workbooks\/(?:\d+\/(?:metadata\/|cells\/|download\/))?|projects\/|projects\/(?:pdf|dxf)\/\d+\/(?:sectors\/|version\/)|buttons\/(?:pdf|dxf)\/-?\d+\/details\/)$/u.test(path);
+    const eligible=path=>/^\/api\/(?:pdf\/plans\/(?:\d+\/(?:source\.pdf)?)?|pdf\/workbooks\/(?:\d+\/(?:metadata\/|cells\/|download\/))?|projects\/|projects\/pdf\/\d+\/(?:sectors\/|version\/)|buttons\/pdf\/-?\d+\/details\/)$/u.test(path);
     const proxyUnavailable=response=>[500,502,503,504].includes(response.status)&&!response.headers.has('X-Reloncavi-User');
     const pending=async()=>account?(await all('outbox')).filter(row=>row.user===account.id):[];
     const isProject=row=>row.kind==='project'||row.kind==='project-save';
@@ -345,15 +345,15 @@
         const saved=await downloadedFile(owner,url);
         const row=saved||await get('reads',owner+'|'+url.href);
         if(!row && account?.id===owner) {
-            const detailMatch=/^\/api\/buttons\/(pdf|dxf)\/(-?\d+)\/details\/$/.exec(url.pathname);
+            const detailMatch=/^\/api\/buttons\/pdf\/(-?\d+)\/details\/$/.exec(url.pathname);
             const activePlan=window.projectWorkspace?.active?.plan;
-            if(detailMatch && activePlan?.kind===detailMatch[1]) {
-                const buttonId=Number(detailMatch[2]);
-                const btn=(activePlan.markers||activePlan.motors||[]).find(item=>item.id===buttonId);
+            if(detailMatch && activePlan?.kind==='pdf') {
+                const buttonId=Number(detailMatch[1]);
+                const btn=(activePlan.markers||[]).find(item=>item.id===buttonId);
                 if(btn) {
                     const editableOffline=buttonId<0 || activePlan.auto_save===true;
                     return offlineResponse({
-                        name:btn.label||btn.name||'', color:btn.button_color||'',
+                        name:btn.label||'', color:btn.button_color||'',
                         can_edit:editableOffline && Boolean(btn.can_edit),
                         show_description:Boolean(btn.show_description),
                         maintenance:btn.maintenance||null, maintenance_required:Boolean(btn.maintenance_required),
@@ -368,7 +368,7 @@
         let response=new Response(row.body,{headers:{
             'Content-Type':row.type||row.body.type,'X-Reloncavi-Offline':'1',
         }});
-        const planDetail=/^\/api\/(?:pdf\/)?plans\/\d+\/$/.test(url.pathname);
+        const planDetail=/^\/api\/pdf\/plans\/\d+\/$/.test(url.pathname);
         const workbookMetadata=/^\/api\/pdf\/workbooks\/\d+\/metadata\/$/.test(url.pathname);
         if(planDetail || workbookMetadata) {
             const data=await response.clone().json();
@@ -386,7 +386,7 @@
                 const activePlan=window.projectWorkspace?.active?.plan;
                 const allowLiveBook=Boolean(activePlan?.auto_save===true && (
                     activePlan.workbook?.id===data.id || activePlan.listing?.id===data.id ||
-                    (activePlan.markers||activePlan.motors||[]).some(button=>(button.workbook||button.excel)?.id===data.id)
+                    (activePlan.markers||[]).some(button=>button.workbook?.id===data.id)
                 ));
                 response=offlineResponse(allowLiveBook ? data : {...data,can_edit:false,can_export:data.can_export===true});
             }
@@ -438,8 +438,7 @@
                 continue;
             }
             if(!data.detail_url) continue;
-            const listKey=data.kind==='pdf'?'markers':'motors';
-            const buttons=data[listKey];
+            const buttons=data.markers;
             if(!Array.isArray(buttons)) continue;
             if(row.url===data.update_url && typeof body.name==='string') {
                 data.name=body.name.trim()||data.name;
@@ -451,16 +450,16 @@
                     buttons.push(buildSyntheticButton(data,row.tempButtonId,body));
                 }
             } else {
-                const detailMatch=/^\/api\/buttons\/(pdf|dxf)\/(-?\d+)\/details\/$/.exec(row.url);
+                const detailMatch=/^\/api\/buttons\/pdf\/(-?\d+)\/details\/$/.exec(row.url);
                 if(detailMatch) {
-                    const targetId=Number(detailMatch[2]);
+                    const targetId=Number(detailMatch[1]);
                     const idx=buttons.findIndex(item=>item.id===targetId);
-                    if(idx>=0) buttons[idx]=applyButtonDetails(buttons[idx],body,data.kind==='pdf');
+                    if(idx>=0) buttons[idx]=applyButtonDetails(buttons[idx],body);
                 } else {
-                    const marker=buttons.find(m=>m.update_url===row.url||m.move_url===row.url||m.delete_url===row.url);
+                    const marker=buttons.find(m=>m.update_url===row.url||m.delete_url===row.url);
                     if(marker) {
-                        if(row.url===marker.delete_url) data[listKey]=buttons.filter(m=>m.id!==marker.id);
-                        else Object.assign(marker,shiftButtonFields(marker,body));
+                        if(row.url===marker.delete_url) data.markers=buttons.filter(m=>m.id!==marker.id);
+                        else Object.assign(marker,body);
                     }
                 }
             }
@@ -468,9 +467,9 @@
         return offlineResponse(data);
     }
     function clearSectorAssignments(data,id) {
-        for(const button of data.markers||data.motors||[]) if(button.sector_id===id) button.sector_id='';
+        for(const button of data.markers||[]) if(button.sector_id===id) button.sector_id='';
     }
-    const livePaths = /^\/api\/(?:projects\/(?:pdf|dxf)\/\d+\/(?:sectors|display|listing|workbook)|buttons\/(?:pdf|dxf)\/-?\d+\/details|(?:pdf\/)?plans\/\d+\/(?:update|markers)|motors\/-?\d+\/(?:position|delete|excel)|pdf\/markers\/-?\d+(?:\/(?:delete|workbook))?|pdf\/workbooks\/\d+\/save)\/$/;
+    const livePaths = /^\/api\/(?:projects\/pdf\/\d+\/(?:sectors|display|listing|workbook)|buttons\/pdf\/-?\d+\/details|pdf\/plans\/\d+\/(?:update|markers)|pdf\/markers\/-?\d+(?:\/(?:delete|workbook))?|pdf\/workbooks\/\d+\/save)\/$/;
     let liveSending = 0;
     let localWrites = Promise.resolve();
     function withOutboxLock(task) {
@@ -507,22 +506,9 @@
         return {};
     }
 
-    function shiftButtonFields(button, body) {
-        const shifted={...button, ...body};
-        if(Array.isArray(button.svg_bounds) && Number.isFinite(body.svg_x) && Number.isFinite(body.svg_y)) {
-            shifted.svg_bounds=[...button.svg_bounds];
-            shifted.svg_bounds[0]+=body.svg_x-button.svg_x;
-            shifted.svg_bounds[1]+=body.svg_y-button.svg_y;
-        }
-        return shifted;
-    }
-
-    function applyButtonDetails(button, body, pdf) {
+    function applyButtonDetails(button, body) {
         const updated={...button};
-        if('name' in body) {
-            if(pdf) updated.label=String(body.name||'').trim();
-            else updated.name=String(body.name||'').trim();
-        }
+        if('name' in body) updated.label=String(body.name||'').trim();
         if('color' in body) updated.button_color=body.color||'';
         if('show_description' in body) updated.show_description=Boolean(body.show_description);
         if('descriptions' in body) updated.descriptions=body.descriptions;
@@ -534,7 +520,6 @@
     }
 
     function buildSyntheticButton(plan, tempId, body) {
-        const pdf=plan.kind==='pdf';
         const categories=plan.button_categories||[];
         const category=categories.find(item=>String(item.id)===String(body.category_id));
         const base={
@@ -545,22 +530,13 @@
             maintenance_defects:[], has_area:false, area_shape:'ellipse',
             area_radius_x:null, area_radius_y:null, area_color:'rgba(59, 130, 246, 0.25)',
             can_edit:Boolean(plan.permissions?.can_change_plan),
-            details_url:`/api/buttons/${plan.kind}/${tempId}/details/`,
+            details_url:`/api/buttons/pdf/${tempId}/details/`,
         };
-        if(pdf) {
-            return {
-                ...base, page:Number(body.page)||1, x:body.x??0.5, y:body.y??0.5,
-                label:body.label||body.name||'', workbook:null,
-                update_url:`/api/pdf/markers/${tempId}/`, delete_url:`/api/pdf/markers/${tempId}/delete/`,
-                assign_url:`/api/pdf/markers/${tempId}/workbook/`,
-            };
-        }
-        const sx=body.svg_x??0, sy=body.svg_y??0;
         return {
-            ...base, name:body.name||body.label||'', x:sx, y:sy, z:0, svg_x:sx, svg_y:sy,
-            svg_bounds:[sx,sy,0,0], excel:null,
-            move_url:`/api/motors/${tempId}/position/`, delete_url:`/api/motors/${tempId}/delete/`,
-            assign_url:`/api/motors/${tempId}/excel/`,
+            ...base, page:Number(body.page)||1, x:body.x??0.5, y:body.y??0.5,
+            label:body.label||body.name||'', workbook:null,
+            update_url:`/api/pdf/markers/${tempId}/`, delete_url:`/api/pdf/markers/${tempId}/delete/`,
+            assign_url:`/api/pdf/markers/${tempId}/workbook/`,
         };
     }
 
@@ -598,7 +574,7 @@
             row.bodyData = body;
             await put('outbox', row);
             const created = buildSyntheticButton(plan, tempId, body);
-            return new Response(JSON.stringify(plan.kind === 'pdf' ? {marker:created} : {motor:created}),
+            return new Response(JSON.stringify({marker:created}),
                 {status:201, headers:{'Content-Type':'application/json','X-Reloncavi-Offline':'1'}});
         }
         const marker = plan.markers?.find(m => m.update_url === row.url || m.delete_url === row.url);
@@ -609,12 +585,12 @@
                 ? {button_scale:body.button_scale, offline_pending:true}
                 : {display_settings:body.display_settings||plan.display_settings, offline_pending:true});
         }
-        const buttons = plan.markers || plan.motors || [];
+        const buttons = plan.markers || [];
         const detailMatch = buttons.find(b => b.details_url === row.url);
         if (detailMatch) {
-            const updated = applyButtonDetails(detailMatch, body, plan.kind === 'pdf');
+            const updated = applyButtonDetails(detailMatch, body);
             return offlineResponse({
-                name:updated.label ?? updated.name ?? '',
+                name:updated.label ?? '',
                 color:updated.button_color ?? '',
                 show_description:Boolean(updated.show_description),
                 descriptions:updated.descriptions || [],
@@ -624,11 +600,6 @@
                 defect_recipient_options:[], locked_repairs:[],
                 can_edit:true, button:updated, offline_pending:true,
             });
-        }
-        const motor = plan.motors?.find(m => m.move_url === row.url || m.delete_url === row.url);
-        if (motor) {
-            if (row.url === motor.delete_url) return offlineResponse({deleted:true});
-            return offlineResponse({motor:shiftButtonFields(motor, body)});
         }
         const editor = window.workbookEditor;
         if (editor?.visible && row.url === editor.metadata?.save_url && !body.operations) {
@@ -960,8 +931,8 @@
                     const response = await sendLive(currentRow,data.csrf_token);
                     if (response.ok) {
                         const result = currentRow.tempButtonId ? await response.json().catch(()=>null) : null;
-                        if (currentRow.tempButtonId && (result?.marker || result?.motor)) {
-                            await resolvePendingLiveButton(currentRow.planKey, currentRow.tempButtonId, result.marker || result.motor);
+                        if (currentRow.tempButtonId && result?.marker) {
+                            await resolvePendingLiveButton(currentRow.planKey, currentRow.tempButtonId, result.marker);
                         }
                         await remove('outbox',currentRow.key);
                         window.dispatchEvent(new CustomEvent('live-plan-synced',{detail:currentRow.projectDetail}));
@@ -1043,7 +1014,7 @@
                 }
                 const result=await response.json();
                 if(isProject(row)) {
-                    if(!result.plan_id||!['pdf','dxf'].includes(result.kind)) throw new Error('No se pudo confirmar el plano en el servidor. El borrador se conserva.');
+                    if(!result.plan_id||result.kind!=='pdf') throw new Error('No se pudo confirmar el plano en el servidor. El borrador se conserva.');
                     const latest=await get('outbox',row.key);
                     if(!latest||(latest.seq||0)===(row.seq||0)) await remove('outbox',row.key);
                     window.dispatchEvent(new CustomEvent('offline-project-synced',{detail:{row,result,recovered}}));
@@ -1120,8 +1091,11 @@
     async function cachedSource(owner,plan) {
         const copy=await get('downloads',copyKey(owner,plan));
         if(!copy || copy.user!==owner) return null;
-        // A new workbook revision need not invalidate the immutable PDF bytes.
-        const samePdf=plan.kind==='pdf'&&plan.source_revision&&copy.source_revision===plan.source_revision;
+        // A new workbook or marker revision need not invalidate the immutable PDF bytes.
+        const sourceUrl=plan.source_url||'';
+        const sameSourcePath=Boolean(copy.source_url && sourceUrl &&
+            new URL(copy.source_url,location.href).pathname===new URL(sourceUrl,location.href).pathname);
+        const samePdf=sameSourcePath && (!plan.source_revision || !copy.source_revision || copy.source_revision===plan.source_revision);
         if(copy.revision!==copyRevision(plan)&&!samePdf) return null;
         const file=await get('downloadFiles',copy.key+'|'+new URL(copy.source_url,location.href).href);
         return account?.id===owner ? file?.body : null;
@@ -1132,7 +1106,7 @@
         const owner=appState.user?.id;
         await ready;
         if(!owner||owner!==account?.id) return null;
-        const source=plan.source_url||plan.svg_url;
+        const source=plan.source_url;
         const cached=await cachedSource(owner,plan);
         if(cached) return cached;
         if(!navigator.onLine||disconnected||account?.id!==owner) return null;
@@ -1168,34 +1142,45 @@
             urls.push(absolute);files.push({url:absolute,body});
         }
         const json=data=>new Blob([JSON.stringify(data)],{type:'application/json'});
-        const source=detail.source_url||detail.svg_url;
+        const source=detail.source_url;
         append(detail.detail_url,json(detail));
         append(detail.sectors_url,json({sectors:detail.sectors||[]}));
         append(source,sourceBody||await cachedSource(owner,detail)||await fileBody(await checkedDownload(source,owner)));
         const book=detail.workbook;
         let workbookUrl;
+        let workbookRevision;
         if(book?.download_url&&detail.permissions?.can_export===true) {
-            const response=await checkedDownload(book.download_url,owner,{optionalExport:true}).catch(()=>null);
-            if(response?.headers.get('X-Reloncavi-Workbook-Revision')===String(book.revision)) {
-                const body=await fileBody(response).catch(()=>null);
-                if(body) {
-                    append(book.download_url,body);
-                    workbookUrl=book.download_url;
-                }
-            } else await response?.body?.cancel().catch(()=>{});
+            const existingCopy=await get('downloads',copyKey(owner,detail));
+            const existingWorkbookUrl=existingCopy?.user===owner && existingCopy.workbook_url===book.download_url &&
+                existingCopy.workbook_revision!=null && existingCopy.workbook_revision===book.revision
+                ? existingCopy.workbook_url : null;
+            const existingFile=existingWorkbookUrl ? await get('downloadFiles',existingCopy.key+'|'+new URL(existingWorkbookUrl,location.href).href) : null;
+            if(existingFile?.body) {
+                append(book.download_url,existingFile.body);
+                workbookUrl=book.download_url;
+                workbookRevision=book.revision;
+            } else {
+                const response=await checkedDownload(book.download_url,owner,{optionalExport:true}).catch(()=>null);
+                if(response?.headers.get('X-Reloncavi-Workbook-Revision')===String(book.revision)) {
+                    const body=await fileBody(response).catch(()=>null);
+                    if(body) {
+                        append(book.download_url,body);
+                        workbookUrl=book.download_url;
+                        workbookRevision=book.revision;
+                    }
+                } else await response?.body?.cancel().catch(()=>{});
+            }
         }
-        const buttons=detail.markers||detail.motors||[];
+        const buttons=detail.markers||[];
         const paths=[detail.detail_url,detail.sectors_url,detail.version_url,source,
             ...(book?[book.metadata_url,book.cells_url,book.download_url]:[]),
-            ...buttons.flatMap(button=>{
-                const book=button.workbook||button.excel;
-                return [button.details_url,book?.metadata_url,book?.cells_url];
-            })];
+            ...buttons.flatMap(button=>[button.details_url,button.workbook?.metadata_url,button.workbook?.cells_url])];
         const download={
             key:copyKey(owner,detail),revision:copy.revision,
             user:owner,kind:detail.kind,plan_id:detail.id,name:detail.name,version:detail.project_version,
             date:detail.saved_at||detail.date,time:started,cloud_key:detail.cloud_key,cloud_origin:detail.cloud_origin,
             detail_url:detail.detail_url,source_url:source,workbook_url:workbookUrl,workbook_name:book?.name,
+            workbook_revision:workbookRevision??null,
             source_revision:detail.source_revision,
             urls,paths:[...new Set(paths.filter(Boolean).map(url=>new URL(url,location.href).pathname))],
             size:files.reduce((size,file)=>size+file.body.size,0),

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Planos PDF y DXF - Servidor local
+title Planos PDF - Servidor local
 pushd "%~dp0" || exit /b 1
 set "PYTHONIOENCODING=utf-8"
 

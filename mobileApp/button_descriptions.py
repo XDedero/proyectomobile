@@ -10,7 +10,7 @@ from uuid import uuid4
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 
-from .models import Motor, PdfMarker, WorkbookDocument
+from .models import PdfMarker, WorkbookDocument
 from .workbook_service import extract_single_sheet_zip, formatted_value, load_document
 
 
@@ -159,16 +159,15 @@ def refresh_linked_descriptions(document):
     # Record every changed cell while saving Excel, including a later change back
     # to an earlier value. A manual note remains until its own cell changes.
     with TemplateReader(document) as reader:
-        for model in (PdfMarker, Motor):
-            buttons = model.objects.select_for_update().filter(descriptions__isnull=False).filter(
-                Q(workbook_id=document.pk) | Q(source_workbook_id=document.pk))
-            changed = []
-            for button in buttons:
-                rows = effective_descriptions(button, reader)
-                if rows != button.descriptions:
-                    button.descriptions = rows
-                    changed.append(button)
-            model.objects.bulk_update(changed, ['descriptions'])
+        buttons = PdfMarker.objects.select_for_update().filter(descriptions__isnull=False).filter(
+            Q(workbook_id=document.pk) | Q(source_workbook_id=document.pk))
+        changed = []
+        for button in buttons:
+            rows = effective_descriptions(button, reader)
+            if rows != button.descriptions:
+                button.descriptions = rows
+                changed.append(button)
+        PdfMarker.objects.bulk_update(changed, ['descriptions'])
 
 
 def clean_color(value):

@@ -16,7 +16,7 @@ from django.utils import timezone
 from django.shortcuts import get_object_or_404
 from openpyxl import Workbook
 
-from .models import ButtonCategory, Motor, PdfMarker, Plan, PlanWorkbookSheet, SavedMotor, WorkbookDocument
+from .models import ButtonCategory, PdfMarker, PlanWorkbookSheet, SavedMotor, WorkbookDocument
 from .motor_service import inspect_motor, single_sheet, template_bytes, read_origin
 from .xlsx_package import (append_sheet, arrange_sheets, remove_sheet, rename_sheet, sheet_names,
                            read_sheet_origins, unique_name, write_sheet_origins)
@@ -30,7 +30,7 @@ class WorkbookConflict(ValidationError):
 
 
 def markers(plan):
-    return plan.markers if plan._meta.model_name == 'pdfplan' else plan.motors
+    return plan.markers
 
 
 def empty_workbook():
@@ -129,10 +129,7 @@ def preserve_variant(document, content, name, user, origin, title):
 @transaction.atomic
 def ensure_workbook(plan, user=None):
     """Upgrade an older drawing lazily, retaining all original documents."""
-    queryset = type(plan).objects.select_for_update()
-    if isinstance(plan, Plan):
-        queryset = queryset.defer('svg')
-    locked = queryset.get(pk=plan.pk)
+    locked = type(plan).objects.select_for_update().get(pk=plan.pk)
     if locked.workbook_id:
         plan.workbook_id = locked.workbook_id
         return WorkbookDocument.objects.get(pk=locked.workbook_id)
@@ -151,10 +148,6 @@ def ensure_workbook(plan, user=None):
         if original:
             source = bytes(original.content)
             key = ('document', original.pk)
-        elif isinstance(marker, Motor) and marker.excel:
-            with marker.excel.open('rb') as stream:
-                source = stream.read()
-            key = ('legacy', marker.pk)
         else:
             source, key = template_bytes(), ('blank', marker.pk)
         if key not in copied:
@@ -181,11 +174,7 @@ def ensure_workbook(plan, user=None):
         if first is None:
             first = next((position for position, name in enumerate(copied[key]) if name not in listing_names), None)
         marker.sheet_name = copied[key][first] if first is not None else ''
-        fields = ['workbook', 'sheet_name']
-        if isinstance(marker, Motor):
-            marker.excel_sheets = [marker.sheet_name] if marker.sheet_name else []
-            fields.append('excel_sheets')
-        marker.save(update_fields=fields)
+        marker.save(update_fields=['workbook', 'sheet_name'])
     locked.workbook = locked.listing = document
     locked.save(update_fields=['workbook', 'listing'])
     plan.workbook = plan.listing = document
@@ -193,7 +182,7 @@ def ensure_workbook(plan, user=None):
 
 
 def plan_for_workbook(document):
-    return document.cad_workspaces.first() or document.pdf_workspaces.first()
+    return document.pdf_workspaces.first()
 
 
 def can_delete_listing(record, user, plan=None):
@@ -214,6 +203,13 @@ def _cached_sheet_names(document):
         return sheet_names(document.content)
     storage_id = id(getattr(default_storage, '_wrapped', default_storage))
     cache_key = (str(getattr(settings, 'MEDIA_ROOT', '')), storage_id, file_ref)
+    if getattr(settings, 'PLANOS_CLOUD_MODE', False):
+        # Cloud references are immutable Drive IDs; skip the remote existence check on a cache hit.
+        with _SHEET_ORDER_LOCK:
+            cached = _SHEET_ORDER_CACHE.get(cache_key)
+            if cached is not None:
+                _SHEET_ORDER_CACHE.move_to_end(cache_key)
+                return cached
     if not default_storage.exists(file_ref):
         with _SHEET_ORDER_LOCK:
             _SHEET_ORDER_CACHE.pop(cache_key, None)
@@ -267,11 +263,7 @@ def workspace_data(plan, user=None, *, document=None, summary=False, allow_unava
 def bind(marker, document, name):
     marker.workbook = document
     marker.sheet_name = name
-    fields = ['workbook', 'sheet_name']
-    if isinstance(marker, Motor):
-        marker.excel_sheets = [name] if name else []
-        fields.append('excel_sheets')
-    marker.save(update_fields=fields)
+    marker.save(update_fields=['workbook', 'sheet_name'])
 
 
 def marker_assignment(request, marker):
@@ -395,12 +387,8 @@ def copy_button(marker, user, source_id):
               'piece_source', 'has_area', 'area_shape', 'area_radius_x', 'area_radius_y', 'area_color']
     for field in fields:
         setattr(marker, field, getattr(source, field))
-    if isinstance(marker, PdfMarker):
-        marker.label = source.label
-        fields.append('label')
-    elif source.name != f'Botón {markers(marker.plan).filter(pk__lte=source.pk).count()}':
-        marker.name = source.name
-        fields.append('name')
+    marker.label = source.label
+    fields.append('label')
 
     book, sheet, content, pieces = source.source_workbook, source.source_sheet, None, {}
     if book:
@@ -411,14 +399,10 @@ def copy_button(marker, user, source_id):
             book = resolved_book
             sheet = resolved_sheet or sheet_names(book.content)[0]
             content = single_sheet(book.content, sheet)
-        elif isinstance(source, Motor) and source.excel:
-            with source.excel.open('rb') as stream:
-                content = stream.read()
-            sheet = sheet_names(content)[0]
 
     if content is not None:
         marker.source_workbook = WorkbookDocument.objects.create(
-            name=book.name if book else source.excel_name or 'Ficha.xlsx', content=content,
+            name=book.name if book else 'Ficha.xlsx', content=content,
             plan_mode='source', source_pieces=pieces, updated_by=user,
         )
         marker.source_sheet = sheet
@@ -563,8 +547,6 @@ def materialize_button_sources(plan, user):
         marker.sheet_name = title
         marker.source_output = title
         marker.source_revision = source.revision
-        if isinstance(marker, Motor):
-            marker.excel_sheets = [title] if title else []
         updated_markers.append(marker)
     if not updated_markers:
         return False
@@ -577,8 +559,6 @@ def materialize_button_sources(plan, user):
         for title in created_names if title not in existing_rows
     ])
     fields = ['workbook', 'sheet_name', 'source_output', 'source_revision']
-    if isinstance(updated_markers[0], Motor):
-        fields.append('excel_sheets')
     markers(plan).bulk_update(updated_markers, fields)
     return True
 
@@ -682,8 +662,6 @@ def organize_project_sheets(plan, user):
         row.name = renamed[row.name]
     PlanWorkbookSheet.objects.bulk_update(changing, ['name'])
     fields = ['workbook', 'sheet_name', 'source_output']
-    if plan._meta.model_name == 'plan':
-        fields.append('excel_sheets')
     for button in buttons:
         original = button.sheet_name
         target = targets.get(button.pk, original)
@@ -692,8 +670,6 @@ def organize_project_sheets(plan, user):
             button.workbook = document
         if button.source_output == original:
             button.source_output = button.sheet_name
-        if isinstance(button, Motor) and button.sheet_name:
-            button.excel_sheets = [button.sheet_name]
     markers(plan).bulk_update(buttons, fields)
     return True
 
@@ -779,20 +755,6 @@ def assign_marker(marker, user, data=None, upload=None):
                 raise ValidationError('Elija una hoja de motor.')
         else:
             record = _append(document, source.content, name, user, origin=source.origin_uuid)
-    elif data.get('source_motor_id'):
-        from .workbook_service import positive_integer
-        motor = get_object_or_404(Motor.objects.select_related('workbook'), pk=positive_integer(data['source_motor_id'], 'Motor'))
-        if motor.workbook_id:
-            source, names = motor.workbook.content, sheet_names(motor.workbook.content)
-            name = motor.sheet_name or names[0]
-            origin = motor.workbook.plan_sheets.filter(name=name).values_list('origin_uuid', flat=True).first() if motor.workbook.plan_mode else motor.workbook.origin_uuid
-        elif motor.excel:
-            with motor.excel.open('rb') as stream:
-                source = stream.read()
-            name, origin = sheet_names(source)[0], read_origin(source)
-        else:
-            raise ValidationError('El motor seleccionado no tiene una ficha.')
-        record = _append(document, source, name, user, origin=origin)
     elif data.get('blank'):
         source = template_bytes()
         title = marker.category.name if marker.category_id else f'Motor {document.plan_sheets.exclude(name=EMPTY_SHEET).filter(is_listing=False).count()+1}'

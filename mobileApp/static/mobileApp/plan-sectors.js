@@ -1,4 +1,4 @@
-/* Optional, plan-owned regions shared by the PDF and DXF workspaces. */
+/* Optional, plan-owned regions for PDF workspaces. */
 (() => {
     const byId=id=>document.getElementById(id);
     // getRandomValues also works in mobile WebViews served on a local network.
@@ -68,11 +68,11 @@
     const status=(target,text)=>{target.node.querySelector('[role=status]').textContent=text;};
     function dimensions(context=current) {
         const viewer=context?.viewer;
-        const width=context?.kind==='pdf'?viewer.baseViewport?.width:viewer?.initial?.width;
-        const height=context?.kind==='pdf'?viewer.baseViewport?.height:viewer?.initial?.height;
+        const width=viewer?.baseViewport?.width;
+        const height=viewer?.baseViewport?.height;
         if(!width||!height) return null;
         const unit=Math.max(width,height)/1000;
-        return {width:width/unit,height:height/unit,unit,page:context.kind==='pdf'?viewer.pageNumber:1};
+        return {width:width/unit,height:height/unit,unit,page:viewer.pageNumber};
     }
     function point(event) {
         const matrix=layer?.getScreenCTM();
@@ -83,17 +83,14 @@
     function ensureLayer() {
         const dims=dimensions();if(!dims) return false;
         const viewer=current.viewer;
-        const host=current.kind==='pdf'?viewer.stage:viewer.svg;
+        const host=viewer.stage;
         if(!host) return false;
         if(layer?.parentNode!==host) {
-            removeLayer();layer=svgNode(current.kind==='pdf'?'svg':'g',{'class':'plan-sectors-layer','aria-label':'Sectores del plano'});
-            if(current.kind==='pdf') host.insertBefore(layer,viewer.layer);
-            else host.insertBefore(layer,host.querySelector('.motor-layer'));
+            removeLayer();layer=svgNode('svg',{'class':'plan-sectors-layer','aria-label':'Sectores del plano'});
+            host.insertBefore(layer,viewer.layer);
         }
-        if(current.kind==='pdf') {
-            layer.setAttribute('viewBox',`0 0 ${dims.width} ${dims.height}`);
-            layer.setAttribute('preserveAspectRatio','none');
-        } else layer.setAttribute('transform',`translate(${viewer.initial.x} ${viewer.initial.y}) scale(${dims.unit})`);
+        layer.setAttribute('viewBox',`0 0 ${dims.width} ${dims.height}`);
+        layer.setAttribute('preserveAspectRatio','none');
         layer.classList.toggle('editing',Boolean(editing));
         return true;
     }
@@ -160,9 +157,10 @@
     function updateEditButtons() {
         const available=editable() && Boolean(current.plan.sectors?.length);
         const pressed=selecting||Boolean(editing);
-        for(const [id,kind] of [['btnPdfEditSectors','pdf'],['btnCadEditSectors','dxf'],['fullscreenEditSectors',null]]) {
+        for(const id of ['btnPdfEditSectors','fullscreenEditSectors']) {
             const button=byId(id);
-            button.hidden=!available||(kind!==null&&current?.kind!==kind);
+            if(!button) continue;
+            button.hidden=!available;
             button.disabled=Boolean(editing||saving||current?.isBusy?.());
             button.setAttribute('aria-pressed',String(pressed));
             button.classList.toggle('active',pressed);
@@ -247,7 +245,7 @@
         selecting=false;gesture=null;vertexTap=null;editing=null;paint=false;dock.hidden=true;
         if(pointer!==undefined&&current?.viewport.hasPointerCapture(pointer)) current.viewport.releasePointerCapture(pointer);
         if(current) current.viewport.classList.remove('sector-editing');
-        for(const id of ['fullscreenCreateSector','btnPdfCreateSector','btnCadCreateSector','fullscreenSectors','btnPdfSectors','btnCadSectors']) {
+        for(const id of ['fullscreenCreateSector','btnPdfCreateSector','fullscreenSectors','btnPdfSectors']) {
             if(byId(id)) byId(id).disabled=Boolean(current?.isBusy?.());
         }
         draw();
@@ -272,7 +270,7 @@
         if(!valid(context)) return null;
         context.plan.sectors=data.sectors;
         if(body?.action==='delete') {
-            const buttons=context.kind==='pdf'?context.plan.markers:context.plan.motors;
+            const buttons=context.plan.markers||[];
             for(const button of buttons) if(button.sector_id===body.id) button.sector_id='';
         }
         draw();return data;
@@ -293,19 +291,15 @@
         for(const sector of current.plan.sectors||[]) {
             const button=document.createElement('button');button.type='button';button.className='btn btn-outline-secondary text-start sector-row';
             const swatch=document.createElement('span');swatch.className='sector-swatch';swatch.style.background=sector.color;
-            const name=document.createElement('span');name.textContent=sector.name+(current.kind==='pdf'?` · Página ${sector.page}`:'');
+            const name=document.createElement('span');name.textContent=`${sector.name} · Página ${sector.page}`;
             button.append(swatch,name);button.onclick=()=>showMembers(sector);rows.append(button);
         }
         if(!rows.childElementCount) rows.textContent='Este plano no tiene sectores. Puedes crearlos cuando los necesites.';
     }
     function planPoint(position) {
-        if(current.kind==='pdf') {
-            const {width,height}=current.plan.pages[position.page-1];
-            const unit=Math.max(width,height)/1000;
-            return {page:position.page,x:position.x*width/unit,y:position.y*height/unit};
-        }
-        const d=dimensions();
-        return {page:1,x:(position.svg_x-current.viewer.initial.x)/d.unit,y:(position.svg_y-current.viewer.initial.y)/d.unit};
+        const {width,height}=current.plan.pages[position.page-1];
+        const unit=Math.max(width,height)/1000;
+        return {page:position.page,x:position.x*width/unit,y:position.y*height/unit};
     }
     function sectorForButton(button) {
         return button.sector_id ?? SectorGeometry.sectorAt(current.plan.sectors||[],planPoint(button))?.id ?? '';
@@ -320,7 +314,7 @@
         const sector=current?.plan.sectors?.find(item=>item.id===sectorId);
         const d=dimensions();
         if(!sector||!d) return 'El sector seleccionado ya no está disponible.';
-        if(current.kind==='pdf'&&sector.page!==position.page) {
+        if(sector.page!==position.page) {
             return `Coloca el botón en el sector «${sector.name}» de la página ${sector.page}.`;
         }
         return SectorGeometry.containsPoint(sector,planPoint(position))?'':`Coloca el botón dentro del sector «${sector.name}».`;
@@ -331,7 +325,7 @@
         memberSector=sector;
         const onSectorPage = action => async () => {
             try {
-                if (context.kind === 'pdf' && context.viewer.pageNumber !== sector.page) {
+                if (context.viewer.pageNumber !== sector.page) {
                     await context.viewer.setPage(sector.page);
                 }
                 if (valid(context) && memberSector === sector && list.node.classList.contains('show')) await action();
@@ -351,7 +345,7 @@
                 try {
                     const tracker=window.projectWorkspace?.trackAutoSaveUpload;
                     const run=()=>request(context,{action:'delete',id:sector.id,previous:sector});
-                    const sectorAnchor=()=>remove.isConnected&&remove.getBoundingClientRect().width>0?remove:(window.projectWorkspace?.full?byId('fullscreenSectors'):byId(context.kind==='pdf'?'btnPdfSectors':'btnCadSectors'));
+                    const sectorAnchor=()=>remove.isConnected&&remove.getBoundingClientRect().width>0?remove:(window.projectWorkspace?.full?byId('fullscreenSectors'):byId('btnPdfSectors'));
                     if(await (tracker ? tracker(context.plan,{label:'Actualizando sectores en la nube…',doneLabel:'Sectores actualizados en la nube',anchor:sectorAnchor},run) : run())) {
                         window.projectWorkspace.dirty();byId('btnSectorBack').click();
                     }
@@ -361,7 +355,7 @@
             actions.classList.add('flex-wrap');actions.append(edit,copy,remove);body.append(actions);
         }
         const rows=document.createElement('div');rows.className='sector-list';body.append(rows);
-        const buttons=context.kind==='pdf'?context.plan.markers:context.plan.motors;
+        const buttons=context.plan.markers||[];
         let count=0;
         for(const [index,button] of buttons.entries()) {
             if(sectorForButton(button)!==sector.id) continue;
@@ -369,8 +363,7 @@
             const row=document.createElement('button');row.type='button';row.className='btn btn-outline-secondary text-start';
             row.textContent=[button.label||button.name||`Botón ${index+1}`,button.category_name,button.sheet_name||button.source_sheet||'Sin hoja'].filter(Boolean).join(' · ');
             row.onclick=onSectorPage(async()=>{await hide(list);if(!valid(context))return;
-                if(context.kind==='pdf') window.pdfWorkflow.select(button.id,false);
-                else window.planWorkflow.select(button.id,true);
+                window.pdfWorkflow.select(button.id,false);
             });rows.append(row);
         }
         const total=document.createElement('p');total.className='small text-muted';total.textContent=`${count} ${count===1?'botón pertenece':'botones pertenecen'} a este sector.`;title.after(total);
@@ -436,7 +429,7 @@
         try {
             const tracker=finish ? window.projectWorkspace?.trackAutoSaveUpload : null;
             const run=()=>request(draft.context,{action:'save',sector,previous:draft.previous});
-            const sectorAnchor=()=>{const saveBtn=byId('btnSectorSave');if(saveBtn&&!dock.hidden&&saveBtn.getBoundingClientRect().width>0)return saveBtn;return window.projectWorkspace?.full?byId('fullscreenSectors'):byId(draft.context.kind==='pdf'?'btnPdfSectors':'btnCadSectors');};
+            const sectorAnchor=()=>{const saveBtn=byId('btnSectorSave');if(saveBtn&&!dock.hidden&&saveBtn.getBoundingClientRect().width>0)return saveBtn;return window.projectWorkspace?.full?byId('fullscreenSectors'):byId('btnPdfSectors');};
             if(await (tracker ? tracker(draft.context.plan,{label:'Subiendo sector a la nube…',doneLabel:'Sector subido a la nube',anchor:sectorAnchor},run) : run())) {
                 window.projectWorkspace.dirty();
                 if (finish) stopEditing();
@@ -542,12 +535,9 @@
         current=context;
         if((editing&&!(editing.previous?editable():canAdd()))||(!editable()&&selecting)) stopEditing();
         if(selecting&&!current.plan.sectors?.length) leaveSelection();
-        for(const prefix of ['Pdf','Cad']) {
-            const relevant=context.kind===(prefix==='Pdf'?'pdf':'dxf');
-            byId(`btn${prefix}CreateSector`).hidden=!relevant||!canAdd();
-        }
+        byId('btnPdfCreateSector').hidden=!canAdd();
         byId('fullscreenCreateSector').hidden=!canAdd();
-        for(const id of ['fullscreenCreateSector','btnPdfCreateSector','btnCadCreateSector','fullscreenSectors','btnPdfSectors','btnCadSectors']) byId(id).disabled=Boolean(editing)||Boolean(context.isBusy?.());
+        for(const id of ['fullscreenCreateSector','btnPdfCreateSector','fullscreenSectors','btnPdfSectors']) byId(id).disabled=Boolean(editing)||Boolean(context.isBusy?.());
         if(!bound.has(context.viewport)) {
             bound.add(context.viewport);
             context.viewport.addEventListener('pointerdown',pointerDown,true);
@@ -579,11 +569,9 @@
         }
         draw();
     }
-    for(const prefix of ['Pdf','Cad']) {
-        for(const [suffix,label,action] of [['Sectors','Sectores',openList],['EditSectors','Editar sectores',toggleSelection],['CreateSector','Crear sector',()=>configure()]]) {
-            const button=document.createElement('button');button.id=`btn${prefix}${suffix}`;button.type='button';button.className='btn btn-outline-primary btn-sm';button.textContent=label;button.onclick=action;
-            byId(prefix==='Pdf'?'pdfSectorActions':'cadSectorActions').append(button);
-        }
+    for(const [suffix,label,action] of [['Sectors','Sectores',openList],['EditSectors','Editar sectores',toggleSelection],['CreateSector','Crear sector',()=>configure()]]) {
+        const button=document.createElement('button');button.id=`btnPdf${suffix}`;button.type='button';button.className='btn btn-outline-primary btn-sm';button.textContent=label;button.onclick=action;
+        byId('pdfSectorActions').append(button);
     }
     for(const [id,label,action] of [['fullscreenSectors','Sectores',openList],['fullscreenCreateSector','Crear sector',()=>configure()]]) {
         const button=document.createElement('button');button.id=id;button.type='button';button.textContent=label;

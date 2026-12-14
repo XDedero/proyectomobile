@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HOST = '127.0.0.1'
 PORT = 8000
 URL = f'http://{HOST}:{PORT}/'
-CHECK_IMPORTS = 'import django, ezdxf, openpyxl, defusedxml, psycopg, pypdf, whitenoise; from PIL import Image'
+CHECK_IMPORTS = 'import django, openpyxl, defusedxml, psycopg, pypdf, whitenoise; from PIL import Image'
 
 
 def dependency_error(python):

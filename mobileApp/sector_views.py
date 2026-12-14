@@ -20,7 +20,7 @@ def plan_sectors(request, kind, plan_id):
         plan = type(plan).objects.select_for_update().get(pk=plan.pk)
         if not can_create_plan_sectors(request.user, plan):
             return error_response('Tu permiso sobre este plano solo permite agregar botones en el sector asignado.', 403)
-        buttons = plan.markers if kind == 'pdf' else plan.motors
+        buttons = plan.markers
         can_edit = can_edit_plan_fully(request.user, plan)
         try:
             data = json_body(request)
@@ -28,7 +28,7 @@ def plan_sectors(request, kind, plan_id):
             action = data.get('action')
             if action == 'save':
                 sector = data.get('sector')
-                cleaned = clean_sectors([sector], pages=len(plan.pages) if kind == 'pdf' else 1)[0]
+                cleaned = clean_sectors([sector], pages=len(plan.pages))[0]
                 previous = next((row for row in rows if row['id'] == cleaned['id']), None)
                 if previous and not can_edit:
                     return error_response('Necesitas edición total para modificar un sector existente.', 403)
@@ -47,7 +47,7 @@ def plan_sectors(request, kind, plan_id):
                 rows = [row for row in rows if row['id'] != identifier]
             else:
                 raise ValidationError('Elija una acción válida para los sectores.')
-            plan.sectors = clean_sectors(rows, pages=len(plan.pages) if kind == 'pdf' else 1)
+            plan.sectors = clean_sectors(rows, pages=len(plan.pages))
             plan.save(update_fields=['sectors'])
             if action == 'delete':
                 buttons.filter(sector_id=identifier).update(sector_id='')

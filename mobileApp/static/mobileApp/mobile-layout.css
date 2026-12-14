@@ -13,8 +13,7 @@
 #viewLogin { width: 100%; max-width: 560px; margin-inline: auto; }
 #viewMainMenu > .p-4 { width: 100%; max-width: 780px; margin-inline: auto; }
 #viewSavedMotors > .p-3,
-#viewImportPDF > .p-3,
-#viewImportAutoCAD > .p-3 { width: 100%; max-width: 1440px; margin-inline: auto; }
+#viewImportPDF > .p-3 { width: 100%; max-width: 1440px; margin-inline: auto; }
 .app-header { gap: 8px; }
 .app-header > * { min-width: 0; }
 .app-header > button { flex-shrink: 0; }
@@ -22,11 +21,11 @@ button, a, input, select, textarea { touch-action: manipulation; }
 .btn, .icon-btn, .btn-excel, .viewer-toolbar button,
 .pdf-tool-action, .pdf-back-action, .pdf-close-action,
 .project-actions .btn, .saved-motor-actions .btn,
-.motor-list button, .pdf-marker-list button { min-height: 44px; }
+.pdf-marker-list button { min-height: 44px; }
 .icon-btn { min-width: 44px; }
 .btn-close { min-width: 44px; min-height: 44px; flex-shrink: 0; }
 .form-control, .form-select { min-height: 44px; font-size: 16px; }
-#planFileName, #excelFileName, #permissionSummary { overflow-wrap: anywhere; }
+#permissionSummary { overflow-wrap: anywhere; }
 
 /* Fixed overlays follow the keyboard's visible viewport, including WebViews
    without support for interactive-widget=resizes-content. */

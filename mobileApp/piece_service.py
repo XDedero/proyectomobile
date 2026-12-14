@@ -15,7 +15,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from .models import ButtonCategory, SavedPiece, PieceDeletion, WorkbookDocument, Motor, PdfMarker
+from .models import ButtonCategory, SavedPiece, PieceDeletion, WorkbookDocument, PdfMarker
 from .motor_service import single_sheet, stamp_origin, inspect_motor
 from .xlsx_package import append_sheet, rename_sheet, remove_sheet, sheet_names, unique_name
 from .tenant_runtime import workspace
@@ -57,10 +57,10 @@ def read_catalog():
 def discard_piece(record):
     document_id = record.workbook_id
     record.delete()
-    if Motor.objects.filter(source_workbook_id=document_id).exists() or PdfMarker.objects.filter(source_workbook_id=document_id).exists():
+    if PdfMarker.objects.filter(source_workbook_id=document_id).exists():
         return
-    WorkbookDocument.objects.filter(pk=document_id, saved_motor__isnull=True, markers__isnull=True, motors__isnull=True,
-        pdf_workspaces__isnull=True, pdf_listings__isnull=True, cad_workspaces__isnull=True, cad_listings__isnull=True).delete()
+    WorkbookDocument.objects.filter(pk=document_id, saved_motor__isnull=True, markers__isnull=True,
+        pdf_workspaces__isnull=True, pdf_listings__isnull=True).delete()
 
 
 def remote_deletions():

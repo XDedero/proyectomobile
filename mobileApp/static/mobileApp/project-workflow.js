@@ -1,4 +1,4 @@
-/* PDF and DXF share one project, saved-plan library and fullscreen workspace. */
+/* Shared project workspace, saved-plan library and fullscreen viewer for PDF plans. */
 (() => {
     const byId = (id) => document.getElementById(id);
     let active = null, saving = false, pendingAutoSave = null, deleting = false, full = false, placeholder = null, originalViewport = null;
@@ -175,7 +175,7 @@
         if (!node || !node.isConnected) return false;
         const rect = node.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return false;
-        const container = node.closest('#pdfViewport, #dxfViewport');
+        const container = node.closest('#pdfViewport');
         if (container) {
             const box = container.getBoundingClientRect();
             if (rect.bottom < box.top || rect.top > box.bottom || rect.right < box.left || rect.left > box.right) return false;
@@ -190,9 +190,9 @@
     function resolveAutoSaveAnchor() {
         const custom = resolveAnchorCandidate(autoSaveAnchorSpec);
         if (custom) return custom;
-        const viewportPin = active?.viewport?.querySelector('.plan-pin-pending .motor-pin, .plan-pin-pending, .pdf-plan-marker.selected, .motor-target.selected .motor-pin, .motor-target.selected');
+        const viewportPin = active?.viewport?.querySelector('.plan-pin-pending, .pdf-plan-marker.selected');
         if (isUsableAnchor(viewportPin)) return viewportPin;
-        const fallbackBtn = full ? byId('fullscreenAddMarker') : byId(active?.kind === 'pdf' ? 'btnPdfAddMarker' : 'btnAddCadMarker');
+        const fallbackBtn = full ? byId('fullscreenAddMarker') : byId('btnPdfAddMarker');
         return isUsableAnchor(fallbackBtn) ? fallbackBtn : null;
     }
     function positionAutoSaveBar() {
@@ -375,7 +375,7 @@
             window.removeEventListener('live-operation-response', onLiveResponse);
         }
     }
-    for (const [id, anchor] of [['pdfProjectUploadProgress', 'pdfProjectSaveStatus'], ['cadProjectUploadProgress', 'cadProjectSaveStatus'], ['fullscreenUploadProgress', 'fullscreenPlanStatus']]) {
+    for (const [id, anchor] of [['pdfProjectUploadProgress', 'pdfProjectSaveStatus'], ['fullscreenUploadProgress', 'fullscreenPlanStatus']]) {
         const element = document.createElement('section');
         element.id = id; element.className = 'project-upload-progress'; element.hidden = true;
         element.innerHTML = '<p class="upload-stage mb-1" role="status" aria-live="polite"></p><progress max="100" aria-label="Etapas del guardado en la nube"></progress><small class="upload-hint"></small>';
@@ -383,9 +383,9 @@
     }
     function renderUploadProgress() {
         const plan = active?.plan, pending = saving || plan?.cloud_status === 'pending';
-        for (const id of ['pdfProjectUploadProgress', 'cadProjectUploadProgress', 'fullscreenUploadProgress']) {
+        for (const id of ['pdfProjectUploadProgress', 'fullscreenUploadProgress']) {
             const element = byId(id);
-            element.hidden = !plan || plan.auto_save === true || (id === 'fullscreenUploadProgress' ? !full : id.startsWith('pdf') !== (active.kind === 'pdf')) ||
+            element.hidden = !plan || plan.auto_save === true || (id === 'fullscreenUploadProgress' ? !full : active.kind !== 'pdf') ||
                 (!saving && !plan._saveRequestError && !['pending', 'uploaded', 'synced', 'partial', 'error'].includes(plan.cloud_status));
             if (element.hidden) continue;
             const state = saving ? 'pending' : plan._saveRequestError ? 'error' : plan.cloud_status;
@@ -421,58 +421,51 @@
         return data;
     }
     const post = (url, values = {}) => request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values) });
-    function status(message, error = false, kind = active?.kind) {
-        const id = kind === 'pdf' ? 'pdfProjectSaveStatus' : 'cadProjectSaveStatus';
-        byId(id).textContent = message;
-        byId(id).classList.toggle('text-danger', error);
+    function status(message, error = false) {
+        byId('pdfProjectSaveStatus').textContent = message;
+        byId('pdfProjectSaveStatus').classList.toggle('text-danger', error);
         byId('fullscreenPlanStatus').textContent = message;
         byId('fullscreenPlanStatus').classList.toggle('has-error', error);
     }
     function rights(kind = active?.kind, plan = null) { return plan?.permissions || (active && active.kind === kind ? active.plan.permissions : null) || {}; }
-    function canMove() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_change_pdf_plan' : 'can_change_plan']); }
-    function canSave(kind = active?.kind) {
-        const permissions = rights(kind);
-        const targetPlan = active && active.kind === kind ? active.plan : null;
+    function canMove() { return Boolean(rights().can_change_pdf_plan); }
+    function canSave() {
+        const permissions = rights('pdf');
+        const targetPlan = active?.kind === 'pdf' ? active.plan : null;
         if (targetPlan?.auto_save === true) return false;
-        return active?.kind === kind && active.plan.is_draft === true && permissions.can_assign === true
-            && permissions[kind === 'pdf' ? 'can_save_pdf_plan' : 'can_save_plan'] === true
+        return active?.kind === 'pdf' && active.plan.is_draft === true && permissions.can_assign === true
+            && permissions.can_save_pdf_plan === true
             && (Boolean(window.relOffline) || !active.plan.saved_at || !window.relOffline?.offline);
     }
     function canToggleAutoSave(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan).can_toggle_auto_save); }
-    function canDelete(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan)[kind === 'pdf' ? 'can_delete_pdf_plan' : 'can_delete_plan']); }
-    function canDeleteMarker() { return Boolean(rights()[active?.kind === 'pdf' ? 'can_delete_pdf_marker' : 'can_delete_cad_marker']); }
+    function canDelete(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan).can_delete_pdf_plan); }
+    function canDeleteMarker() { return Boolean(rights().can_delete_pdf_marker); }
     function isBusy() { return saving || deleting || active?.plan.cloud_status === 'pending' && !active?.plan.auto_save || Boolean(active?.isBusy?.()); }
     function update() {
         window.planSectors?.render(active);
         window.planDisplay?.render(active, selectedActions);
-        byId('cadProjectActions').hidden = !appState.currentPlan;
         for (const button of byId('savedPlansContainer').querySelectorAll('[data-delete-plan]')) button.disabled = isBusy();
-        for (const [kind, prefix] of [['pdf', 'Pdf'], ['dxf', 'Cad']]) {
-            const listing = active?.kind === kind ? active.plan.listing : null;
-            if (active?.kind === kind) byId(`btn${prefix}OpenListing`).hidden = !listing;
-            const copy = byId(`btn${prefix}CopyButton`);
-            copy.hidden = rights(kind).can_copy_button !== true;
-            copy.disabled = copy.hidden || !selectedActions || isBusy();
-            byId(`btn${prefix}SavePlan`).hidden = !canSave(kind);
-            byId(`btn${prefix}SavePlan`).disabled = isBusy();
-            const toggleAllowed = active?.kind === kind && canToggleAutoSave(kind);
-            const wrap = byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveWrap`);
-            const input = byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveToggle`);
-            wrap.hidden = !toggleAllowed;
-            input.checked = Boolean(active?.kind === kind && (pendingAutoSave !== null ? pendingAutoSave : active.plan.auto_save));
-            input.disabled = !toggleAllowed || isBusy() || Boolean(window.relOffline?.offline);
-            byId(`btnDelete${prefix}Plan`).disabled = isBusy();
-        }
+        const listing = active?.kind === 'pdf' ? active.plan.listing : null;
+        if (active?.kind === 'pdf') byId('btnPdfOpenListing').hidden = !listing;
+        const copy = byId('btnPdfCopyButton');
+        copy.hidden = rights('pdf').can_copy_button !== true;
+        copy.disabled = copy.hidden || !selectedActions || isBusy();
+        byId('btnPdfSavePlan').hidden = !canSave();
+        byId('btnPdfSavePlan').disabled = isBusy();
+        const toggleAllowed = active?.kind === 'pdf' && canToggleAutoSave('pdf');
+        const wrap = byId('pdfAutoSaveWrap');
+        const input = byId('pdfAutoSaveToggle');
+        wrap.hidden = !toggleAllowed;
+        input.checked = Boolean(active?.kind === 'pdf' && (pendingAutoSave !== null ? pendingAutoSave : active.plan.auto_save));
+        input.disabled = !toggleAllowed || isBusy() || Boolean(window.relOffline?.offline);
+        byId('btnDeletePdfPlan').disabled = isBusy();
         const editable = Boolean(rights().can_assign);
         byId('fullscreenAddMarker').hidden = !editable;
         fullMenu.querySelector('[data-project-action="export"]').hidden = rights().can_export === false;
         fullMenu.querySelector('[data-project-action="add"]').hidden = !editable;
         for (const action of ['saved-motors', 'assign-listing']) fullMenu.querySelector(`[data-project-action="${action}"]`).hidden = !rights().can_change_plan;
-        for (const prefix of ['Pdf', 'Cad']) {
-            const kind = prefix === 'Pdf' ? 'pdf' : 'dxf';
-            byId(`btn${prefix}AssignListing`).hidden = !rights(kind).can_change_plan;
-            byId(`btn${prefix}ExportProject`).hidden = rights(kind).can_export === false;
-        }
+        byId('btnPdfAssignListing').hidden = !rights('pdf').can_change_plan;
+        byId('btnPdfExportProject').hidden = rights('pdf').can_export === false;
         byId('fullscreenSavePlan').hidden = byId('fullscreenSaveMenu').hidden = !active || !canSave();
         const fullAutoSave = byId('fullscreenAutoSave');
         const autoEnabled = Boolean(pendingAutoSave !== null ? pendingAutoSave : active?.plan.auto_save);
@@ -483,9 +476,7 @@
         byId('fullscreenDeletePlan').hidden = !active || !canDelete();
         byId('fullscreenMoveMarkerQuick').hidden = !active || !canMove();
         byId('fullscreenPermissions').hidden = !rights().can_manage_plan_permissions;
-        for (const [kind, prefix] of [['pdf', 'Pdf'], ['dxf', 'Cad']]) {
-            byId(`btn${prefix}PlanPermissions`).hidden = !rights(kind).can_manage_plan_permissions;
-        }
+        byId('btnPdfPlanPermissions').hidden = !rights('pdf').can_manage_plan_permissions;
         renderSidebarActions();
         for (const id of ['fullscreenSavePlan', 'fullscreenSaveMenu', 'fullscreenDeletePlan', 'fullscreenAddMarker', 'fullscreenMoveMarkerQuick']) byId(id).disabled = isBusy();
         renderUploadProgress();
@@ -502,22 +493,20 @@
             : active.plan.cloud_status === 'synced' ? 'Almacenado en la nube'
             : active.plan.cloud_status === 'uploaded' ? 'En la nube · Confirmando registro…'
             : 'Guardado en este dispositivo';
-        const badge = byId(active.kind === 'pdf' ? 'pdfSaveBadge' : 'cadSaveBadge');
+        const badge = byId('pdfSaveBadge');
         badge.textContent = saveState;
         badge.classList.toggle('has-changes', saving || Boolean(active.plan._queuedOfflineSave) || Boolean(active.plan._saveRequestError) || (!isAuto && active.plan._projectDirty) || active.plan.cloud_status !== 'synced');
-        byId('fullscreenPlanName').textContent = `${active.plan.name} · ${active.kind.toUpperCase()}`;
+        byId('fullscreenPlanName').textContent = `${active.plan.name} · PDF`;
         const owner = active.plan.owner_name || 'Sin información';
-        byId(active.kind === 'pdf' ? 'pdfPlanOwner' : 'cadPlanOwner').textContent = owner;
+        byId('pdfPlanOwner').textContent = owner;
         byId('fullscreenPlanOwner').textContent = owner;
         byId('fullscreenOpenListing').hidden = !active.plan.listing;
         byId('fullscreenMoveMarker').hidden = !canMove();
         const pageSelect = byId('fullscreenPage');
-        pageSelect.hidden = active.kind !== 'pdf';
-        if (active.kind === 'pdf') {
-            pageSelect.replaceChildren();
-            for (let index = 1; index <= active.plan.pages.length; index++) pageSelect.append(new Option(`${index} / ${active.plan.pages.length}`, String(index)));
-            pageSelect.value = String(active.viewer.pageNumber || 1);
-        }
+        pageSelect.hidden = false;
+        pageSelect.replaceChildren();
+        for (let index = 1; index <= active.plan.pages.length; index++) pageSelect.append(new Option(`${index} / ${active.plan.pages.length}`, String(index)));
+        pageSelect.value = String(active.viewer.pageNumber || 1);
     }
     function activate(configuration) {
         const samePlan = active && active.kind === configuration.kind
@@ -558,8 +547,7 @@
         update();
     }
     function swapPlan(kind, plan) {
-        if (kind === 'pdf') window.pdfWorkflow?.swapPlan?.(plan);
-        else window.planWorkflow?.swapPlan?.(plan);
+        window.pdfWorkflow?.swapPlan?.(plan);
     }
     async function buildPlanFallback(current) {
         if (current.kind !== 'pdf') return null;
@@ -787,10 +775,9 @@
             });
             if (response.status === 404) {
                 if (active === current && active.plan === plan && !isBusy() && !window.relOffline?.syncing) {
-                    const kind = plan.kind;
-                    (kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow).removeDeleted(plan.id);
+                    window.pdfWorkflow.removeDeleted(plan.id);
                     window.planExcel?.reset();
-                    status('Este plano fue eliminado de la aplicación.', false, kind);
+                    status('Este plano fue eliminado de la aplicación.', false);
                 }
                 return;
             }
@@ -806,9 +793,8 @@
                     swapPlan(current.kind, nextPlan);
                     status('El auto guardado fue desactivado. Usa «Guardar plano» para publicar cambios.');
                 } else {
-                    const field = plan.kind === 'pdf' ? 'markers' : 'motors';
-                    const existing = new Map((plan[field] || []).map(button => [button.id, button]));
-                    data.plan[field] = data.plan[field].map(button => Object.assign(existing.get(button.id) || {}, button));
+                    const existing = new Map((plan.markers || []).map(button => [button.id, button]));
+                    data.plan.markers = data.plan.markers.map(button => Object.assign(existing.get(button.id) || {}, button));
                     Object.assign(plan, data.plan);
                     plan._liveRevision = null;
                     current.refresh?.();
@@ -817,9 +803,8 @@
                 }
                 return;
             }
-            const field = plan.kind === 'pdf' ? 'markers' : 'motors';
-            const existing = new Map((plan[field] || []).map(button => [button.id, button]));
-            data.plan[field] = data.plan[field].map(button => Object.assign(existing.get(button.id) || {}, button));
+            const existing = new Map((plan.markers || []).map(button => [button.id, button]));
+            data.plan.markers = data.plan.markers.map(button => Object.assign(existing.get(button.id) || {}, button));
             Object.assign(plan, data.plan);
             plan._liveRevision = data.revision;
             current.refresh?.();
@@ -930,10 +915,9 @@
             await removeMatchingDownloads(copy => matchesDevice({ ...plan, kind, plan_id: plan.id }, copy));
             libraryRequestVersion += 1;
             libraryLoading = false;
-            if (kind === 'pdf') window.pdfWorkflow.removeDeleted(plan.id);
-            else window.planWorkflow.removeDeleted(plan.id);
+            window.pdfWorkflow.removeDeleted(plan.id);
             await listSaved();
-            status('Plano eliminado', false, kind);
+            status('Plano eliminado', false);
         } catch (error) {
             status(error.message, true, kind);
             byId('savedPlansFeedback').textContent = error.message;
@@ -946,9 +930,9 @@
         byId('btnPlanFullscreenMenu').setAttribute('aria-expanded', String(open));
     }
 
-    function mountButtonList({kind, viewport}) {
+    function mountButtonList({viewport}) {
         if (viewport.parentElement.classList.contains('plan-view-frame')) return;
-        const list = byId(kind === 'pdf' ? 'pdfMarkerList' : 'motorList');
+        const list = byId('pdfMarkerList');
         const frame = document.createElement('div');
         frame.className = 'plan-view-frame';
         const sidebar = document.createElement('aside');
@@ -1081,14 +1065,14 @@
     async function preparePlan(plan) {
         if (!plan) return plan;
         const localSource = plan._localSourceFile;
-        const current = plan.kind === 'pdf' ? window.pdfWorkflow?.currentPlan : window.planWorkflow?.currentPlan;
+        const current = window.pdfWorkflow?.currentPlan;
         if (plan.auto_save) {
-            if (plan.is_draft) plan = await request(plan.published_detail_url || `/api/${plan.kind === 'pdf' ? 'pdf/' : ''}plans/${plan.original_plan_id}/`);
+            if (plan.is_draft) plan = await request(plan.published_detail_url || `/api/pdf/plans/${plan.original_plan_id}/`);
             if (localSource) plan._localSourceFile = localSource;
             return plan;
         }
         if (plan.is_draft && current?.id === plan.id) return plan;
-        if (plan.is_draft) plan = await request(plan.published_detail_url || `/api/${plan.kind === 'pdf' ? 'pdf/' : ''}plans/${plan.original_plan_id}/`);
+        if (plan.is_draft) plan = await request(plan.published_detail_url || `/api/pdf/plans/${plan.original_plan_id}/`);
         if (plan.draft_url && plan.permissions?.can_assign && !window.relOffline?.offline) {
             try {
                 const result = (await post(plan.draft_url)).plan;
@@ -1105,7 +1089,7 @@
         if (selectedActions?.buttonId !== configuration?.buttonId) resetOutsideClicks();
         selectedActions = configuration;
         if (active) {
-            const copy = byId(active.kind === 'pdf' ? 'btnPdfCopyButton' : 'btnCadCopyButton');
+            const copy = byId('btnPdfCopyButton');
             copy.disabled = copy.hidden || !configuration || isBusy();
         }
         window.pieceLibrary?.setTarget(configuration?.target || null);
@@ -1124,13 +1108,13 @@
     const isMoveMode = () => Boolean(active?.viewer?.moving);
     function canActOutsideAt(target) {
         if (!active || (!selectedActions && !isMoveMode()) || !(target instanceof Element)) return false;
-        if (target.closest('[data-pdf-marker-id], [data-motor-id]')) return false;
+        if (target.closest('[data-pdf-marker-id]')) return false;
         if (active.viewport.contains(target) &&
             (active.viewer.placing || window.planSectors?.editing || target.closest('.sector-selectable, [data-sector-handle]'))) return false;
         // Keep controls that operate on the current button usable while editing.
         if (window.workbookEditor?.visible || document.querySelector('.modal.show, .app-confirm[open]') || !byId('pdfMarkerDialog').hidden) return false;
         return !(target.closest('button, input, select, textarea, label, a') && target.closest(
-            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnPdfMoveMarker, #btnMoveCadMarker, #fullscreenMoveMarkerQuick, #btnPdfCopyButton, #btnCadCopyButton'
+            '#btnPlanFullscreenMenu, #fullscreenPlanMenu, #fullscreenSelection, #pdfAreaPanel, .plan-button-sidebar, #btnPdfAdjustArea, #btnPdfMoveMarker, #fullscreenMoveMarkerQuick, #btnPdfCopyButton'
         ));
     }
     function resetOutsideClicks() {
@@ -1144,8 +1128,7 @@
         if (!press || pendingDeselection !== press) return;
         pendingDeselection = null;
         if (press.plan !== active?.plan || press.buttonId !== selectedActions?.buttonId) return;
-        const workflow = active.kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow;
-        workflow?.deselect();
+        window.pdfWorkflow?.deselect();
     }
     document.addEventListener('pointerdown', event => {
         pendingDeselection = null;
@@ -1189,7 +1172,7 @@
     document.addEventListener('click', () => finishOutsideDeselection(pendingDeselection));
     document.addEventListener('pointercancel', resetOutsideClicks, true);
     document.addEventListener('wheel', resetOutsideClicks, {capture: true, passive: true});
-    for (const id of ['btnPdfCopyButton', 'btnCadCopyButton']) byId(id).onclick = () => window.planExcel?.copySelectedButton();
+    byId('btnPdfCopyButton').onclick = () => window.planExcel?.copySelectedButton();
 
     async function openListing() { await window.planExcel?.openListings(); }
     async function configureListing() { await window.planExcel?.listings(); }
@@ -1201,9 +1184,7 @@
         const parameters = new URLSearchParams();
         if (ownHistory) parameters.set('mine', '1');
         if (statusOnly) parameters.set('status', '1');
-        for (const [kind, workflow] of [['pdf', window.pdfWorkflow], ['dxf', window.planWorkflow]]) {
-            if (workflow?.currentPlan) parameters.set(kind, workflow.currentPlan.original_plan_id || workflow.currentPlan.id);
-        }
+        if (window.pdfWorkflow?.currentPlan) parameters.set('pdf', window.pdfWorkflow.currentPlan.original_plan_id || window.pdfWorkflow.currentPlan.id);
         const container = byId('savedPlansContainer');
         if (!quiet) {
             byId('savedPlansFeedback').textContent = '';
@@ -1219,14 +1200,15 @@
                 const pendingRows = (await window.relOffline?.state().catch(() => null))?.rows || [];
                 if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
                 for (const [kind, state] of missing) {
-                    const workflow = kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow;
+                    if (kind !== 'pdf') continue;
+                    const workflow = window.pdfWorkflow;
                     const currentPlan = workflow?.currentPlan;
                     if (!currentPlan || (currentPlan.original_plan_id || currentPlan.id) !== state.id) continue;
                     if ((!currentPlan.saved_at && !currentPlan.cloud_origin) || currentPlan._queuedOfflineSave || currentPlan._projectDirty ||
                         pendingRows.some(row => row.detail === currentPlan.detail_url || row.projectDetail === currentPlan.detail_url)) continue;
                     workflow.removeDeleted(state.id);
                     window.planExcel?.reset();
-                    status('Este plano fue eliminado de la aplicación.', false, kind);
+                    status('Este plano fue eliminado de la aplicación.', false);
                 }
             }
             if (!statusOnly) byId('savedCountBadge').textContent = data.plans.length;
@@ -1257,7 +1239,7 @@
                         current.plan.permissions.allowed_sector_id = null;
                     }
                     if (fullEditChanged || sectorScopeChanged) {
-                        for (const button of current.plan.markers || current.plan.motors) {
+                        for (const button of current.plan.markers || []) {
                             button.can_edit = current.plan.permissions.can_change_plan;
                         }
                         current.refresh?.();
@@ -1501,7 +1483,7 @@
             if (localOnly) {
                 for (const copy of copies) {
                     await post(copy.clear_url);
-                    (copy.kind === 'pdf' ? window.pdfWorkflow : window.planWorkflow).removeDeleted(copy.plan_id);
+                    window.pdfWorkflow.removeDeleted(copy.plan_id);
                 }
             } else {
                 const result = await post(cloud.delete_url);
@@ -1604,8 +1586,7 @@
         if (Date.now() - localCheckedAt >= (pending ? 2000 : 15000)) synchronize();
     }, 1000);
     async function openPlan(kind, plan, options) {
-        if (kind === 'pdf') return window.pdfWorkflow.open(plan, options);
-        return window.planWorkflow.open(plan);
+        return window.pdfWorkflow.open(plan, options);
     }
 
     byId('btnPlanFullscreenMenu').addEventListener('click', () => setMenu(fullMenu.hidden));
@@ -1664,23 +1645,21 @@
         if (absolute) leaveAbsolute(); else if (!fullMenu.hidden) setMenu(false); else exitFullscreen();
     });
     overlay.addEventListener('pointerdown', (event) => { if (!fullMenu.contains(event.target) && !byId('btnPlanFullscreenMenu').contains(event.target)) setMenu(false); });
-    for (const prefix of ['Cad', 'Pdf']) {
-        const permissionButton = document.createElement('button');
-        permissionButton.id = `btn${prefix}PlanPermissions`;
-        permissionButton.type = 'button';
-        permissionButton.className = 'btn btn-outline-primary btn-sm';
-        permissionButton.textContent = 'Permisos de edición';
-        permissionButton.hidden = true;
-        permissionButton.onclick = managePermissions;
-        byId(`btn${prefix}ExportProject`).before(permissionButton);
-        byId(`btn${prefix}Fullscreen`).addEventListener('click', enterFullscreen);
-        byId(`btn${prefix}SavePlan`).addEventListener('click', saveActive);
-        byId(`${prefix === 'Pdf' ? 'pdf' : 'cad'}AutoSaveToggle`).addEventListener('change', event => toggleAutoSave(event.target.checked));
-        byId(`btnDelete${prefix}Plan`).addEventListener('click', () => deletePlan());
-        byId(`btn${prefix}ExportProject`).addEventListener('click', exportActive);
-        byId(`btn${prefix}AssignListing`).addEventListener('click', configureListing);
-        byId(`btn${prefix}OpenListing`).addEventListener('click', openListing);
-    }
+    const permissionButton = document.createElement('button');
+    permissionButton.id = 'btnPdfPlanPermissions';
+    permissionButton.type = 'button';
+    permissionButton.className = 'btn btn-outline-primary btn-sm';
+    permissionButton.textContent = 'Permisos de edición';
+    permissionButton.hidden = true;
+    permissionButton.onclick = managePermissions;
+    byId('btnPdfExportProject').before(permissionButton);
+    byId('btnPdfFullscreen').addEventListener('click', enterFullscreen);
+    byId('btnPdfSavePlan').addEventListener('click', saveActive);
+    byId('pdfAutoSaveToggle').addEventListener('change', event => toggleAutoSave(event.target.checked));
+    byId('btnDeletePdfPlan').addEventListener('click', () => deletePlan());
+    byId('btnPdfExportProject').addEventListener('click', exportActive);
+    byId('btnPdfAssignListing').addEventListener('click', configureListing);
+    byId('btnPdfOpenListing').addEventListener('click', openListing);
     byId('btnSavedPlans').addEventListener('click', showSaved);
     byId('btnImportProject').addEventListener('click', () => byId('projectFileInput').click());
     byId('projectFileInput').addEventListener('change', async (event) => {

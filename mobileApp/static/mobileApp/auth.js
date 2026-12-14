@@ -42,7 +42,6 @@
     function applyUser(user) {
         const previousId = appState.user?.id;
         if (previousId && previousId !== user?.id) {
-            window.planWorkflow?.close?.();
             window.pdfWorkflow?.reset?.();
             window.planVersions?.reset();
             window.projectWorkspace?.reset();
@@ -65,7 +64,6 @@
         document.getElementById('menuItemAdminister').hidden = !permissions.can_administer;
         document.getElementById('btnMyPlans').hidden = !permissions.can_history;
         document.getElementById('menuItemMyPlans').hidden = !permissions.can_history;
-        window.planWorkflow?.permissionsChanged?.();
         window.pdfWorkflow?.permissionsChanged?.();
         document.getElementById('appAuthError').textContent = user && !window.pdfWorkflow
             ? 'La sesión está iniciada, pero no se pudo cargar el visor de planos. Recargue la página para volver a cargarlo.'
@@ -79,7 +77,6 @@
             switchView(viewLogin);
         } else if (previousId !== user.id || viewLogin.classList.contains('active')) {
             switchView(viewMainMenu);
-            if (permissions.can_view) window.planWorkflow?.restore?.();
         }
     }
 

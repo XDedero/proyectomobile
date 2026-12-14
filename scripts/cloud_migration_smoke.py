@@ -81,7 +81,7 @@ def main():
                 copied=User.objects.get(pk=original.pk)
                 assert copied.password==original.password
                 assert copied.get_all_permissions()==original.get_all_permissions()
-            for model,kind in [(apps.get_model('mobileApp','PdfPlan'),'pdf'),(apps.get_model('mobileApp','Plan'),'dxf')]:
+            for model,kind in [(apps.get_model('mobileApp','PdfPlan'),'pdf')]:
                 for plan in model.objects.all():
                     with open_plan_source(kind,plan) as content:
                         assert content.read()==drive.files[plan.source.name]

@@ -238,14 +238,14 @@
         const sectors = allowedSectorId ? allSectors.filter(sector => sector.id === allowedSectorId) : allSectors;
         if (allowedSectorId) {
             select.replaceChildren(...sectors.map(sector =>
-                new Option(context.kind === 'pdf' ? `${sector.name} · Página ${sector.page}` : sector.name, sector.id)));
+                new Option(`${sector.name} · Página ${sector.page}`, sector.id)));
             if (sectors.length) select.value = sectors[0].id;
             select.disabled = true;
             return;
         }
         select.disabled = false;
         select.replaceChildren(new Option('Sin sector', 'none'), ...sectors.map(sector =>
-            new Option(context.kind === 'pdf' ? `${sector.name} · Página ${sector.page}` : sector.name, sector.id)));
+            new Option(`${sector.name} · Página ${sector.page}`, sector.id)));
         if (choose) select.prepend(new Option('Elige un sector o Sin sector', ''));
         select.value = sectors.some(sector => sector.id === selected) ? selected : (choose ? '' : 'none');
     }
@@ -261,7 +261,7 @@
         byId('newButtonSectorOptions').hidden = !sectors.length;
         fillSectors(byId('newButtonSector'), context, copySource?.sector_id, !copySource);
         byId('newButtonName').value = '';
-        byId('newButtonName').maxLength = context.kind === 'dxf' ? 255 : 120;
+        byId('newButtonName').maxLength = 120;
         byId('newButtonColor').value = defaultPlanButtonColor;
         newButtonMaintenance.set(null);
         newButtonAssignment.set(null);
@@ -372,26 +372,21 @@
 
     function sourceSelected(id, sheet, result) {
         const current = active();
-        const items = current?.kind === 'pdf' ? current.plan.markers : current?.plan.motors;
-        for (const item of items || []) {
-            const workbook = current.kind === 'pdf' ? item.workbook : item.excel;
+        for (const item of current?.plan.markers || []) {
+            const workbook = item.workbook;
             if (workbook?.id !== id) continue;
             workbook.preferred_sheet = item.source_sheet = sheet;
-            const updated=result?.marker || result?.motor;
-            if (updated?.id === item.id) Object.assign(item,updated);
+            const updated = result?.marker;
+            if (updated?.id === item.id) Object.assign(item, updated);
         }
         window.projectWorkspace?.dirty();
     }
     async function reopen(context, plan, markerId) {
         if (!valid(context)) return null;
-        if (context.kind === 'pdf') await window.pdfWorkflow.open(plan);
-        else await window.planWorkflow.open(plan);
+        await window.pdfWorkflow.open(plan);
         context.plan = active().plan;
-        if (markerId) {
-            if (context.kind === 'pdf') await window.pdfWorkflow.select(markerId);
-            else window.planWorkflow.select(markerId);
-        }
-        return (context.kind === 'pdf' ? context.plan.markers : context.plan.motors).find(item => item.id === markerId);
+        if (markerId) await window.pdfWorkflow.select(markerId);
+        return (context.plan.markers || []).find(item => item.id === markerId);
     }
 
     async function manage() {
@@ -431,7 +426,7 @@
         byId('sheetCategoryMaintenanceFields').hidden = true;
         sheetCategoryMaintenance.set(null);
         message(sheetModal, ''); sheetModal.controller.show(); busy(sheetModal, true);
-        const items = (kind === 'pdf' ? plan.markers : plan.motors) || [];
+        const items = plan.markers || [];
         byId('sheetAssignmentName').textContent = (marker.label || marker.name || '').trim() || `Botón ${items.findIndex(item => item.id === marker.id) + 1}`;
         byId('sheetButtonDescriptionEnabled').checked = marker.show_description === true;
         byId('buttonSectorOptions').hidden = !plan.sectors?.length;
@@ -467,11 +462,8 @@
                     doneLabel: file ? 'Excel del botón subido a la nube' : 'Ficha del botón subida a la nube',
                     anchor: () => {
                         const markerId = context.marker?.id;
-                        const pin = context.kind === 'pdf'
-                            ? (markerId && document.querySelector(`#pdfViewport .pdf-plan-marker[data-pdf-marker-id="${markerId}"]`))
-                            : (markerId && (document.querySelector(`#dxfViewport [data-motor-id="${markerId}"] .motor-pin`)
-                                || document.querySelector(`#dxfViewport [data-motor-id="${markerId}"]`)));
-                        return pin || document.getElementById(context.kind === 'pdf' ? 'btnPdfAssignExcel' : 'btnAssignExcel');
+                        const pin = markerId && document.querySelector(`#pdfViewport .pdf-plan-marker[data-pdf-marker-id="${markerId}"]`);
+                        return pin || document.getElementById('btnPdfAssignExcel');
                     },
                 }, () => request(context.marker.assign_url, values, file))
                 : request(context.marker.assign_url, values, file));
@@ -480,7 +472,7 @@
             await hide(sheetModal);
             const marker = await reopen(context, plan, context.marker.id);
             window.projectWorkspace.dirty();
-            const book = context.kind === 'pdf' ? marker?.workbook : marker?.excel;
+            const book = marker?.workbook;
             if (book && values.action !== 'set_category') await window.workbookEditor.open({ ...book, removeMarker: window.projectWorkspace.selected?.remove });
         } catch (error) { message(sheetModal, error.message, true); }
         finally { busy(sheetModal, false); }
@@ -751,8 +743,7 @@
         if (!valid(context)) return;
         await hide(sheetModal);
         if (!valid(context)) return;
-        if (context.kind === 'pdf') window.pdfWorkflow.editButtonDetails(context.marker, mode);
-        else window.planWorkflow.editButtonDetails(mode);
+        window.pdfWorkflow.editButtonDetails(context.marker, mode);
     }
     byId('btnButtonNameOptions').onclick = () => editButtonOption('name');
     byId('btnChangeButtonSector').onclick = async () => {
@@ -797,7 +788,7 @@
     function copySelectedButton() {
         const context = target();
         if (!context) return;
-        const buttons = context.kind === 'pdf' ? context.plan.markers : context.plan.motors;
+        const buttons = context.plan.markers || [];
         return copyButton(context, buttons.find(button => button.id === window.projectWorkspace.selected?.buttonId));
     }
     byId('btnAddPlanListing').onclick = () => {
@@ -822,15 +813,13 @@
         delete byId('planListingRename').dataset.listingId;
         message(listingsModal, '');
     };
-    for (const prefix of ['Cad', 'Pdf']) {
-        const view = document.createElement('button');
-        view.type = 'button'; view.className = 'btn btn-outline-success btn-sm';
-        view.id = `btn${prefix}WorkbookSheets`;
-        view.textContent = 'Ver hojas de Excel'; view.onclick = openWorkbook;
-        byId(`btn${prefix}ExportProject`).before(view);
-        byId(`btn${prefix}AssignListing`).textContent = 'Añadir listado';
-        byId(`btn${prefix}OpenListing`).textContent = 'Ver listados';
-    }
+    const viewSheetsBtn = document.createElement('button');
+    viewSheetsBtn.type = 'button'; viewSheetsBtn.className = 'btn btn-outline-success btn-sm';
+    viewSheetsBtn.id = 'btnPdfWorkbookSheets';
+    viewSheetsBtn.textContent = 'Ver hojas de Excel'; viewSheetsBtn.onclick = openWorkbook;
+    byId('btnPdfExportProject').before(viewSheetsBtn);
+    byId('btnPdfAssignListing').textContent = 'Añadir listado';
+    byId('btnPdfOpenListing').textContent = 'Ver listados';
     const fullSheets = document.createElement('button');
     fullSheets.type = 'button'; fullSheets.textContent = 'Ver hojas de Excel';
     fullSheets.onclick = () => { byId('btnPlanFullscreenMenu').click(); openWorkbook(); };

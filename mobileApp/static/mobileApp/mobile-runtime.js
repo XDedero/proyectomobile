@@ -107,7 +107,6 @@
             }
             const active = document.querySelector('.app-view.active');
             const backButton = {
-                viewImportAutoCAD: 'btnBackToMainMenu',
                 viewImportPDF: 'btnPdfBack',
                 viewSavedMotors: 'btnSavedMotorsBack',
             }[active?.id];

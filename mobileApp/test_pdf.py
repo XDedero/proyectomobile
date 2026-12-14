@@ -13,7 +13,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
 from pypdf import PdfWriter
 
-from .models import Motor, PdfMarker, PdfPlan, Plan, WorkbookDocument
+from .models import PdfMarker, PdfPlan, WorkbookDocument
 
 
 def pdf_upload(name='plano.pdf', pages=2, encrypted=False):
@@ -172,27 +172,6 @@ class PdfModuleTests(TestCase):
         self.assertEqual(response.json()['marker']['workbook']['metadata_url'], document['metadata_url'])
         library = self.client.get(reverse('list_workbooks')).json()
         self.assertEqual(library['workbooks'], [])
-
-    def test_legacy_motor_excel_is_copied_without_modifying_cad_document(self):
-        plan = Plan.objects.create(name='plano.dxf', size=1, svg='<svg/>', imported_by=self.user)
-        motor = Motor.objects.create(plan=plan, entity_key='m1', name='MOTOR', x=1, y=2, svg_x=1, svg_y=2)
-        upload = excel_upload()
-        original = upload.read()
-        upload.seek(0)
-        motor.excel.save(upload.name, upload, save=False)
-        motor.excel_name = upload.name
-        motor.excel_sheets = ['Equipos', 'Otra hoja']
-        motor.save()
-        marker = self.create_marker(self.import_plan())
-        library = self.client.get(reverse('list_workbooks')).json()
-        self.assertEqual(library['motors'][0]['source_motor_id'], motor.pk)
-        response = self.client.post(marker['assign_url'], json.dumps({'source_motor_id': motor.pk}), content_type='application/json')
-        document = response.json()['marker']['workbook']
-        self.assertEqual(self.client.post(document['save_url'], json.dumps({
-            'revision': document['revision'], 'edits': [{'sheet': 'Equipos', 'row': 2, 'col': 2, 'value': 99}],
-        }), content_type='application/json').status_code, 200)
-        with motor.excel.open('rb') as source:
-            self.assertEqual(source.read(), original)
 
     def test_cell_windows_can_reach_beyond_100_rows_and_20_columns(self):
         document = self.upload_excel()

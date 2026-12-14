@@ -177,6 +177,9 @@ class SharedAccountMiddleware:
                         _checked[key] = cached
                 if cached[1] is None:
                     return JsonResponse({'error': 'Esta cuenta ya no está disponible.'}, status=401)
+                if cached[1].get('is_active') and request.user.is_active and profile.cloud_revision >= int(cached[1]['revision']):
+                    # Unchanged account: no transaction or extra queries per request.
+                    return self.get_response(request)
                 user, changed = apply_account(cached[1])
                 if changed or not user.is_active:
                     return JsonResponse({'error': 'Los permisos o la contraseña cambiaron. Vuelva a iniciar sesión.'}, status=401)

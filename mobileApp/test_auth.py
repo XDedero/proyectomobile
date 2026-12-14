@@ -7,9 +7,9 @@ from django.contrib.auth.models import Group, Permission
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
-from .models import Motor, Plan, UserProfile, WorkbookDocument
+from .models import PdfMarker, PdfPlan, UserProfile, WorkbookDocument
 from .test_pdf import pdf_upload
-from .tests import dxf_file, plan_fixture, xlsx_file
+from .tests import plan_fixture, xlsx_file
 
 
 class AuthenticationPermissionTests(TestCase):
@@ -27,7 +27,7 @@ class AuthenticationPermissionTests(TestCase):
             UserProfile.objects.create(user=user, rut=rut, role=role)
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix='dxf-auth-test-')
+        directory = tempfile.TemporaryDirectory(prefix='pdf-auth-test-')
         self.addCleanup(directory.cleanup)
         setting = override_settings(MEDIA_ROOT=directory.name)
         setting.enable()
@@ -41,14 +41,19 @@ class AuthenticationPermissionTests(TestCase):
 
     def import_plan(self, user=None):
         self.client.force_login(user or self.editor)
-        response = plan_fixture(self.client, 'dxf', dxf_file())
-        self.assertEqual(response.status_code, 200, response.content[:500])
+        response = plan_fixture(self.client, 'pdf', pdf_upload())
+        self.assertEqual(response.status_code, 201, response.content[:500])
         return response.json()
 
     def assign_excel(self, plan):
-        response = self.client.post(plan['motors'][0]['assign_url'], {'file': xlsx_file()})
+        marker = self.client.post(
+            plan['markers_url'], json.dumps({'page': 1, 'x': .25, 'y': .35}), content_type='application/json',
+        )
+        self.assertEqual(marker.status_code, 201, marker.content[:500])
+        assign_url = marker.json()['marker']['assign_url']
+        response = self.client.post(assign_url, {'file': xlsx_file()})
         self.assertEqual(response.status_code, 200, response.content[:500])
-        return response.json()['motor']
+        return response.json()['marker']
 
     def test_login_uses_rut_to_resolve_the_django_account(self):
         UserProfile.objects.create(user=self.reader, rut='11111111-1', role='worker')
@@ -89,7 +94,7 @@ class AuthenticationPermissionTests(TestCase):
         self.login('11111111-1', 'clave-lector')
         self.assertEqual(self.client.post(reverse('auth_logout')).status_code, 200)
         self.assertIsNone(self.client.get(reverse('auth_session')).json()['user'])
-        self.assertEqual(self.client.get(reverse('plans')).status_code, 401)
+        self.assertEqual(self.client.get(reverse('list_pdf_plans')).status_code, 401)
         self.assertNotIn('_auth_user_id', self.client.session)
 
     def test_authentication_changes_require_csrf_and_post(self):
@@ -113,11 +118,11 @@ class AuthenticationPermissionTests(TestCase):
         user = self.client.get(reverse('auth_session')).json()['user']
         self.assertTrue(user['permissions']['can_import'])
         self.assertFalse(user['permissions']['can_administer'])
-        self.assertFalse(self.reader.has_perm('mobileApp.add_plan'))
+        self.assertFalse(self.reader.has_perm('mobileApp.add_pdfplan'))
         plan = self.import_plan(self.reader)
-        self.assertEqual(Plan.objects.get(pk=plan['id']).imported_by_id, self.reader.pk)
-        motor = self.assign_excel(plan)
-        metadata = self.client.get(motor['excel']['metadata_url']).json()
+        self.assertEqual(PdfPlan.objects.get(pk=plan['id']).imported_by_id, self.reader.pk)
+        marker = self.assign_excel(plan)
+        metadata = self.client.get(marker['workbook']['metadata_url']).json()
         self.assertTrue(metadata['can_edit'])
         self.assertEqual(self.client.post(metadata['save_url'], {
             'revision': metadata['revision'], 'edits': [], 'operations': [],
@@ -125,29 +130,30 @@ class AuthenticationPermissionTests(TestCase):
 
     def test_editor_can_assign_and_reader_can_view_same_excel(self):
         plan = self.import_plan()
-        motor = self.assign_excel(plan)
+        marker = self.assign_excel(plan)
         client = Client()
         client.force_login(self.reader)
-        self.assertEqual(client.get(reverse('plans')).json()['plans'][0]['id'], plan['id'])
+        self.assertEqual(client.get(reverse('list_pdf_plans')).json()['plans'][0]['id'], plan['id'])
         detail = client.get(plan['detail_url']).json()
-        self.assertEqual(detail['motors'][0]['sheet_name'], 'Motor')
-        preview = client.get(motor['excel']['preview_url'])
-        self.assertEqual(preview.status_code, 200)
-        self.assertEqual(preview.json()['rows'][0][0], 'Potencia (kW)')
-        self.assertEqual(preview.json()['rows'][1][0], 15)
-        download = client.get(motor['excel']['url'])
+        self.assertEqual(detail['markers'][0]['sheet_name'], 'Motor')
+        cells_res = client.get(marker['workbook']['cells_url'], {'sheet': 'Motor', 'row': 1, 'col': 1, 'rows': 5, 'cols': 5})
+        self.assertEqual(cells_res.status_code, 200)
+        by_pos = {(c['row'], c['col']): c['value'] for c in cells_res.json()['cells']}
+        self.assertEqual(by_pos[(1, 1)], 'Potencia (kW)')
+        self.assertEqual(by_pos[(2, 1)], 15)
+        download = client.get(marker['workbook']['download_url'])
         self.assertEqual(download.status_code, 200)
         download.close()
 
     def test_reader_cannot_replace_attachment_or_modify_another_creators_cells(self):
         plan = self.import_plan()
-        motor = self.assign_excel(plan)
-        document = Motor.objects.get(pk=motor['id']).workbook
+        marker = self.assign_excel(plan)
+        document = PdfMarker.objects.get(pk=marker['id']).workbook
         before, revision = bytes(document.content), document.revision
         self.client.force_login(self.reader)
-        response = self.client.post(motor['assign_url'], {'file': xlsx_file('nuevo.xlsx')})
+        response = self.client.post(marker['assign_url'], {'file': xlsx_file('nuevo.xlsx')})
         self.assertEqual(response.status_code, 403)
-        denied = self.client.post(motor['excel']['save_url'], {
+        denied = self.client.post(marker['workbook']['save_url'], {
             'revision': revision, 'edits': [{'sheet': 'Motor', 'row': 2, 'col': 1, 'value': 999}], 'operations': [],
         }, content_type='application/json')
         self.assertEqual(denied.status_code, 403)
@@ -159,17 +165,17 @@ class AuthenticationPermissionTests(TestCase):
         self.reader.is_staff = True
         self.reader.save()
         plan = self.import_plan(self.reader)
-        motor = self.assign_excel(plan)
-        self.assertTrue(self.client.get(motor['excel']['metadata_url']).json()['can_edit'])
+        marker = self.assign_excel(plan)
+        self.assertTrue(self.client.get(marker['workbook']['metadata_url']).json()['can_edit'])
         self.assertFalse(self.client.get(reverse('auth_session')).json()['user']['permissions']['can_administer'])
 
     def test_legacy_permission_revocation_keeps_creators_rights(self):
         plan = self.import_plan()
-        motor = self.assign_excel(plan)
+        marker = self.assign_excel(plan)
         self.editor.groups.clear()
-        metadata = self.client.get(motor['excel']['metadata_url']).json()
+        metadata = self.client.get(marker['workbook']['metadata_url']).json()
         self.assertTrue(metadata['can_edit'])
-        self.assertEqual(self.client.post(motor['excel']['save_url'], {
+        self.assertEqual(self.client.post(marker['workbook']['save_url'], {
             'revision': metadata['revision'], 'edits': [], 'operations': [],
         }, content_type='application/json').status_code, 200)
         self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
@@ -178,23 +184,23 @@ class AuthenticationPermissionTests(TestCase):
         self.client.force_login(self.reader)
         self.reader.is_active = False
         self.reader.save()
-        self.assertEqual(self.client.get(reverse('plans')).status_code, 401)
+        self.assertEqual(self.client.get(reverse('list_pdf_plans')).status_code, 401)
 
     def test_registered_user_without_groups_can_import_list_and_assign(self):
         self.client.force_login(self.no_permissions)
-        self.assertEqual(self.client.get(reverse('plans')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('list_pdf_plans')).status_code, 200)
         plan = self.import_plan(self.no_permissions)
-        motor = self.assign_excel(plan)
-        self.assertEqual(Plan.objects.count(), 1)
-        self.assertTrue(self.client.get(motor['excel']['metadata_url']).json()['can_edit'])
+        marker = self.assign_excel(plan)
+        self.assertEqual(PdfPlan.objects.count(), 1)
+        self.assertTrue(self.client.get(marker['workbook']['metadata_url']).json()['can_edit'])
 
     def test_change_permission_allows_excel_editing_for_registered_user(self):
-        self.no_permissions.user_permissions.add(Permission.objects.get(codename='change_motor', content_type__app_label='mobileApp'))
+        self.no_permissions.user_permissions.add(Permission.objects.get(codename='change_pdfmarker', content_type__app_label='mobileApp'))
         self.client.force_login(self.no_permissions)
-        self.assertEqual(self.client.get(reverse('plans')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('list_pdf_plans')).status_code, 200)
         plan = self.import_plan(self.no_permissions)
-        motor = self.assign_excel(plan)
-        metadata = self.client.get(motor['excel']['metadata_url']).json()
+        marker = self.assign_excel(plan)
+        metadata = self.client.get(marker['workbook']['metadata_url']).json()
         self.assertTrue(metadata['can_edit'])
         response = self.client.post(metadata['save_url'], {
             'revision': metadata['revision'],
@@ -202,7 +208,8 @@ class AuthenticationPermissionTests(TestCase):
             'operations': [],
         }, content_type='application/json')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.client.get(motor['excel']['preview_url']).json()['rows'][1][0], 30)
+        cells = self.client.get(marker['workbook']['cells_url'], {'sheet': 'Motor', 'row': 1, 'col': 1, 'rows': 5, 'cols': 5}).json()['cells']
+        self.assertEqual(next(c['value'] for c in cells if (c['row'], c['col']) == (2, 1)), 30)
 
     def test_superuser_has_admin_button_capability_and_existing_admin_session(self):
         response = self.login('22222222-2', 'clave-admin')
@@ -225,15 +232,17 @@ class AuthenticationPermissionTests(TestCase):
 
     def test_anonymous_access_to_every_plan_and_excel_endpoint_is_rejected(self):
         plan = self.import_plan()
-        motor = self.assign_excel(plan)
+        marker = self.assign_excel(plan)
         client = Client()
-        for url in [reverse('plans'), plan['detail_url'], plan['svg_url'], motor['excel']['url'],
-                    motor['excel']['preview_url'], motor['excel']['metadata_url'], motor['excel']['cells_url']]:
+        for url in [reverse('list_pdf_plans'), plan['detail_url'], plan['source_url'], marker['workbook']['download_url'],
+                    marker['workbook']['metadata_url'], marker['workbook']['cells_url']]:
             with self.subTest(url=url):
-                self.assertEqual(client.get(url).status_code, 401)
+                resp = client.get(url)
+                self.assertEqual(resp.status_code, 401)
+                resp.close()
         self.assertEqual(client.post(reverse('import_pdf'), {'file': pdf_upload()}).status_code, 401)
-        self.assertEqual(client.post(motor['assign_url'], {'file': xlsx_file()}).status_code, 401)
-        for url in [plan['update_url'], plan['delete_url'], plan['markers_url'], motor['excel']['save_url']]:
+        self.assertEqual(client.post(marker['assign_url'], {'file': xlsx_file()}).status_code, 401)
+        for url in [plan['update_url'], plan['delete_url'], plan['markers_url'], marker['workbook']['save_url']]:
             with self.subTest(url=url):
                 self.assertEqual(client.post(url, {}, content_type='application/json').status_code, 401)
 
@@ -244,7 +253,7 @@ class AuthenticationPermissionTests(TestCase):
         self.assertEqual(self.client.get(plan['detail_url']).json()['name'], 'Sala de bombas')
         self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
         self.assertEqual(self.client.post(plan['delete_url']).status_code, 200)
-        self.assertFalse(Plan.objects.filter(pk=plan['id']).exists())
+        self.assertFalse(PdfPlan.objects.filter(pk=plan['id']).exists())
 
     def test_plan_rename_validates_name_without_changing_saved_plan(self):
         plan = self.import_plan(self.admin)
@@ -252,73 +261,50 @@ class AuthenticationPermissionTests(TestCase):
             with self.subTest(name=name):
                 response = self.client.post(plan['update_url'], {'name': name}, content_type='application/json')
                 self.assertEqual(response.status_code, 400)
-                self.assertEqual(Plan.objects.get(pk=plan['id']).name, plan['name'])
+                self.assertEqual(PdfPlan.objects.get(pk=plan['id']).name, plan['name'])
 
-    def test_all_registered_users_can_add_persistent_cad_buttons_at_world_coordinates(self):
+    def test_all_registered_users_can_add_persistent_pdf_buttons(self):
         plan = self.import_plan(self.no_permissions)
-        reference = plan['motors'][0]
         response = self.client.post(plan['markers_url'], {
-            'svg_x': reference['svg_x'], 'svg_y': reference['svg_y'], 'name': 'Motor manual',
+            'page': 1, 'x': .4, 'y': .5, 'label': 'Motor manual',
         }, content_type='application/json')
         self.assertEqual(response.status_code, 201, response.content[:500])
-        motor = response.json()['motor']
-        self.assertEqual(motor['name'], 'Motor manual')
-        self.assertAlmostEqual(motor['x'], reference['x'])
-        self.assertAlmostEqual(motor['y'], reference['y'])
-        self.assertTrue(motor['entity_key'].startswith('manual/'))
+        marker = response.json()['marker']
+        self.assertEqual(marker['label'], 'Motor manual')
+        self.assertAlmostEqual(marker['x'], .4)
+        self.assertAlmostEqual(marker['y'], .5)
         other = Client()
         other.force_login(self.reader)
-        saved = other.get(plan['detail_url']).json()['motors']
-        self.assertEqual(len(saved), len(plan['motors']) + 1)
-        self.assertIn(motor['id'], [item['id'] for item in saved])
+        saved = other.get(plan['detail_url']).json()['markers']
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]['id'], marker['id'])
 
-    def test_cad_buttons_reject_invalid_or_outside_positions(self):
+    def test_pdf_buttons_reject_invalid_or_outside_positions(self):
         plan = self.import_plan(self.reader)
-        reference = plan['motors'][0]
-        for x, y in ((True, 2), ('10', 2), (None, 2), (float('nan'), 2), (-1e30, 1e30)):
+        for x, y in ((True, .5), ('0.5', .5), (None, .5), (float('nan'), .5), (-0.1, .5), (1.1, .5)):
             with self.subTest(x=x, y=y):
-                response = self.client.post(plan['markers_url'], {'svg_x': x, 'svg_y': y}, content_type='application/json')
+                response = self.client.post(plan['markers_url'], {'page': 1, 'x': x, 'y': y}, content_type='application/json')
                 self.assertEqual(response.status_code, 400)
-        for name in (' ', 'x' * 256, 123):
+        for name in ('x' * 121, 123):
             with self.subTest(name=name):
                 response = self.client.post(plan['markers_url'], {
-                    'svg_x': reference['svg_x'], 'svg_y': reference['svg_y'], 'name': name,
+                    'page': 1, 'x': .2, 'y': .3, 'label': name,
                 }, content_type='application/json')
                 self.assertEqual(response.status_code, 400)
-        self.assertEqual(Motor.objects.filter(plan_id=plan['id']).count(), len(plan['motors']))
-
-    def test_older_saved_svg_recovers_cad_transform_without_losing_attachments(self):
-        import re
-        plan = self.import_plan(self.reader)
-        motor = self.assign_excel(plan)
-        stored = Plan.objects.get(pk=plan['id'])
-        stored.svg = re.sub(r' data-wcs-transform="[^"]*"', '', stored.svg)
-        stored.save(update_fields=['svg'])
-        original_svg = stored.svg
-        reference = plan['motors'][0]
-        response = self.client.post(plan['markers_url'], {
-            'svg_x': reference['svg_x'], 'svg_y': reference['svg_y'], 'name': 'Motor nuevo',
-        }, content_type='application/json')
-        self.assertEqual(response.status_code, 201, response.content[:500])
-        self.assertAlmostEqual(response.json()['motor']['x'], reference['x'])
-        self.assertAlmostEqual(response.json()['motor']['y'], reference['y'])
-        stored.refresh_from_db()
-        self.assertEqual(stored.svg, original_svg)
-        self.assertEqual(Motor.objects.get(pk=motor['id']).workbook_id, motor['excel']['id'])
+        self.assertEqual(PdfMarker.objects.filter(plan_id=plan['id']).count(), 0)
 
     def test_excel_library_survives_plan_deletion_and_can_be_reused_by_reader(self):
         plan = self.import_plan(self.no_permissions)
-        motor = self.assign_excel(plan)
-        document = WorkbookDocument.objects.get(pk=motor['excel']['id'])
+        marker = self.assign_excel(plan)
+        document = WorkbookDocument.objects.get(pk=marker['workbook']['id'])
         registered = self.client.post(reverse('register_motor'), {
-            'workbook_id': document.pk, 'revision': document.revision, 'sheet': motor['sheet_name'], 'name': 'Motor reutilizable',
+            'workbook_id': document.pk, 'revision': document.revision, 'sheet': marker['sheet_name'], 'name': 'Motor reutilizable',
         }, content_type='application/json')
         self.assertEqual(registered.status_code, 201, registered.content[:400])
         record = registered.json()['motor']
         document.refresh_from_db()
         original = bytes(document.content)
-        source_path = Path(Plan.objects.get(pk=plan['id']).source.path)
-        self.assertFalse(Motor.objects.get(pk=motor['id']).excel)
+        source_path = Path(PdfPlan.objects.get(pk=plan['id']).source.path)
         self.client.force_login(self.reader)
         self.assertIn(record['id'], [item['id'] for item in self.client.get(reverse('saved_motors')).json()['motors']])
         self.assertEqual(self.client.post(plan['delete_url']).status_code, 403)
@@ -326,38 +312,21 @@ class AuthenticationPermissionTests(TestCase):
         with self.captureOnCommitCallbacks(execute=True):
             self.assertEqual(self.client.post(plan['delete_url']).status_code, 200)
         self.assertFalse(source_path.exists())
-        self.assertFalse(Motor.objects.filter(pk=motor['id']).exists())
+        self.assertFalse(PdfMarker.objects.filter(pk=marker['id']).exists())
         document.refresh_from_db()
         self.assertEqual(bytes(document.content), original)
         second_plan = self.import_plan(self.reader)
-        response = self.client.post(second_plan['motors'][0]['assign_url'], {
+        second_marker = self.client.post(
+            second_plan['markers_url'], json.dumps({'page': 1, 'x': .25, 'y': .35}), content_type='application/json',
+        ).json()['marker']
+        response = self.client.post(second_marker['assign_url'], {
             'saved_motor_id': record['id'],
         }, content_type='application/json')
         self.assertEqual(response.status_code, 200)
-        self.assertNotEqual(response.json()['motor']['excel']['id'], document.pk)
-        preview = self.client.get(response.json()['motor']['excel']['preview_url']).json()
-        self.assertEqual(preview['rows'][1][0], 15)
+        self.assertNotEqual(response.json()['marker']['workbook']['id'], document.pk)
+        cells = self.client.get(response.json()['marker']['workbook']['cells_url'], {'sheet': response.json()['marker']['sheet_name'], 'row': 1, 'col': 1, 'rows': 5, 'cols': 5}).json()['cells']
+        self.assertEqual(next(c['value'] for c in cells if (c['row'], c['col']) == (2, 1)), 15)
         self.assertTrue(WorkbookDocument.objects.filter(pk=record['workbook']['id']).exists())
-
-    def test_legacy_cad_attachment_upgrades_without_changing_original_bytes(self):
-        plan = self.import_plan(self.reader)
-        motor = self.assign_excel(plan)
-        saved = Motor.objects.get(pk=motor['id'])
-        legacy = xlsx_file()
-        original = legacy.read()
-        legacy.seek(0)
-        saved.excel.save(legacy.name, legacy, save=False)
-        saved.excel_name = legacy.name
-        saved.save(update_fields=['excel', 'excel_name'])
-        saved.workbook.delete()
-        response = self.client.get(reverse('motor_workbook_metadata', args=[saved.pk]))
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()['can_edit'])
-        saved.refresh_from_db()
-        self.assertIsNotNone(saved.workbook_id)
-        with saved.excel.open('rb') as source:
-            self.assertEqual(source.read(), original)
-        self.assertEqual(self.client.get(reverse('motor_excel_preview', args=[saved.pk])).json()['rows'][1][0], 15)
 
     def test_preview_is_bounded_and_reports_invalid_sheets(self):
         from io import BytesIO
@@ -372,23 +341,32 @@ class AuthenticationPermissionTests(TestCase):
         workbook.save(stream)
         workbook.close()
         plan = self.import_plan()
-        assign_url = plan['motors'][0]['assign_url']
+        assign_url = self.client.post(
+            plan['markers_url'], json.dumps({'page': 1, 'x': .25, 'y': .35}), content_type='application/json',
+        ).json()['marker']['assign_url']
         source = self.client.post(assign_url, {
             'file': SimpleUploadedFile('grande.xlsx', stream.getvalue()), 'action': 'inspect', 'source_sheet': 'Segunda',
         })
         self.assertEqual(source.json()['rows'][0][0], 'Otra hoja')
+        bounded = self.client.post(assign_url, {
+            'file': SimpleUploadedFile('grande.xlsx', stream.getvalue()), 'action': 'inspect', 'source_sheet': 'Grande',
+        }).json()
+        self.assertEqual(len(bounded['rows']), 20)
+        self.assertEqual(len(bounded['rows'][0]), 8)
+        self.assertEqual(bounded['sheets'], ['Grande', 'Segunda'])
         response = self.client.post(assign_url, {
             'file': SimpleUploadedFile('grande.xlsx', stream.getvalue()), 'source_sheet': 'Grande',
         })
-        url = response.json()['motor']['excel']['preview_url']
-        preview = self.client.get(url, {'sheet': 'Grande'}).json()
-        self.assertEqual(len(preview['rows']), 100)
-        self.assertEqual(len(preview['rows'][0]), 20)
-        self.assertTrue(preview['truncated'])
-        self.assertEqual(self.client.get(url, {'sheet': 'Segunda'}).status_code, 400)
-        self.assertEqual(self.client.get(url, {'sheet': 'Inexistente'}).status_code, 400)
+        cells_url = response.json()['marker']['workbook']['cells_url']
+        big_cells = self.client.get(cells_url, {'sheet': 'Grande', 'rows': 105, 'cols': 20})
+        self.assertEqual(big_cells.status_code, 400)
+        self.assertEqual(self.client.get(cells_url, {'sheet': 'Grande', 'rows': 100, 'cols': 20}).status_code, 200)
+        self.assertEqual(self.client.get(cells_url, {'sheet': 'Segunda'}).status_code, 400)
+        self.assertEqual(self.client.get(cells_url, {'sheet': 'Inexistente'}).status_code, 400)
 
     def test_authenticated_responses_are_not_cached(self):
         plan = self.import_plan()
-        for url in [reverse('auth_session'), reverse('plans'), plan['detail_url'], plan['svg_url']]:
-            self.assertIn('no-store', self.client.get(url)['Cache-Control'])
+        for url in [reverse('auth_session'), reverse('list_pdf_plans'), plan['detail_url'], plan['source_url']]:
+            resp = self.client.get(url)
+            self.assertIn('no-store', resp['Cache-Control'])
+            resp.close()

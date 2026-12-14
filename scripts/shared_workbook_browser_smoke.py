@@ -13,10 +13,8 @@ def check_browser(url, directory):
     from openpyxl import Workbook, load_workbook
     from playwright.sync_api import expect, sync_playwright
     from scripts.browser_smoke import login
-    from scripts.generate_pdf_demo import generate
-    from scripts.generate_demo import generate as generate_dxf
-    generate(directory)
-    generate_dxf(directory)
+    from scripts.generate_pdf_demo import generate as generate_pdf
+    generate_pdf(directory)
     source = Workbook()
     source.active.title = 'Inventario'
     source.active.append(['Número', 'Motor'])
@@ -136,32 +134,9 @@ def check_browser(url, directory):
                 assert workbook['Motor A']['B2'].value == 460
                 workbook.close()
             print('PASS: project export contains one complete XLSX with its listings, motor data and shared button references; no JavaScript errors', flush=True)
-            page.locator('#btnPdfBack').click()
-            page.locator('#btnGoToImportSection').click()
-            page.locator('#autocadFileInput').set_input_files(directory / 'motores_demo.dxf')
-            expect(page.locator('.motor-target')).to_have_count(3)
-            page.locator('#motorList button').first.click()
-            page.locator('#btnPreviewExcel').click()
-            expect(page.locator('#workbookEditorSheet')).to_have_value('Motor 1')
-            expect(page.locator('.wbe-sheet-chart')).to_have_count(2)
-            page.locator('#workbookEditorClose').click()
-            page.locator('#btnAssignExcelCorner').click()
-            expect(page.locator('#excelSheetAssignment')).to_be_visible()
-            page.locator('#btnAssignSavedMotorSheet').click()
-            expect(page.locator('#savedMotorPicker')).to_be_visible()
-            page.locator('#savedMotorPicker button').filter(has_text='Usar en botón seleccionado').click()
-            expect(page.locator('#workbookEditorSheet')).to_have_value('Compresor 460')
-            page.locator('#workbookEditorClose').click()
-            page.locator('#motorList button').nth(1).click()
-            page.locator('#btnAssignExcelCorner').click()
-            expect(page.locator('#btnAssignBlankSheet')).to_be_enabled()
-            page.locator('#btnAssignBlankSheet').click()
-            expect(page.locator('.wbe-sheet-chart')).to_have_count(2)
-            page.screenshot(path=str(ROOT / '.test-artifacts/shared-dxf-template.png'), animations='disabled')
             assert not errors, errors
-            print('PASS: DXF uses the same assignment picker, preserves blank form charts and incorporates saved motors into the drawing workbook', flush=True)
-            from scripts.browser_smoke import check_login_without_cad_module
-            check_login_without_cad_module(browser, url)
+            from scripts.browser_smoke import check_login_without_pdf_module
+            check_login_without_pdf_module(browser, url)
         finally:
             browser.close()
 

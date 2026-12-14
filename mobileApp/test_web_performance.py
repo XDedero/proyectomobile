@@ -9,10 +9,8 @@ from django.test import RequestFactory, SimpleTestCase, TestCase, override_setti
 from django.test.utils import CaptureQueriesContext
 
 from . import pwa
-from .access import capabilities
-from .models import PdfPlan, Plan, PlanEditGrant, SavedProject, UserProfile, WorkbookDocument
+from .models import PdfPlan, PlanEditGrant, SavedProject, UserProfile, WorkbookDocument
 from .plan_workbook import empty_workbook
-from .views import plan_data
 from .web_performance import CompressTextMiddleware
 
 
@@ -68,26 +66,9 @@ class PlanReadTests(TestCase):
     def setUpTestData(cls):
         cls.user = get_user_model().objects.create_user('web-performance')
         cls.book = WorkbookDocument.objects.create(name='Plan.xlsx', content=empty_workbook(), plan_mode='template', updated_by=cls.user)
-        cls.svg = '<svg xmlns="http://www.w3.org/2000/svg"><!--' + 'x' * 100000 + '--></svg>'
-        cls.plan = Plan.objects.create(name='Plano grande', source='plans/fixture.dxf', size=100,
-                                       svg=cls.svg, workbook=cls.book, imported_by=cls.user)
 
     def setUp(self):
         self.client.force_login(self.user)
-
-    def test_metadata_omits_the_drawing_from_sql_and_preserves_the_entire_response(self):
-        expected = plan_data(Plan.objects.get(pk=self.plan.pk))
-        expected['permissions'] = capabilities(self.user, self.plan)
-        with CaptureQueriesContext(connection) as queries:
-            response = self.client.get('/api/plans/')
-        self.assertEqual(response.json(), json.loads(JsonResponse({'plans': [expected]}).content))
-        self.assertFalse(any('"mobileApp_plan"."svg"' in item['sql'] for item in queries))
-        with CaptureQueriesContext(connection) as queries:
-            detail = self.client.get(f'/api/plans/{self.plan.pk}/')
-        self.assertEqual(detail.json()['id'], self.plan.pk)
-        self.assertFalse(any('"mobileApp_plan"."svg"' in item['sql'] for item in queries))
-        source = self.client.get(f'/api/plans/{self.plan.pk}/drawing.svg')
-        self.assertEqual(source.content.decode(), self.svg)
 
     def test_workbook_permissions_do_not_read_the_excel_binary_a_second_time(self):
         with CaptureQueriesContext(connection) as queries:
@@ -95,7 +76,6 @@ class PlanReadTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['id'], self.book.pk)
         self.assertEqual(sum('"mobileApp_workbookdocument"."content"' in item['sql'] for item in queries), 1)
-        self.assertFalse(any('"mobileApp_plan"."svg"' in item['sql'] for item in queries))
 
     def test_saved_library_reads_worker_grants_in_one_query_and_rechecks_changes(self):
         UserProfile.objects.create(user=self.user, rut='11111111-1', role=UserProfile.Role.WORKER)

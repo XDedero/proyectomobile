@@ -12,10 +12,10 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from openpyxl import load_workbook
 
-from .models import Motor, PdfMarker, PdfPlan, SavedMotor, WorkbookDocument
+from .models import PdfMarker, PdfPlan, SavedMotor, WorkbookDocument
 from .motor_service import inspect_motor, read_origin, template_bytes, single_sheet
 from .test_pdf import pdf_upload
-from .tests import dxf_file, plan_fixture
+from .tests import plan_fixture
 from .workbook_service import edited_document
 
 
@@ -91,16 +91,6 @@ class SavedMotorTests(TestCase):
         self.assertEqual(metadata['sheets'][0]['layout']['presentation'], 'form')
         self.assertIsNone(self.cell(first['workbook']['id'], 'G10'))
         self.assertIsNone(self.cell(first['workbook']['id'], 'C39'))
-
-    def test_detected_and_manually_added_dxf_motors_have_independent_empty_forms(self):
-        plan = plan_fixture(self.client, 'dxf', dxf_file()).json()
-        ids = [motor['excel']['id'] for motor in plan['motors']]
-        self.assertEqual(len(set(ids)), 1)
-        reference = plan['motors'][0]
-        manual = self.post(plan['markers_url'], {'name': 'Motor nuevo', 'svg_x': reference['svg_x'], 'svg_y': reference['svg_y']}).json()['motor']
-        self.assertIn(manual['excel']['id'], ids)
-        self.assertNotIn(manual['sheet_name'], [motor['sheet_name'] for motor in plan['motors']])
-        self.assertFalse(inspect_motor(single_sheet(self.file(manual['excel']['download_url']), manual['sheet_name']))[1])
 
     def test_empty_forms_and_missing_names_cannot_be_registered(self):
         _, marker = self.marker()
@@ -289,8 +279,15 @@ class SavedMotorTests(TestCase):
         document = WorkbookDocument.objects.get(pk=first['workbook']['id'])
         PdfPlan.objects.filter(pk=plan['id']).update(listing=document)
         PdfMarker.objects.filter(pk=second['id']).update(workbook=document)
+        from unittest.mock import patch
         module = import_module('mobileApp.migrations.0007_workbookdocument_is_motor_and_more')
-        module.independent_existing_motors(apps, None)
+        empty_map = {
+            'Plan': type('EmptyPlan', (), {'objects': PdfPlan.objects.none()}),
+            'Motor': type('EmptyMotor', (), {'objects': PdfMarker.objects.none()}),
+        }
+        real_get_model = apps.get_model
+        with patch.object(apps, 'get_model', side_effect=lambda app, name: empty_map[name] if name in empty_map else real_get_model(app, name)):
+            module.independent_existing_motors(apps, None)
         ids = list(PdfMarker.objects.filter(plan_id=plan['id']).values_list('workbook_id', flat=True))
         self.assertEqual(len(set(ids+[document.pk])), 3)
         self.assertEqual([bytes(WorkbookDocument.objects.get(pk=pk).content) for pk in ids], [bytes(document.content)]*2)

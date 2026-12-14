@@ -13,7 +13,7 @@ from .access import api_permissions, is_administrator
 from .accounts import can_edit_user, is_primary_administrator, normalize_rut, user_data
 from .company_brand import brand_context, normalize_logo
 from .models import (ButtonCategory, Company, CompanyAccount, CompanyAdminSetup, CompanyAudit, CompanyBrand,
-                     PlanRole, PlanRoleGroup, Plan, PdfPlan, RELONCAVI_COMPANY_ID)
+                     PlanRole, PlanRoleGroup, PdfPlan, RELONCAVI_COMPANY_ID)
 from .pdf_views import error_response, json_body
 from .pwa import asset_version
 
@@ -152,14 +152,12 @@ def management_data(request):
         'roles': [{'id': r.pk, 'name': r.name, 'description': r.description,
                    **{key: getattr(r, key) for key in ('can_view', 'can_export', 'can_create', 'all_plans')},
                    'users': list(r.users.values_list('pk', flat=True)),
-                   'plans': [*[f'dxf:{pk}' for pk in r.cad_plans.values_list('pk', flat=True)],
-                             *[f'pdf:{pk}' for pk in r.pdf_plans.values_list('pk', flat=True)]]}
-                  for r in PlanRole.objects.prefetch_related('users', 'cad_plans', 'pdf_plans')],
+                   'plans': [f'pdf:{pk}' for pk in r.pdf_plans.values_list('pk', flat=True)]}
+                  for r in PlanRole.objects.prefetch_related('users', 'pdf_plans')],
         'groups': [{'id': g.pk, 'name': g.name, 'roles': list(g.roles.values_list('pk', flat=True)),
                     'users': list(g.users.values_list('pk', flat=True))} for g in PlanRoleGroup.objects.prefetch_related('roles', 'users')],
-        'plans': [{'id': f'{kind}:{pk}', 'name': name, 'kind': kind.upper()}
-                  for kind, model in [('pdf', PdfPlan), ('dxf', Plan)]
-                  for pk, name in model.objects.values_list('pk', 'name')],
+        'plans': [{'id': f'pdf:{pk}', 'name': name, 'kind': 'PDF'}
+                  for pk, name in PdfPlan.objects.filter(draft_of__isnull=True).values_list('pk', 'name')],
         'categories': [category_data(c) for c in ButtonCategory.objects.all()],
     })
 
@@ -200,22 +198,21 @@ def manage_role(request):
                 if type(data.get(key)) is not bool:
                     raise ValidationError('Revise las opciones del rol.')
                 setattr(role, key, data[key])
-            role.full_clean(exclude=['users', 'cad_plans', 'pdf_plans'])
+            role.full_clean(exclude=['users', 'pdf_plans'])
             role.save()
             role.users.set(selected_ids(data, 'users', get_user_model()))
             plans = data.get('plans', [])
             if not isinstance(plans, list) or any(not isinstance(pk, str) for pk in plans):
                 raise ValidationError('La selección de planos no es válida.')
-            for kind, model, relation in [('dxf', Plan, role.cad_plans), ('pdf', PdfPlan, role.pdf_plans)]:
-                ids = [pk.split(':')[1] for pk in plans if pk.startswith(kind + ':')]
-                if any(not pk.isdecimal() for pk in ids):
-                    raise ValidationError('Un plano seleccionado no es válido.')
-                records = model.objects.filter(pk__in=ids)
-                if records.count() != len(set(ids)):
-                    raise ValidationError('Un plano seleccionado ya no existe.')
-                relation.set(records)
-            if any(not pk.startswith(('pdf:', 'dxf:')) for pk in plans):
+            if any(not pk.startswith('pdf:') for pk in plans):
                 raise ValidationError('Un formato de plano no es válido.')
+            ids = [pk.split(':', 1)[1] for pk in plans]
+            if any(not pk.isdecimal() for pk in ids):
+                raise ValidationError('Un plano seleccionado no es válido.')
+            records = PdfPlan.objects.filter(pk__in=ids)
+            if records.count() != len(set(ids)):
+                raise ValidationError('Un plano seleccionado ya no existe.')
+            role.pdf_plans.set(records)
         return JsonResponse({'id': role.pk})
     except (ValidationError, IntegrityError) as exc:
         return error_response(exc if isinstance(exc, ValidationError) else 'Ya existe un rol con ese nombre.')

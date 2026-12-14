@@ -8,7 +8,7 @@ from django.urls import reverse
 
 from .models import ButtonCategory, PdfPlan, UserProfile
 from .test_pdf import pdf_upload
-from .tests import dxf_file, plan_fixture
+from .tests import plan_fixture
 
 
 @override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
@@ -38,25 +38,24 @@ class ApplicationRolePermissionsTests(TestCase):
 
     def import_plan(self, user, kind='pdf'):
         self.client.force_login(user)
-        result = plan_fixture(self.client, kind, pdf_upload() if kind == 'pdf' else dxf_file())
-        self.assertEqual(result.status_code, 201 if kind == 'pdf' else 200, result.content[:300])
+        result = plan_fixture(self.client, kind, pdf_upload())
+        self.assertEqual(result.status_code, 201, result.content[:300])
         return result.json()
 
-    def test_viewer_can_import_both_formats_but_cannot_edit_save_or_delete_them(self):
-        for kind in ('pdf', 'dxf'):
-            plan = self.import_plan(self.viewer, kind)
-            self.assertFalse(plan['permissions']['can_assign'])
-            self.assertFalse(plan['permissions']['can_copy_button'])
-            self.assertFalse(plan['permissions']['can_save_plan'])
-            for url, data in [(plan['update_url'], {'name': 'Prohibido'}),
-                              (plan['save_project_url'], {}), (plan['delete_url'], {}),
-                              (plan['markers_url'], {'page': 1, 'x': .2, 'y': .3}),
-                              (plan['workbook_url'], {'action': 'template'}),
-                              (plan['assign_listing_url'], {'action': 'add'})]:
-                with self.subTest(kind=kind, url=url):
-                    self.assertEqual(self.post(url, data).status_code, 403)
-            self.assertEqual(self.client.get(plan['detail_url']).status_code, 200)
-            self.assertEqual(self.client.get(plan['export_project_url']).status_code, 403)
+    def test_viewer_can_import_pdf_but_cannot_edit_save_or_delete_it(self):
+        plan = self.import_plan(self.viewer)
+        self.assertFalse(plan['permissions']['can_assign'])
+        self.assertFalse(plan['permissions']['can_copy_button'])
+        self.assertFalse(plan['permissions']['can_save_plan'])
+        for url, data in [(plan['update_url'], {'name': 'Prohibido'}),
+                          (plan['save_project_url'], {}), (plan['delete_url'], {}),
+                          (plan['markers_url'], {'page': 1, 'x': .2, 'y': .3}),
+                          (plan['workbook_url'], {'action': 'template'}),
+                          (plan['assign_listing_url'], {'action': 'add'})]:
+            with self.subTest(url=url):
+                self.assertEqual(self.post(url, data).status_code, 403)
+        self.assertEqual(self.client.get(plan['detail_url']).status_code, 200)
+        self.assertEqual(self.client.get(plan['export_project_url']).status_code, 403)
         self.assertEqual(self.client.get(reverse('saved_projects'), {'mine': '1'}).status_code, 403)
         self.assertFalse(self.client.get(reverse('auth_session')).json()['user']['permissions']['can_history'])
 
@@ -76,56 +75,54 @@ class ApplicationRolePermissionsTests(TestCase):
         self.assertEqual(self.post(book['save_url'], {'revision': 1}).status_code, 403)
         self.assertEqual(self.client.get(book['download_url']).status_code, 403)
 
-    def test_readers_see_the_creator_of_a_published_pdf_and_dxf(self):
+    def test_readers_see_the_creator_of_a_published_pdf(self):
         self.worker.first_name, self.worker.last_name = 'Andrea', 'Vera'
         self.worker.save(update_fields=['first_name', 'last_name'])
-        for kind in ('pdf', 'dxf'):
-            with self.subTest(kind=kind):
-                plan = self.import_plan(self.worker, kind)
-                self.assertEqual(plan['owner_name'], 'Andrea Vera')
-                draft = self.post(plan['draft_url']).json()['plan']
-                self.assertEqual(draft['owner_name'], 'Andrea Vera')
-                self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
-                self.client.force_login(self.viewer)
-                detail = self.client.get(plan['detail_url'])
-                self.assertEqual(detail.status_code, 200)
-                self.assertEqual(detail.json()['owner_name'], 'Andrea Vera')
+        plan = self.import_plan(self.worker)
+        self.assertEqual(plan['owner_name'], 'Andrea Vera')
+        draft = self.post(plan['draft_url']).json()['plan']
+        self.assertEqual(draft['owner_name'], 'Andrea Vera')
+        self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+        self.client.force_login(self.viewer)
+        detail = self.client.get(plan['detail_url'])
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()['owner_name'], 'Andrea Vera')
 
     def test_worker_reads_shared_plans_and_edits_own_plans(self):
-        for kind in ('pdf', 'dxf'):
-            foreign = self.import_plan(self.other, kind)
-            self.assertEqual(self.post(foreign['save_project_url']).status_code, 200)
-            self.client.force_login(self.worker)
-            response = self.client.get(foreign['detail_url'])
-            self.assertEqual(response.status_code, 200)
-            rights = response.json()['permissions']
-            for permission in ('can_assign', 'can_copy_button', 'can_save_plan', 'can_export', 'can_delete_plan'):
-                self.assertFalse(rights[permission], permission)
-            self.assertEqual(self.post(foreign['update_url'], {'name': 'Compartido'}).status_code, 403)
-            self.assertEqual(self.post(foreign['save_project_url']).status_code, 403)
-            self.assertEqual(self.post(foreign['markers_url'], {'origin': 'copy', 'copy_button_id': 1}).status_code, 403)
-            self.assertEqual(self.post(foreign['delete_url']).status_code, 403)
-            self.assertEqual(self.client.get(foreign['export_project_url']).status_code, 403)
-            clear = reverse('clear_local_project', args=[kind, foreign['id']])
-            self.assertEqual(self.post(clear).status_code, 403)
-            book = foreign['workbook']
-            response = self.client.get(book['metadata_url'])
-            self.assertEqual(response.status_code, 200)
-            self.assertFalse(response.json()['can_edit'])
-            self.assertFalse(response.json()['can_export'])
-            for url in (book['download_url'], book['csv_url']):
-                self.assertEqual(self.client.get(url).status_code, 403)
-            self.assertEqual(self.post(book['save_url'], {'revision': book['revision']}).status_code, 403)
-            self.assertEqual(self.post(reverse('register_piece'), {'workbook_id': book['id']}).status_code, 403)
-            self.client.force_login(self.admin)
-            self.assertTrue(self.client.get(foreign['detail_url']).json()['permissions']['can_copy_button'])
-            metadata = self.client.get(book['metadata_url']).json()
-            self.assertTrue(metadata['can_edit'])
-            self.assertTrue(metadata['can_export'])
-            own = self.import_plan(self.worker, kind)
-            self.assertTrue(own['permissions']['can_copy_button'])
-            self.assertEqual(self.post(own['save_project_url']).status_code, 200)
-            self.assertEqual(self.post(own['delete_url']).status_code, 200)
+        kind = 'pdf'
+        foreign = self.import_plan(self.other, kind)
+        self.assertEqual(self.post(foreign['save_project_url']).status_code, 200)
+        self.client.force_login(self.worker)
+        response = self.client.get(foreign['detail_url'])
+        self.assertEqual(response.status_code, 200)
+        rights = response.json()['permissions']
+        for permission in ('can_assign', 'can_copy_button', 'can_save_plan', 'can_export', 'can_delete_plan'):
+            self.assertFalse(rights[permission], permission)
+        self.assertEqual(self.post(foreign['update_url'], {'name': 'Compartido'}).status_code, 403)
+        self.assertEqual(self.post(foreign['save_project_url']).status_code, 403)
+        self.assertEqual(self.post(foreign['markers_url'], {'origin': 'copy', 'copy_button_id': 1}).status_code, 403)
+        self.assertEqual(self.post(foreign['delete_url']).status_code, 403)
+        self.assertEqual(self.client.get(foreign['export_project_url']).status_code, 403)
+        clear = reverse('clear_local_project', args=[kind, foreign['id']])
+        self.assertEqual(self.post(clear).status_code, 403)
+        book = foreign['workbook']
+        response = self.client.get(book['metadata_url'])
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['can_edit'])
+        self.assertFalse(response.json()['can_export'])
+        for url in (book['download_url'], book['csv_url']):
+            self.assertEqual(self.client.get(url).status_code, 403)
+        self.assertEqual(self.post(book['save_url'], {'revision': book['revision']}).status_code, 403)
+        self.assertEqual(self.post(reverse('register_piece'), {'workbook_id': book['id']}).status_code, 403)
+        self.client.force_login(self.admin)
+        self.assertTrue(self.client.get(foreign['detail_url']).json()['permissions']['can_copy_button'])
+        metadata = self.client.get(book['metadata_url']).json()
+        self.assertTrue(metadata['can_edit'])
+        self.assertTrue(metadata['can_export'])
+        own = self.import_plan(self.worker, kind)
+        self.assertTrue(own['permissions']['can_copy_button'])
+        self.assertEqual(self.post(own['save_project_url']).status_code, 200)
+        self.assertEqual(self.post(own['delete_url']).status_code, 200)
 
     def test_history_contains_saved_drawings_created_by_current_user_only(self):
         own = self.import_plan(self.worker)

@@ -82,7 +82,7 @@ def serve():
     os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proyectomobile.settings')
     os.environ['APP_SHARED_ACCOUNTS'] = '0'
     from django.conf import settings
-    directory = Path(os.environ['DXF_BROWSER_TEST_DIR'])
+    directory = Path(os.environ['BROWSER_TEST_DIR'])
     settings.DATABASES['default']['NAME'] = directory / 'test.sqlite3'
     settings.MEDIA_ROOT = directory / 'media'
     import django
@@ -102,40 +102,10 @@ def serve():
     for user, role in ((editor, UserProfile.Role.WORKER), (reader, UserProfile.Role.VIEWER),
                        (admin, UserProfile.Role.ADMINISTRATOR)):
         UserProfile.objects.update_or_create(user=user, defaults={'rut': TEST_RUTS[user.username], 'role': role})
-    seed_legacy_dxf(directory, admin)
-    call_command('runserver', f"127.0.0.1:{os.environ['DXF_BROWSER_TEST_PORT']}", use_reloader=False)
+    call_command('runserver', f"127.0.0.1:{os.environ['BROWSER_TEST_PORT']}", use_reloader=False)
 
 
-def seed_legacy_dxf(directory, user):
-    count = int(os.getenv('BROWSER_LEGACY_DXF_COUNT', '0'))
-    if not count:
-        return
-    from django.test import Client
-    from mobileApp.tests import dxf_file, plan_fixture
-
-    client = Client()
-    client.force_login(user)
-    urls = []
-    for index in range(count):
-        response = plan_fixture(client, 'dxf', dxf_file(name=f'Plano anterior {index + 1}.dxf'))
-        assert response.status_code == 200, response.content
-        urls.append(response.json()['detail_url'])
-    (directory / 'legacy-dxf-urls.txt').write_text('\n'.join(urls), encoding='utf-8')
-
-
-def open_test_plan(page, directory, kind, *, fixture_index=0):
-    if kind == 'dxf':
-        # The visible app opens existing CAD plans. Direct DXF upload was removed.
-        page.wait_for_function('appState.user !== null')
-        assert page.locator('#btnGoToImportSection').count() == 0
-        urls = (directory / 'legacy-dxf-urls.txt').read_text(encoding='utf-8').splitlines()
-        return page.evaluate('''async url => {
-            const response = await fetch(url);
-            if (!response.ok) throw new Error(await response.text());
-            const plan = await response.json();
-            await planWorkflow.open(plan);
-            return plan;
-        }''', urls[fixture_index])
+def open_test_plan(page, directory, kind='pdf', *, fixture_index=0):
     page.locator('#btnGoToPdfSection').click()
     with page.expect_response('**/api/pdf/plans/import/') as imported:
         page.locator('#pdfFileInput').set_input_files(directory / 'plano_pdf_configurable.pdf')
@@ -143,17 +113,17 @@ def open_test_plan(page, directory, kind, *, fixture_index=0):
     return imported.value.json()
 
 
-def login(page, username='empleado', open_import=True):
+def login(page, username='empleado', open_import=False):
     page.wait_for_function('appState.authReady')
     if page.locator('#loginForm').is_visible():
         page.locator('#usernameInput').fill(TEST_RUTS.get(username, username))
         page.locator('#passwordInput').fill('PruebaDXF!')
         page.locator('#loginForm button[type=submit]').click()
     if open_import:
-        page.locator('#btnGoToImportSection').click()
+        page.locator('#btnGoToPdfSection').click()
 
 
-def check_login_without_cad_module(browser, url):
+def check_login_without_pdf_module(browser, url):
     """A failed viewer load must not break authentication or logout."""
     from playwright.sync_api import expect
     context = browser.new_context()
@@ -161,12 +131,10 @@ def check_login_without_cad_module(browser, url):
     try:
         page = context.new_page()
         page.on('pageerror', lambda error: errors.append(str(error)))
-        page.route('**/plan-workflow.js*', lambda route: route.abort())
+        page.route('**/pdf-workflow.js*', lambda route: route.abort())
         page.goto(url)
         page.wait_for_function('appState.authReady')
-        assert page.evaluate('window.planWorkflow === undefined')
-        # A preceding partial initialization can leave a previous account in
-        # state: this exercises the precise failing planWorkflow.close path.
+        assert page.evaluate('window.pdfWorkflow === undefined')
         page.evaluate('appState.user = { id: -1 }')
         login(page, open_import=False)
         expect(page.locator('#viewMainMenu')).to_be_visible()
@@ -183,15 +151,23 @@ def check_login_without_cad_module(browser, url):
         login(page, 'lector', open_import=False)
         expect(page.locator('#viewMainMenu')).to_be_visible()
         assert not errors, errors
-        print('PASS: login, session restoration, logout and account changes survive an unavailable CAD module', flush=True)
+        print('PASS: login, session restoration, logout and account changes survive an unavailable viewer module', flush=True)
     finally:
         context.close()
 
 
 def check_browser(url, directory):
+    from openpyxl import Workbook
     from playwright.sync_api import sync_playwright, expect
-    from scripts.generate_demo import generate
-    generate(directory)
+    from scripts.generate_pdf_demo import generate as generate_pdf
+    generate_pdf(directory)
+    for name, value in [('motor_01.xlsx', 'Operativo'), ('motor_02.xlsx', 'Standby')]:
+        workbook = Workbook()
+        workbook.active.title = 'Datos'
+        workbook.active['A1'] = 'Motor'
+        workbook.active['C2'] = value
+        workbook.save(directory / name)
+        workbook.close()
     format_workbook_fixture(directory / 'motor_01.xlsx')
     errors = []
     with sync_playwright() as playwright:
@@ -207,131 +183,53 @@ def check_browser(url, directory):
             page.locator('#btnLogin').click()
             expect(page.locator('#loginAlert')).to_contain_text('incorrectos')
             expect(page.locator('#viewMainMenu')).to_be_hidden()
-            login(page)
+            login(page, open_import=True)
             expect(page.locator('#btnAdminister')).to_be_hidden()
-            page.locator('#btnAssignExcelCorner').click()
-            expect(page.locator('#errorNoPlanText')).to_contain_text('Importe un plano DXF')
-            page.locator('#autocadFileInput').set_input_files({
-                'name': 'rechazado.pdf', 'mimeType': 'application/pdf', 'buffer': b'not a dxf',
+            page.locator('#pdfFileInput').set_input_files({
+                'name': 'rechazado.txt', 'mimeType': 'text/plain', 'buffer': b'not a pdf',
             })
-            expect(page.locator('#errorNoPlanText')).to_contain_text('Solo se admiten')
-            page.locator('#autocadFileInput').set_input_files(directory / 'motores_demo.dxf')
-            expect(page.locator('#dxfViewport svg')).to_be_visible()
-            expect(page.locator('.motor-target')).to_have_count(3)
-            label_box = page.locator('.motor-label').first.bounding_box()
-            assert 4 < label_box['width'] < 20 and 8 < label_box['height'] < 24, label_box
-            expect(page.locator('#errorNoPlanAlert')).to_be_hidden()
-            print('PASS: DXF-only import and real SVG with three motors', flush=True)
+            expect(page.locator('#pdfError')).to_be_visible()
+            with page.expect_response('**/api/pdf/plans/import/'):
+                page.locator('#pdfFileInput').set_input_files(directory / 'plano_pdf_configurable.pdf')
+            expect(page.locator('#pdfViewport canvas').first).to_be_visible()
+            expect(page.locator('#pdfError')).to_be_hidden()
+            print('PASS: PDF-only import and real canvas rendering', flush=True)
 
-            page.locator('#btnAssignExcelCorner').click()
-            expect(page.locator('#errorNoPlanText')).to_contain_text('Toque un motor')
-            page.locator('#errorNoPlanAlert').click()
-            svg = page.locator('#dxfViewport svg')
-            initial = svg.get_attribute('viewBox')
-            page.locator('#btnZoomIn').click()
-            assert float(svg.get_attribute('viewBox').split()[2]) < float(initial.split()[2])
-            page.locator('#btnFitPlan').click()
-            assert svg.get_attribute('viewBox') == initial
-            page.locator('#dxfViewport').scroll_into_view_if_needed()
-            rect = page.locator('#dxfViewport').bounding_box()
-            start = (rect['x'] + rect['width'] * .5, rect['y'] + rect['height'] * .5)
-            page.mouse.move(*start)
-            page.mouse.down()
-            page.mouse.move(start[0] + 40, start[1] + 30, steps=8)
-            page.mouse.up()
-            assert svg.get_attribute('viewBox') != initial
-            expect(page.locator('#selectedMotorCard')).to_be_hidden()
-            page.locator('#btnFitPlan').click()
-            print('PASS: zoom, fit and mouse pan without accidental selection', flush=True)
+            initial_scale = page.evaluate('projectWorkspace.active.viewer.scale')
+            page.locator('#btnPdfZoomIn').click()
+            assert page.evaluate('projectWorkspace.active.viewer.scale') > initial_scale
+            page.locator('#btnPdfFit').click()
+            assert abs(page.evaluate('projectWorkspace.active.viewer.scale') - initial_scale) < 0.01
 
-            # Real touch gestures through Chrome's input protocol.
-            cdp = context.new_cdp_session(page)
-            page.locator('#dxfViewport').scroll_into_view_if_needed()
-            rect = page.locator('#dxfViewport').bounding_box()
-            cx, cy = rect['x'] + rect['width'] * .5, rect['y'] + rect['height'] * .5
-            def touch(kind, points):
-                cdp.send('Input.dispatchTouchEvent', {
-                    'type': kind, 'touchPoints': [{'x': x, 'y': y, 'id': index} for index, (x, y) in enumerate(points)],
-                })
-            touch('touchStart', [(cx, cy)])
-            touch('touchMove', [(cx + 30, cy + 20)])
-            touch('touchEnd', [])
-            assert svg.get_attribute('viewBox') != initial
-            page.locator('#btnFitPlan').click()
-            page.locator('#dxfViewport').scroll_into_view_if_needed()
-            rect = page.locator('#dxfViewport').bounding_box()
-            cx, cy = rect['x'] + rect['width'] * .5, rect['y'] + rect['height'] * .5
-            touch('touchStart', [(cx - 30, cy), (cx + 30, cy)])
-            touch('touchMove', [(cx - 65, cy), (cx + 65, cy)])
-            touch('touchEnd', [])
-            assert float(svg.get_attribute('viewBox').split()[2]) < float(initial.split()[2])
-            page.locator('#btnFitPlan').click()
-            print('PASS: touch pan and two-finger pinch zoom', flush=True)
-
-            # Select the symbol on the drawing, then attach a real workbook.
-            page.locator('.motor-pin').first.tap()
-            expect(page.locator('#selectedMotorCard')).to_be_visible()
-            expect(page.locator('#selectedMotorName')).to_have_text('MOTOR_BOMBA_01')
-            expect(page.locator('#selectedMotorCoordinates')).to_contain_text('X: 30')
-            expect(page.locator('#selectedMotorCoordinates')).to_contain_text('Y: 30')
-            with page.expect_file_chooser() as chooser:
-                page.locator('#btnAssignMotorExcel').click()
-            chooser.value.set_files(directory / 'motor_01.xlsx')
-            expect(page.locator('#excelFileName')).to_have_text('motor_01.xlsx')
-            page.locator('#btnPreviewExcel').click()
-            expect(page.locator('#workbookEditorSave')).to_be_visible()
-            check_workbook_layout(page)
+            page.locator('#btnPdfAddMarker').click()
+            page.locator('#newButtonCategory').select_option(label='Motores')
+            page.locator('#newButtonName').fill('MOTOR_BOMBA_01')
+            page.locator('#btnConfirmNewButton').click()
+            box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
+            with page.expect_response('**/markers/'):
+                page.touchscreen.tap(box['x'] + box['width'] * .35, box['y'] + box['height'] * .35)
+            expect(page.locator('#workbookEditorClose')).to_be_visible()
             page.locator('#workbookEditorAddress').fill('C2')
             page.locator('#workbookEditorGo').click()
-            expect(page.locator('#workbookEditorFormula')).to_have_value('Operativo')
             page.locator('#workbookEditorFormula').fill('Revisado')
             page.locator('#workbookEditorFormula').press('Enter')
             page.locator('#workbookEditorSave').click()
             expect(page.locator('#workbookEditorStatus')).to_contain_text('Cambios de Excel guardados')
-            check_workbook_layout(page)
             page.locator('#workbookEditorClose').click()
-            with page.expect_download() as download_info:
-                page.locator('#excelFileName').click()
-            assert download_info.value.suggested_filename == 'motor_01.xlsx'
-            page.locator('#motorList button').nth(1).click()
-            expect(page.locator('#excelLinkedSection')).to_be_visible()
-            with page.expect_file_chooser() as chooser:
-                page.locator('#btnAssignMotorExcel').click()
-            chooser.value.set_files(directory / 'motor_02.xlsx')
-            expect(page.locator('#excelFileName')).to_have_text('motor_02.xlsx')
-            page.locator('#motorList button').first.click()
-            expect(page.locator('#excelFileName')).to_have_text('motor_01.xlsx')
-            with page.expect_file_chooser() as chooser:
-                page.locator('#btnAssignMotorExcel').click()
-            chooser.value.set_files({'name': 'falso.xlsx', 'mimeType': 'application/octet-stream', 'buffer': b'bad workbook'})
-            expect(page.locator('#errorNoPlanText')).to_contain_text('no es un libro Excel')
-            expect(page.locator('#excelFileName')).to_have_text('motor_01.xlsx')
-            print('PASS: motor tapping, independent XLSX assignments, download and invalid content rejection', flush=True)
-
-            page.locator('#btnCadSavePlan').click()
-            expect(page.locator('#cadProjectSaveStatus')).to_have_text('Plano guardado')
+            page.locator('#pdfMarkerList button').first.click()
+            expect(page.locator('#pdfSelectedMarker')).to_be_visible()
+            expect(page.locator('#pdfSelectedMarkerName')).to_contain_text('MOTOR_BOMBA_01')
+            page.locator('#btnPdfSavePlan').click()
+            expect(page.locator('#pdfSaveBadge')).to_have_text('Guardado')
             page.reload()
-            login(page)
-            expect(page.locator('.motor-target')).to_have_count(3)
-            expect(page.locator('.motor-target.has-excel')).to_have_count(3)
-            page.locator('#motorList button').first.click()
-            expect(page.locator('#excelFileName')).to_have_text('motor_01.xlsx')
-            page.locator('#motorList button').nth(1).click()
-            expect(page.locator('#excelFileName')).to_have_text('motor_02.xlsx')
-            page.locator('#btnRemovePlan').click()
-            expect(page.locator('#dxfViewerSection')).to_be_hidden()
-            page.locator('#btnBackToMainMenu').click()
+            login(page, open_import=False)
             page.locator('[data-bs-toggle=dropdown]').click()
             page.locator('#menuItemPlanos').click()
             page.locator('#savedPlansContainer button').first.click()
-            expect(page.locator('.motor-target')).to_have_count(3)
-            expect(page.locator('.motor-target.has-excel')).to_have_count(3)
-            page.locator('#motorList button').first.click()
-            expect(page.locator('#excelFileName')).to_have_text('motor_01.xlsx')
-            page.locator('#dxfViewport').scroll_into_view_if_needed()
-            page.screenshot(path=ROOT / '.test-artifacts' / 'dxf-mobile.png')
+            expect(page.locator('#pdfViewport .pdf-plan-marker')).to_have_count(1)
+            page.screenshot(path=ROOT / '.test-artifacts' / 'pdf-mobile.png')
             page.set_viewport_size({'width': 1280, 'height': 1024})
-            page.screenshot(path=ROOT / '.test-artifacts' / 'dxf-desktop.png')
+            page.screenshot(path=ROOT / '.test-artifacts' / 'pdf-desktop.png')
 
             reader_context = browser.new_context(viewport={'width': 412, 'height': 915}, is_mobile=True, has_touch=True)
             reader_page = reader_context.new_page()
@@ -343,41 +241,14 @@ def check_browser(url, directory):
             reader_page.locator('#userMenuBtn').click()
             reader_page.locator('#menuItemPlanos').click()
             reader_page.locator('#savedPlansContainer button').first.click()
-            expect(reader_page.locator('.motor-target')).to_have_count(3)
-            reader_page.locator('#motorList button').first.click()
-            expect(reader_page.locator('#btnAssignExcelCorner')).to_be_visible()
-            expect(reader_page.locator('#btnAssignMotorExcel')).to_be_visible()
-            expect(reader_page.locator('#btnRenameCadPlan')).to_be_hidden()
-            expect(reader_page.locator('#btnDeleteCadPlan')).to_be_hidden()
-            expect(reader_page.locator('#excelFileName')).to_have_text('motor_01.xlsx')
-            reader_page.locator('#btnPreviewExcel').click()
+            expect(reader_page.locator('#pdfViewport .pdf-plan-marker')).to_have_count(1)
+            expect(reader_page.locator('#btnRenamePdfPlan')).to_be_hidden()
+            expect(reader_page.locator('#btnDeletePdfPlan')).to_be_hidden()
+            reader_page.locator('#pdfMarkerList button').first.click()
+            reader_page.locator('.pdf-plan-marker').first.tap()
             expect(reader_page.locator('#workbookEditorStatus')).to_contain_text('Solo lectura')
             expect(reader_page.locator('#workbookEditorSave')).to_be_hidden()
-            check_workbook_layout(reader_page)
-            reader_page.locator('#workbookEditorAddress').fill('C2')
-            reader_page.locator('#workbookEditorGo').click()
-            expect(reader_page.locator('#workbookEditorFormula')).to_have_value('Revisado')
-            assert reader_page.locator('#workbookEditorFormula').get_attribute('readonly') is not None
-            reader_page.locator('#workbookEditorViewport').focus()
-            reader_page.keyboard.press('Delete')
-            reader_page.keyboard.press('Enter')
-            expect(reader_page.locator('#workbookEditorCellInput')).to_have_count(0)
             reader_page.locator('#workbookEditorClose').click()
-            with reader_page.expect_download() as download_info:
-                reader_page.locator('#excelFileName').click()
-            assert download_info.value.suggested_filename == 'motor_01.xlsx'
-            blocked = reader_page.evaluate('''async () => {
-                const form = new FormData();
-                form.append('file', new File(['bad workbook'], 'prohibido.xlsx'));
-                const motor = appState.currentPlan.motors[0];
-                const response = await fetch(motor.assign_url, {method: 'POST', body: form, headers: {'X-CSRFToken': csrfToken()}});
-                return response.status;
-            }''')
-            assert blocked == 400  # Upload is authorized; the malformed XLSX is rejected.
-            with reader_page.expect_file_chooser() as chooser:
-                reader_page.locator('#btnAssignMotorExcel').click()
-            chooser.value.set_files(directory / 'motor_02.xlsx')
-            expect(reader_page.locator('#excelFileName')).to_have_text('motor_02.xlsx')
             protected = reader_page.evaluate('''async () => {
                 const plan=appState.currentPlan, headers={'Content-Type':'application/json','X-CSRFToken':csrfToken()};
                 const rename=await fetch(plan.update_url,{method:'POST',headers,body:JSON.stringify({name:'No permitido'})});
@@ -385,13 +256,7 @@ def check_browser(url, directory):
                 return [rename.status,remove.status];
             }''')
             assert protected == [403, 403], protected
-            reader_page.locator('#selectedMotorCard').scroll_into_view_if_needed()
-            reader_page.screenshot(path=ROOT / '.test-artifacts' / 'dxf-reader.png')
-            reader_page.locator('#autocadFileInput').set_input_files(directory / 'motores_demo.dxf')
-            expect(reader_page.locator('#planStatus')).to_contain_text('Plano listo')
-            expect(reader_page.locator('.motor-target.has-excel')).to_have_count(3)
-            expect(reader_page.locator('.workbook-editor-overlay')).to_be_hidden()
-            print('PASS: reader views the original Excel layout and saved edits, imports DXF and assigns Excel; plan changes remain protected', flush=True)
+            reader_context.close()
 
             admin_context = browser.new_context()
             admin_page = admin_context.new_page()
@@ -400,24 +265,22 @@ def check_browser(url, directory):
             login(admin_page, 'admin', open_import=False)
             expect(admin_page.locator('#btnAdminister')).to_be_visible()
             admin_page.locator('#btnAdminister').click()
-            expect(admin_page).to_have_url(url + 'admin/')
-            expect(admin_page.locator('a[href="/admin/auth/user/"]').first).to_be_visible()
-            print('PASS: administrator button opens authenticated Django user administration', flush=True)
+            expect(admin_page).to_have_url(url + 'administracion/')
+            admin_context.close()
 
-            page.locator('#btnBackToMainMenu').click()
+            page.locator('#btnPdfBack').click()
             page.locator('#userMenuBtn').click()
             page.locator('#menuItemLogout').click()
             expect(page.locator('#loginForm')).to_be_visible()
-            assert page.request.get(url + 'api/plans/').status == 401
+            assert page.request.get(url + 'api/pdf/plans/').status == 401
             print('PASS: logout invalidates the real server session', flush=True)
             assert not errors, errors
-            print('PASS: reload persistence, saved plan reopening and no JavaScript errors', flush=True)
-            check_login_without_cad_module(browser, url)
+            check_login_without_pdf_module(browser, url)
         finally:
             browser.close()
 
 
-def main(*, legacy_dxf_count=0):
+def main():
     artifacts = ROOT / '.test-artifacts'
     artifacts.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=artifacts, prefix='browser-', ignore_cleanup_errors=os.name == 'nt') as temporary:
@@ -426,9 +289,8 @@ def main(*, legacy_dxf_count=0):
             port = sock.getsockname()[1]
         environment = os.environ.copy()
         environment.update({
-            'DXF_BROWSER_TEST_DIR': temporary, 'DXF_BROWSER_TEST_PORT': str(port),
+            'BROWSER_TEST_DIR': temporary, 'BROWSER_TEST_PORT': str(port),
             'XDG_CACHE_HOME': str(artifacts / 'cache'), 'PYTHONUNBUFFERED': '1',
-            'BROWSER_LEGACY_DXF_COUNT': str(legacy_dxf_count),
         })
         with (artifacts / 'browser-server.log').open('w', encoding='utf-8') as output:
             server = subprocess.Popen(

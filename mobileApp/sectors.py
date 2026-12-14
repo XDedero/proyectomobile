@@ -126,14 +126,9 @@ def validate_button_sector(plan, identifier, page, position, *, view_box=None):
     if sector is None:
         return identifier
     x, y = position
-    if view_box is None:
-        width, height = (plan.pages[page - 1][key] for key in ('width', 'height'))
-        x *= width
-        y *= height
-    else:
-        left, top, width, height = view_box
-        x -= left
-        y -= top
+    width, height = (plan.pages[page - 1][key] for key in ('width', 'height'))
+    x *= width
+    y *= height
     unit = max(width, height) / 1000
     if not contains_point(sector, x / unit, y / unit):
         raise ValidationError(f'Coloque el botón dentro del sector «{sector["name"]}».')

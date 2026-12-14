@@ -46,7 +46,7 @@ class ApplicationUserAdmin(UserAdmin):
 admin.site.unregister(get_user_model())
 admin.site.register(get_user_model(), ApplicationUserAdmin)
 
-from .models import ButtonCategory, Motor, Plan, PdfPlan, PdfMarker, WorkbookDocument
+from .models import ButtonCategory, PdfPlan, PdfMarker, WorkbookDocument
 
 
 @admin.register(ButtonCategory)
@@ -66,20 +66,6 @@ class ReadOnlyEquipmentAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
-
-
-@admin.register(Plan)
-class PlanAdmin(ReadOnlyEquipmentAdmin):
-    list_display = ('name', 'imported_by', 'imported_at')
-    search_fields = ('name', 'imported_by__username')
-    fields = readonly_fields = ('name', 'imported_by', 'size', 'imported_at')
-
-
-@admin.register(Motor)
-class MotorAdmin(ReadOnlyEquipmentAdmin):
-    list_display = ('name', 'plan', 'x', 'y', 'excel_name')
-    search_fields = ('name', 'plan__name', 'excel_name')
-    fields = readonly_fields = ('name', 'plan', 'entity_key', 'x', 'y', 'z', 'excel_name', 'excel_sheets')
 
 
 @admin.register(PdfPlan)

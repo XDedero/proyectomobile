@@ -31,7 +31,7 @@ async function save(drive, config, filename, name) {
     for await (const chunk of fs.createReadStream(filename)) hash.update(chunk);
     const checksum = hash.digest('hex');
     const extension = path.extname(name).toLowerCase();
-    const contentType = ({'.pdf':'application/pdf','.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','.dxf':'application/dxf'})[extension] || 'application/octet-stream';
+    const contentType = ({'.pdf':'application/pdf','.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})[extension] || 'application/octet-stream';
     const folder = config.FOLDERS.ORIGINALS || (extension === '.xlsx' ? config.FOLDERS.EXCEL_CSV : config.FOLDERS.PDF);
     const begin = await drive._fetchWithAuth('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size,md5Checksum,appProperties', {
         method:'POST', headers:{'Content-Type':'application/json','X-Upload-Content-Type':contentType,'X-Upload-Content-Length':String(size)},

@@ -59,7 +59,7 @@
             group.append(createMeterElement(), userDropdown);
         }
 
-        for (const viewId of ['viewSavedMotors', 'viewImportAutoCAD', 'viewImportPDF']) {
+        for (const viewId of ['viewSavedMotors', 'viewImportPDF']) {
             const header = document.querySelector(`#${viewId} .app-header`);
             if (header && !header.querySelector('[data-signal-meter]')) {
                 header.append(createMeterElement());

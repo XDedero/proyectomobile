@@ -7,10 +7,12 @@ from django.db.models.functions import Lower
 from .file_content import FileContentField
 
 
+# Retained for historical migration 0001_initial.py
 def plan_upload_path(instance, filename):
     return f'plans/{uuid4().hex}.dxf'
 
 
+# Retained for historical migration 0001_initial.py
 def excel_upload_path(instance, filename):
     return f'motor_excel/{uuid4().hex}.xlsx'
 
@@ -185,33 +187,6 @@ class RegistrationRequest(models.Model):
         return super().save(*args, **kwargs)
 
 
-class Plan(models.Model):
-    auto_save = models.BooleanField(default=False)
-    draft_dirty = models.BooleanField(default=False)
-    draft_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='drafts')
-    draft_user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE, related_name='+')
-    draft_version = models.CharField(max_length=64, blank=True)
-    draft_markers = models.JSONField(default=dict, blank=True)
-    sectors = models.JSONField(default=list, blank=True)
-    display_settings = models.JSONField(default=dict, blank=True)
-    owner_username = models.CharField(max_length=150, blank=True)
-    cloud_key = models.CharField(max_length=80, default=new_cloud_key, unique=True, editable=False)
-    imported_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, null=True, blank=True,
-        on_delete=models.SET_NULL, related_name='imported_plans',
-    )
-    name = models.CharField(max_length=255)
-    source = models.FileField(upload_to=plan_upload_path)
-    size = models.PositiveIntegerField()
-    imported_at = models.DateTimeField(auto_now_add=True)
-    svg = models.TextField()
-    listing = models.ForeignKey('WorkbookDocument', null=True, blank=True, on_delete=models.SET_NULL, related_name='cad_listings')
-    workbook = models.ForeignKey('WorkbookDocument', null=True, blank=True, on_delete=models.SET_NULL, related_name='cad_workspaces')
-
-    class Meta:
-        ordering = ['-imported_at']
-
-
 class ButtonCategory(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     name = models.CharField('nombre', max_length=80, unique=True)
@@ -234,7 +209,6 @@ class PlanRole(models.Model):
     can_export = models.BooleanField(default=True)
     can_create = models.BooleanField(default=True)
     all_plans = models.BooleanField(default=True)
-    cad_plans = models.ManyToManyField(Plan, blank=True)
     pdf_plans = models.ManyToManyField('PdfPlan', blank=True)
     users = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name='plan_roles')
 
@@ -293,34 +267,6 @@ class ButtonSource(models.Model):
 
     class Meta:
         abstract = True
-
-
-class Motor(ButtonSource):
-    sheet_name = models.CharField(max_length=31, blank=True)
-    category = models.ForeignKey(ButtonCategory, null=True, blank=True, on_delete=models.SET_NULL, related_name='cad_buttons')
-    plan = models.ForeignKey(Plan, related_name='motors', on_delete=models.CASCADE)
-    entity_key = models.CharField(max_length=2048)
-    name = models.CharField(max_length=255, blank=True)
-    x = models.FloatField()
-    y = models.FloatField()
-    z = models.FloatField(default=0)
-    svg_x = models.FloatField()
-    svg_y = models.FloatField()
-    svg_bounds = models.JSONField(default=list)
-    excel = models.FileField(upload_to=excel_upload_path, blank=True)
-    excel_name = models.CharField(max_length=255, blank=True)
-    excel_sheets = models.JSONField(default=list)
-    workbook = models.ForeignKey(
-        'WorkbookDocument', null=True, blank=True, related_name='motors',
-        on_delete=models.SET_NULL,
-    )
-    has_area = models.BooleanField(default=False)
-    area_radius_x = models.FloatField(null=True, blank=True)
-    area_radius_y = models.FloatField(null=True, blank=True)
-    area_color = models.CharField(max_length=50, blank=True, default='rgba(59, 130, 246, 0.25)')
-
-    class Meta:
-        ordering = ['id']
 
 
 class PdfPlan(models.Model):
@@ -585,9 +531,8 @@ class ResolvedDefect(models.Model):
 
 class SavedProject(models.Model):
     cloud_receipt = models.JSONField(default=dict, blank=True)
-    """A portable snapshot captured by Guardar plano, for either source format."""
-    cad_plan = models.OneToOneField(Plan, null=True, blank=True, on_delete=models.CASCADE, related_name='saved_project')
-    pdf_plan = models.OneToOneField(PdfPlan, null=True, blank=True, on_delete=models.CASCADE, related_name='saved_project')
+    """A portable snapshot captured by Guardar plano."""
+    pdf_plan = models.OneToOneField(PdfPlan, on_delete=models.CASCADE, related_name='saved_project')
     name = models.CharField(max_length=255)
     content = FileContentField(extension='planproj')
     saved_at = models.DateTimeField(auto_now=True)
@@ -599,12 +544,10 @@ class SavedProject(models.Model):
 
     class Meta:
         ordering = ['-saved_at']
-        constraints = [models.CheckConstraint(condition=(models.Q(cad_plan__isnull=False, pdf_plan__isnull=True) | models.Q(cad_plan__isnull=True, pdf_plan__isnull=False)), name='saved_project_exactly_one_plan')]
 
 
 class LivePlanState(models.Model):
-    pdf_plan = models.OneToOneField(PdfPlan, null=True, on_delete=models.CASCADE, related_name='live_state')
-    cad_plan = models.OneToOneField(Plan, null=True, on_delete=models.CASCADE, related_name='live_state')
+    pdf_plan = models.OneToOneField(PdfPlan, on_delete=models.CASCADE, related_name='live_state')
     revision = models.PositiveBigIntegerField(default=0)
     archived_revision = models.PositiveBigIntegerField(default=0)
     editor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)

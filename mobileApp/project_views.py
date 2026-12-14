@@ -21,7 +21,7 @@ from openpyxl import load_workbook
 
 from .access import api_permissions, capabilities, can_access_plan, can_delete_plan, is_administrator
 from .authorization import plan_owner_username
-from .models import Motor, PdfPlan, Plan, ProjectSyncReceipt, SavedProject, WorkbookDocument
+from .models import PdfPlan, ProjectSyncReceipt, SavedProject, WorkbookDocument
 from .pdf_views import error_response, json_body, pdf_data, unavailable_workbook, uploaded_document, workbook_data
 from .project_service import export_project, import_project, plan_model
 from .workbook_service import positive_integer, formatted_value
@@ -72,10 +72,10 @@ def project_plan_data(kind, plan, document, *, detail=True):
         'has_pending_changes': plan.draft_dirty,
         'draft_stale': bool(plan.draft_of_id and plan.draft_version != (saved.saved_at.isoformat() if saved else '')),
         'original_plan_id': original.pk,
-        'published_detail_url': reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[original.pk]),
+        'published_detail_url': reverse('detail_pdf', args=[original.pk]),
         'draft_url': reverse('edit_plan_draft', args=[kind, original.pk]),
         'permissions_url': reverse('plan_edit_permissions', args=[kind, original.pk]),
-        'delete_url': reverse('delete_pdf_plan' if kind == 'pdf' else 'delete_plan', args=[original.pk]),
+        'delete_url': reverse('delete_pdf_plan', args=[original.pk]),
         'project_version': saved.saved_at.isoformat() if saved else '',
         'cloud_status': saved.cloud_status if saved else 'local',
         'cloud_error': public_cloud_error(saved.cloud_error) if saved else '',
@@ -141,23 +141,22 @@ def local_copy_data(kind, plan, user):
         'auto_save': bool(plan.auto_save),
         'permissions': capabilities(user, plan),
         'cloud_key': plan.cloud_key, 'cloud_origin': getattr(plan, 'cloud_origin', ''),
-        'detail_url': reverse('detail_pdf' if kind == 'pdf' else 'plan_detail', args=[plan.pk]),
+        'detail_url': reverse('detail_pdf', args=[plan.pk]),
         'clear_url': reverse('clear_local_project', args=[kind, plan.pk]) if can_clear_local(kind, plan, user) else None,
     }
 
 
 def saved_data(saved, user, live_states=None):
-    kind = 'pdf' if saved.pdf_plan_id else 'dxf'
-    plan = saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan
-    live_rev, live_arch = (live_states or {}).get((kind, plan.pk), (0, 0))
+    plan = saved.pdf_plan
+    live_rev, live_arch = (live_states or {}).get(plan.pk, (0, 0))
     return {
-        **local_copy_data(kind, plan, user), 'id': saved.pk,
+        **local_copy_data('pdf', plan, user), 'id': saved.pk,
         'date': saved.saved_at.isoformat(),
         'cloud_status': saved.cloud_status, 'cloud_error': public_cloud_error(saved.cloud_error),
         'cloud_stage': saved.cloud_stage, 'cloud_progress': saved.cloud_progress,
         'live_revision': live_rev, 'live_archived_revision': live_arch,
         'export_url': reverse('download_saved_project', args=[saved.pk]),
-        'delete_url': reverse('delete_pdf_plan' if kind == 'pdf' else 'delete_plan', args=[plan.pk]),
+        'delete_url': reverse('delete_pdf_plan', args=[plan.pk]),
     }
 
 
@@ -169,11 +168,9 @@ def saved_projects(request):
     if mine and not capabilities(request.user)['can_history']:
         return error_response('El espectador no tiene historial de planos creados.', 403)
     from .terminal_monitor import retry_cloud_registrations
-    projects = SavedProject.objects.select_related('cad_plan', 'pdf_plan').only(
-        'id', 'cad_plan_id', 'pdf_plan_id', 'saved_at',
+    projects = SavedProject.objects.select_related('pdf_plan').only(
+        'id', 'pdf_plan_id', 'saved_at',
         'cloud_status', 'cloud_error', 'cloud_stage', 'cloud_progress',
-        'cad_plan__id', 'cad_plan__name', 'cad_plan__cloud_key', 'cad_plan__imported_by_id',
-        'cad_plan__owner_username', 'cad_plan__draft_of_id', 'cad_plan__auto_save',
         'pdf_plan__id', 'pdf_plan__name', 'pdf_plan__cloud_key', 'pdf_plan__cloud_origin', 'pdf_plan__imported_by_id',
         'pdf_plan__owner_username', 'pdf_plan__draft_of_id', 'pdf_plan__auto_save',
     )
@@ -181,26 +178,23 @@ def saved_projects(request):
         from django.db.models import Q
         username = request.user.get_username()
         projects = projects.filter(
-            Q(cad_plan__owner_username=username) | Q(pdf_plan__owner_username=username) |
-            Q(cad_plan__imported_by=request.user, cad_plan__owner_username='') |
+            Q(pdf_plan__owner_username=username) |
             Q(pdf_plan__imported_by=request.user, pdf_plan__owner_username='', pdf_plan__cloud_origin=''))
     availability = {}
     try:
-        for kind, model in (('pdf', PdfPlan), ('dxf', Plan)):
-            value = request.GET.get(kind)
-            if value is not None:
-                if not value.isascii() or not value.isdecimal() or len(value) > 19:
-                    raise ValidationError('Plano debe ser un entero válido mayor que cero.')
-                plan_id = positive_integer(int(value), 'Plano', maximum=2**63 - 1)
-                availability[kind] = {'id': plan_id, 'exists': model.objects.filter(pk=plan_id).exists()}
+        value = request.GET.get('pdf')
+        if value is not None:
+            if not value.isascii() or not value.isdecimal() or len(value) > 19:
+                raise ValidationError('Plano debe ser un entero válido mayor que cero.')
+            plan_id = positive_integer(int(value), 'Plano', maximum=2**63 - 1)
+            availability['pdf'] = {'id': plan_id, 'exists': PdfPlan.objects.filter(pk=plan_id).exists()}
     except ValidationError as exc:
         return error_response(exc)
     if status_only:
-        from django.db.models import Q
-        selected = Q(pk__in=[])
-        for kind, state in availability.items():
-            selected |= Q(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': state['id']})
-        projects = projects.filter(selected)
+        if 'pdf' in availability:
+            projects = projects.filter(pdf_plan_id=availability['pdf']['id'])
+        else:
+            projects = projects.none()
     from .live_plans import resume_backups
     resume_backups()
     retry_cloud_registrations(projects.values('pk') if status_only else None)
@@ -208,22 +202,15 @@ def saved_projects(request):
     prefetch_plan_edit_keys(request.user)
     project_list = list(projects)
     pdf_ids = [item.pdf_plan_id for item in project_list if item.pdf_plan_id]
-    cad_ids = [item.cad_plan_id for item in project_list if item.cad_plan_id]
     live_states = {}
-    if pdf_ids or cad_ids:
-        from django.db.models import Q
+    if pdf_ids:
         from .models import LivePlanState
-        for st in LivePlanState.objects.filter(
-            Q(pdf_plan_id__in=pdf_ids) | Q(cad_plan_id__in=cad_ids)
-        ).values('pdf_plan_id', 'cad_plan_id', 'revision', 'archived_revision'):
-            if st['pdf_plan_id']:
-                live_states[('pdf', st['pdf_plan_id'])] = (st['revision'], st['archived_revision'])
-            if st['cad_plan_id']:
-                live_states[('dxf', st['cad_plan_id'])] = (st['revision'], st['archived_revision'])
+        for st in LivePlanState.objects.filter(pdf_plan_id__in=pdf_ids).values('pdf_plan_id', 'revision', 'archived_revision'):
+            live_states[st['pdf_plan_id']] = (st['revision'], st['archived_revision'])
     # Check working plans as well as saved copies: a newly imported plan is
     # intentionally absent from the library until the user saves it.
     return JsonResponse({'plans': [saved_data(saved, request.user, live_states) for saved in project_list
-                                  if can_access_plan(request.user, saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan)],
+                                  if can_access_plan(request.user, saved.pdf_plan)],
                          'cached': [] if mine or status_only else cached_projects(request.user), 'availability': availability})
 
 
@@ -250,16 +237,13 @@ def can_clear_local(kind, plan, user):
 
 def clear_plan_files(kind, plan):
     files = [(plan.source.storage, plan.source.name)] if plan.source else []
-    if kind == 'dxf':
-        files.extend((motor.excel.storage, motor.excel.name) for motor in plan.motors.all() if motor.excel)
     workbook_ids = {plan.workbook_id, plan.listing_id} - {None}
     plan._keep_cloud = True
     with transaction.atomic():
         plan.delete()
         for workbook_id in workbook_ids:
             WorkbookDocument.objects.filter(pk=workbook_id, pdf_workspaces__isnull=True, pdf_listings__isnull=True,
-                cad_workspaces__isnull=True, cad_listings__isnull=True, markers__isnull=True, motors__isnull=True,
-                saved_motor__isnull=True).delete()
+                markers__isnull=True, saved_motor__isnull=True).delete()
         for storage, name in files:
             transaction.on_commit(lambda storage=storage, name=name: storage.delete(name))
 
@@ -403,8 +387,7 @@ def save_project(request, kind, plan_id):
     from .cloud_projects import CloudUnavailable
 
     started = perf_counter()
-    permission = 'can_save_pdf_plan' if kind == 'pdf' else 'can_save_plan'
-    if not capabilities(request.user)[permission]:
+    if not capabilities(request.user)['can_save_pdf_plan']:
         return error_response('No tiene permiso para guardar planos.', status=403)
     plan = get_plan(kind, plan_id)
     working = plan if plan.draft_of_id else None
@@ -431,10 +414,11 @@ def save_project(request, kind, plan_id):
             saved, layout_changed = persist_project(kind, plan, request.user, check_conflict=bool(working is not None or offline_sync))
             from django.db.models import F
             from .models import LivePlanState
-            LivePlanState.objects.filter(**{'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan.pk}).update(
+            LivePlanState.objects.filter(pdf_plan_id=plan.pk).update(
                 archived_revision=F('revision'),
             )
             if working:
+                plan.refresh_from_db()
                 from .plan_drafts import copy_document, copy_markers
                 documents = {}
                 working.workbook = copy_document(plan.workbook, documents)
@@ -461,13 +445,12 @@ def save_project(request, kind, plan_id):
     if sync_token is not None:
         result.update(kind=kind, plan_id=plan.pk)
     if layout_changed or working:
-        from .views import plan_data
         shown = working or plan
-        result['plan'] = pdf_data(shown) if kind == 'pdf' else plan_data(shown, detail=True)
+        result['plan'] = pdf_data(shown)
     # Offline storage receives the actual published object, never the working
     # copy that will immediately accept new (unsaved) buttons and workbook edits.
     if working:
-        result['published_plan'] = pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True)
+        result['published_plan'] = pdf_data(plan)
     response = JsonResponse(result)
     response['Server-Timing'] = f'save-prepare;dur={(perf_counter() - started) * 1000:.1f}'
     return response
@@ -511,23 +494,27 @@ def _schedule_cleanup_replaced_content(reference_name):
 def persist_project(kind, plan, user, *, check_conflict=False, live=False):
     from .cloud_save import merge_only_additions, remote_changed_since_base
     from .plan_workbook import materialize_button_sources, organize_project_sheets
+    from .project_service import build_project_manifest
     from .terminal_monitor import is_monitor_enabled, queue_saved_project_sync
 
     layout_changed = materialize_button_sources(plan, user)
     if not live:
         layout_changed = organize_project_sheets(plan, user) or layout_changed
-    lightweight = bool(getattr(settings, 'PLANOS_CLOUD_MODE', False) and getattr(plan, 'source', None))
-    content = export_project(kind, plan, include_source=not lightweight)
     if not live and kind == 'pdf' and is_monitor_enabled():
-        if merge_only_additions(plan, user, content):
+        if merge_only_additions(plan, user):
             layout_changed = True
-            content = export_project(kind, plan, include_source=not lightweight)
-        elif check_conflict and remote_changed_since_base(plan, content):
+        elif check_conflict and remote_changed_since_base(plan):
             raise ValidationError(
                 'Otro usuario guardó cambios más recientes en la nube para este plano. Revisa o exporta tu borrador antes de continuar para no perder el trabajo del otro usuario.',
                 code='draft_conflict',
             )
-    lookup = {'pdf_plan' if kind == 'pdf' else 'cad_plan': plan}
+    manifest, document, marker_rows = build_project_manifest(plan)
+    marker_pks = [row.pk for row in marker_rows]
+    # Cloud and live saves never zip or upload the whole project: .planproj files are
+    # rebuilt on demand. Only a manual save on a local install keeps its portable snapshot.
+    keep_zip = not live and not getattr(settings, 'PLANOS_CLOUD_MODE', False)
+    content = export_project(kind, plan) if keep_zip else b''
+    lookup = {'pdf_plan': plan}
     previous_ref = SavedProject.objects.filter(**lookup).values_list('content', flat=True).first()
     saved, _ = SavedProject.objects.update_or_create(
         **lookup,
@@ -535,10 +522,10 @@ def persist_project(kind, plan, user, *, check_conflict=False, live=False):
     )
     if isinstance(previous_ref, str) and previous_ref and previous_ref != saved.__dict__.get('content'):
         transaction.on_commit(lambda ref=previous_ref: _schedule_cleanup_replaced_content(ref))
-    queue_saved_project_sync(kind, plan, content, saved.saved_at,
-                             content_reference=saved.__dict__['content'])
+    queue_saved_project_sync(kind, plan, content or None, saved.saved_at,
+                             content_reference=saved.__dict__['content'],
+                             manifest=manifest, document=document, marker_pks=marker_pks, live=live)
     return saved, layout_changed
-
 
 def project_sync_receipt(user, token):
     try:
@@ -608,12 +595,12 @@ def download_project(request, kind, plan_id):
 @require_GET
 @api_permissions()
 def download_saved_project(request, saved_id):
-    saved = get_object_or_404(SavedProject.objects.select_related('cad_plan', 'pdf_plan'), pk=saved_id)
-    plan = saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan
+    saved = get_object_or_404(SavedProject.objects.select_related('pdf_plan'), pk=saved_id)
+    plan = saved.pdf_plan
     if not can_access_plan(request.user, plan) or not can_access_plan(request.user, plan, 'can_export'):
         return error_response('Su rol no permite exportar este plano.', 403)
     try:
-        kind = 'pdf' if saved.pdf_plan_id else 'dxf'
+        kind = 'pdf'
         reference = saved.__dict__['content']
         if reference and not getattr(settings, 'PLANOS_CLOUD_MODE', False):
             from zipfile import BadZipFile, ZipFile
@@ -645,8 +632,7 @@ def upload_project(request):
         kind, plan = import_project(upload, request.user)
     except ValidationError as exc:
         return error_response(exc)
-    from .views import plan_data
-    return JsonResponse({'kind': kind, 'plan': pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True)}, status=201)
+    return JsonResponse({'kind': kind, 'plan': pdf_data(plan)}, status=201)
 
 
 def listing_template(count):
@@ -709,7 +695,7 @@ def assign_plan_listing(request, kind, plan_id):
 @api_permissions()
 def plan_workbook(request, kind, plan_id):
     from .plan_workbook import empty_workbook, ensure_workbook, import_workbook, initialize_marker, markers, workspace_data, WorkbookConflict
-    from .views import validate_excel, plan_data
+    from .views import validate_excel
     if request.method not in ('GET', 'POST'):
         from django.http import HttpResponseNotAllowed
         return HttpResponseNotAllowed(['GET', 'POST'])
@@ -735,7 +721,7 @@ def plan_workbook(request, kind, plan_id):
                 raise ValidationError('Seleccione un Excel o el formato vacío.')
         result = workspace_data(plan, request.user)
         if request.method == 'POST':
-            result['plan'] = pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True)
+            result['plan'] = pdf_data(plan)
         return JsonResponse(result)
     except ValidationError as exc:
         return error_response(exc, status=409 if isinstance(exc, WorkbookConflict) else 400)
@@ -788,8 +774,7 @@ def project_version(request, kind, plan_id):
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
         plan = plan.draft_of
-    target = {'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan.pk}
-    saved = SavedProject.objects.filter(**target).values('saved_at', 'cloud_status').first()
+    saved = SavedProject.objects.filter(pdf_plan_id=plan.pk).values('saved_at', 'cloud_status').first()
     current = saved['saved_at'].isoformat() if saved and saved['saved_at'] else ''
     known = request.GET.get('version', current)
     stale = bool(known and current and known != current)
@@ -799,7 +784,7 @@ def project_version(request, kind, plan_id):
     if plan.auto_save and hasattr(plan, 'live_state'):
         return JsonResponse(result)
     pending_upload = bool(saved and saved['cloud_status'] in ('pending', 'uploaded'))
-    if kind == 'pdf' and plan.cloud_origin and plan.cloud_workbook_version and not pending_upload:
+    if plan.cloud_origin and plan.cloud_workbook_version and not pending_upload:
         try:
             remote = cloud_project_reference(plan.cloud_origin)
             if remote and remote.get('excelId'):
@@ -816,13 +801,12 @@ def project_version(request, kind, plan_id):
 @api_permissions()
 def refresh_project(request, kind, plan_id):
     from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches, open_cloud_project as restore
-    from .views import plan_data
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
         plan = plan.draft_of
     try:
         warning = ''
-        if kind == 'pdf' and plan.cloud_origin:
+        if plan.cloud_origin:
             saved = SavedProject.objects.filter(pdf_plan_id=plan.pk).values('cloud_status').first()
             if saved and saved['cloud_status'] in ('pending', 'uploaded'):
                 return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
@@ -831,7 +815,7 @@ def refresh_project(request, kind, plan_id):
                 if remote and remote.get('excelId') and drive_pair_matches(plan, remote):
                     return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             plan, warning = restore(plan.cloud_origin, request.user, replace_plan=plan)
-        return JsonResponse({'plan': pdf_data(plan) if kind == 'pdf' else plan_data(plan, detail=True), 'warning': warning})
+        return JsonResponse({'plan': pdf_data(plan), 'warning': warning})
     except CloudUnavailable as exc:
         return error_response(exc, 503)
     except (ValidationError, OSError) as exc:

@@ -13,11 +13,10 @@ from .maintenance import keep_approved_date, schedule_data, update_schedule
 from .maintenance_assignments import assignment_changes, assignment_data
 from .maintenance_defects import can_receive_repair, edit_defects, notify_defects
 from .maintenance_reports import refresh_button_inboxes
-from .models import DefectRepair, LatestMaintenance, Motor, PdfMarker
+from .models import DefectRepair, LatestMaintenance, PdfMarker
 from .notification_recipients import recipient_catalog
 from .pdf_views import error_response, json_body, marker_data
 from .tenant_runtime import workspace
-from .views import motor_data
 
 
 @require_GET
@@ -31,13 +30,11 @@ def maintenance_assignment_options(request):
 @require_http_methods(['GET', 'POST'])
 @api_permissions()
 def button_details(request, kind, button_id):
-    if kind not in ('pdf', 'dxf'):
+    if kind != 'pdf':
         raise Http404
-    model = PdfMarker if kind == 'pdf' else Motor
-    name_field = 'label' if kind == 'pdf' else 'name'
     if request.method == 'POST':
         with transaction.atomic():
-            button = get_object_or_404(model.objects.select_for_update().select_related('plan', 'category'), pk=button_id)
+            button = get_object_or_404(PdfMarker.objects.select_for_update().select_related('plan', 'category'), pk=button_id)
             can_edit = can_edit_button(request.user, button)
             if not can_edit:
                 return error_response('No tienes permiso para editar este botón.', status=403)
@@ -47,10 +44,9 @@ def button_details(request, kind, button_id):
             previous = copy(button)
             try:
                 data = json_body(request)
-                name = data.get('name', getattr(button, name_field))
-                limit = 120 if kind == 'pdf' else 255
-                if not isinstance(name, str) or len(name.strip()) > limit:
-                    raise ValidationError(f'El nombre puede tener hasta {limit} caracteres.')
+                name = data.get('name', button.label)
+                if not isinstance(name, str) or len(name.strip()) > 120:
+                    raise ValidationError('El nombre puede tener hasta 120 caracteres.')
                 color = clean_color(data.get('color', button.button_color))
                 enabled = data.get('show_description', button.show_description)
                 if type(enabled) is not bool:
@@ -72,23 +68,23 @@ def button_details(request, kind, button_id):
                            for row in button.maintenance_defects):
                         raise ValidationError('Elige un usuario activo para recibir la alerta.')
                     if not button.plan.draft_of_id:
-                        setattr(button, name_field, name.strip())
+                        button.label = name.strip()
                         notify_defects([(button, previous.maintenance_defects)], request.user, catalog=catalog)
             except ValidationError as exc:
                 return error_response(exc)
             for field, value in maintenance.items():
                 setattr(button, field, value)
-            setattr(button, name_field, name.strip())
+            button.label = name.strip()
             button.button_color = color
             button.show_description = enabled
-            fields = [name_field, 'button_color', 'descriptions', 'show_description', *maintenance]
+            fields = ['label', 'button_color', 'descriptions', 'show_description', *maintenance]
             if 'maintenance_defects' in data:
                 fields.append('maintenance_defects')
             button.save(update_fields=fields)
             if maintenance and not button.plan.draft_of_id:
                 refresh_button_inboxes(button, previous)
     else:
-        button = get_object_or_404(model.objects.select_related('plan', 'category'), pk=button_id)
+        button = get_object_or_404(PdfMarker.objects.select_related('plan', 'category'), pk=button_id)
         can_edit = can_edit_button(request.user, button)
         catalog = recipient_catalog(workspace.get()) if can_edit else {}
         with TemplateReader() as reader:
@@ -101,7 +97,7 @@ def button_details(request, kind, button_id):
         keep_approved_date(schedule, latest['performed_on'])
         for field, value in schedule.items():
             setattr(button, field, value)
-    result = {'name': getattr(button, name_field), 'color': button.button_color, 'can_edit': can_edit,
+    result = {'name': button.label, 'color': button.button_color, 'can_edit': can_edit,
               'show_description': button.show_description, 'maintenance': schedule_data(button),
               'maintenance_required': button.maintenance_required,
               'descriptions': [{key: row[key] for key in ('id', 'key', 'value')} for row in (rows or [])]}
@@ -118,5 +114,5 @@ def button_details(request, kind, button_id):
         result['defect_recipient_options'] = [{'value': key, 'label': label, 'can_repair': can_receive_repair(account)}
                                               for key, (account, label) in catalog.items()]
     if request.method == 'POST':
-        result['button'] = marker_data(button) if kind == 'pdf' else motor_data(button)
+        result['button'] = marker_data(button)
     return JsonResponse(result)

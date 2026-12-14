@@ -12,7 +12,7 @@ from django.utils import timezone
 
 from .device_push import deliver_push_notifications, push_worker_wakeup, reset_push
 from .maintenance_assignments import assigned_buttons, can_report, eligible_users, roles_for_button
-from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotification, Motor, PdfMarker
+from .models import LatestMaintenance, MaintenanceInboxState, MaintenanceNotification, PdfMarker
 
 
 logger = logging.getLogger(__name__)
@@ -25,11 +25,10 @@ def account_name(user):
 
 
 def button_name(button):
-    name = (button.name if isinstance(button, Motor) else button.label).strip()
+    name = button.label.strip()
     if name:
         return name
-    buttons = button.plan.motors if isinstance(button, Motor) else button.plan.markers
-    return f'Botón {buttons.filter(pk__lt=button.pk).count() + 1}'
+    return f'Botón {button.plan.markers.filter(pk__lt=button.pk).count() + 1}'
 
 
 def touch_inboxes(user_ids):
@@ -99,12 +98,11 @@ def record_notifications(button, today, responsible):
     touch_inboxes(changed)
 
 
-def current_buttons(model):
-    published = model.objects.filter(plan__draft_of__isnull=True, maintenance_key__isnull=False)
+def current_buttons(model=PdfMarker):
+    published = PdfMarker.objects.filter(plan__draft_of__isnull=True, maintenance_key__isnull=False)
     # A cloud refresh may briefly leave two versions of the same button.
     newer = published.filter(maintenance_key=OuterRef('maintenance_key'), pk__gt=OuterRef('pk'))
-    result = published.filter(~Exists(newer))
-    return result.defer('plan__svg') if model is Motor else result
+    return published.filter(~Exists(newer))
 
 
 def generate_alerts(*, today=None, recipient=None):
@@ -112,18 +110,17 @@ def generate_alerts(*, today=None, recipient=None):
     if recipient is not None and not can_report(recipient):
         return
     users = eligible_users() if recipient is None else [recipient]
-    for model in (Motor, PdfMarker):
-        pending = current_buttons(model).filter(next_maintenance__lte=today + REMINDER_LEAD_TIME)
-        if recipient is not None:
-            pending = assigned_buttons(pending, recipient, responsible=True)
-        pending = pending.select_related('plan', 'category')
-        for pk in pending.order_by('pk').values_list('pk', flat=True).iterator(chunk_size=200):
-            with transaction.atomic():
-                button = pending.select_for_update(of=('self',)).filter(pk=pk).first()
-                if button is None:
-                    continue
-                responsible, _ = roles_for_button(button, users)
-                record_notifications(button, today, responsible)
+    pending = current_buttons(PdfMarker).filter(next_maintenance__lte=today + REMINDER_LEAD_TIME)
+    if recipient is not None:
+        pending = assigned_buttons(pending, recipient, responsible=True)
+    pending = pending.select_related('plan', 'category')
+    for pk in pending.order_by('pk').values_list('pk', flat=True).iterator(chunk_size=200):
+        with transaction.atomic():
+            button = pending.select_for_update(of=('self',)).filter(pk=pk).first()
+            if button is None:
+                continue
+            responsible, _ = roles_for_button(button, users)
+            record_notifications(button, today, responsible)
 
 
 def generate_all_workspaces(*, check_maintenance=True):

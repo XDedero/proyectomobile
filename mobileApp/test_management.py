@@ -13,9 +13,9 @@ from django.urls import reverse
 
 from .access import can_edit_plan
 from .cloud_projects import CloudUnavailable, open_cloud_project, workbook_version
-from .models import ButtonCategory, Plan, PdfPlan, PlanRole, PlanRoleGroup, SavedProject, WorkbookDocument
+from .models import ButtonCategory, PdfPlan, PlanRole, PlanRoleGroup, SavedProject, WorkbookDocument
 from .test_pdf import pdf_upload, excel_upload
-from .tests import dxf_file, plan_fixture
+from .tests import plan_fixture
 
 
 @override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
@@ -40,12 +40,12 @@ class ManagementAndVersionTests(TestCase):
         return self.client.post(url, data or {}, content_type='application/json')
 
     def create_plan(self, kind='pdf'):
-        response = plan_fixture(self.client, kind, pdf_upload() if kind == 'pdf' else dxf_file())
-        self.assertEqual(response.status_code, 201 if kind == 'pdf' else 200, response.content[:500])
+        response = plan_fixture(self.client, kind, pdf_upload())
+        self.assertEqual(response.status_code, 201, response.content[:500])
         return response.json()
 
-    def test_creator_without_legacy_permissions_can_edit_save_and_delete_both_formats(self):
-        for kind in ('pdf', 'dxf'):
+    def test_creator_without_legacy_permissions_can_edit_save_and_delete_pdf_plans(self):
+        for kind in ('pdf',):
             plan = self.create_plan(kind)
             self.assertTrue(plan['permissions']['can_change_plan'])
             self.assertEqual(self.post(plan['update_url'], {'name': 'Mi plano'}).status_code, 200)
@@ -53,10 +53,10 @@ class ManagementAndVersionTests(TestCase):
             self.assertEqual(self.post(plan['delete_url']).status_code, 200)
 
     def test_other_user_with_legacy_permissions_cannot_mutate_any_part_of_plan(self):
-        for kind in ('pdf', 'dxf'):
+        for kind in ('pdf',):
             self.client.force_login(self.owner)
             plan = self.create_plan(kind)
-            marker = self.post(plan['markers_url'], {'page': 1, 'x': .2, 'y': .3}).json()['marker'] if kind == 'pdf' else plan['motors'][0]
+            marker = self.post(plan['markers_url'], {'page': 1, 'x': .2, 'y': .3}).json()['marker']
             self.client.force_login(self.staff)
             detail = self.client.get(plan['detail_url']).json()
             self.assertFalse(detail['permissions']['can_save_plan'])
@@ -156,8 +156,8 @@ class ManagementAndVersionTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertFalse(PdfPlan.objects.get(pk=plan['id']).markers.exists())
 
-    def test_local_version_detects_pending_update_for_pdf_and_dxf(self):
-        for kind in ('pdf', 'dxf'):
+    def test_local_version_detects_pending_update_for_pdf(self):
+        for kind in ('pdf',):
             plan = self.create_plan(kind)
             first = self.post(plan['save_project_url']).json()['saved_at']
             second = self.post(plan['save_project_url']).json()['saved_at']

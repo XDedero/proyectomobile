@@ -12,7 +12,7 @@ from .maintenance import next_date
 from .maintenance_alerts import ACTION_KINDS, account_name, current_buttons, record_notifications, touch_inboxes
 from .maintenance_assignments import eligible_users, roles_for_button
 from .maintenance_storage import EvidenceDrive, EvidenceUnavailable
-from .models import LatestMaintenance, MaintenanceNotification, MaintenanceSubmission, Motor, PdfMarker
+from .models import LatestMaintenance, MaintenanceNotification, MaintenanceSubmission, PdfMarker
 
 
 OPEN_STATUSES = (MaintenanceSubmission.Status.UPLOADING, MaintenanceSubmission.Status.PENDING)
@@ -20,14 +20,10 @@ logger = logging.getLogger(__name__)
 
 
 def published_button(key, *, lock=False):
-    for model in (PdfMarker, Motor):
-        buttons = current_buttons(model).filter(maintenance_key=key)
-        if lock:
-            buttons = buttons.select_for_update(of=('self',))
-        button = buttons.first()
-        if button is not None:
-            return button
-    return None
+    buttons = current_buttons(PdfMarker).filter(maintenance_key=key)
+    if lock:
+        buttons = buttons.select_for_update(of=('self',))
+    return buttons.first()
 
 
 def matches_cycle(button, notice):
@@ -261,7 +257,7 @@ def archive_deleted_button(button):
                     recipient=user, responsible_name='', last_maintenance=(
                         button.last_maintenance or (approved.performed_on if approved else report.last_maintenance)),
                     due_date=button.next_maintenance or button.last_maintenance or timezone.localdate(),
-                    button_name=(button.name if isinstance(button, Motor) else button.label) or 'Botón',
+                    button_name=button.label or 'Botón',
                     plan_name=button.plan.name, day=timezone.localdate(),
                 )
     if report:

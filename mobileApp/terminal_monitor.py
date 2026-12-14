@@ -6,6 +6,7 @@ Tablas Excel/CSV, y sincronización con Supabase Cloud y Google Drive).
 
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -18,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from io import BytesIO
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from django.contrib.auth.signals import user_logged_in, user_logged_out
 from django.db import transaction, close_old_connections
@@ -29,10 +30,8 @@ from django.utils import timezone
 
 from .models import (
     ButtonCategory,
-    Motor,
     PdfMarker,
     PdfPlan,
-    Plan,
     PlanWorkbookSheet,
     SavedMotor,
     SavedProject,
@@ -75,12 +74,19 @@ def is_monitor_enabled():
     return workspace.get() is not None or os.environ.get('APP_TERMINAL_DEBUG') == '1' or 'runserver' in sys.argv
 
 
+def is_terminal_debug_enabled():
+    """Verbose per-event tracing, off by default so requests never pay for it."""
+    return 'test' not in sys.argv and os.environ.get('APP_TERMINAL_DEBUG') == '1'
+
+
 def _log_line(msg):
     try:
         print(msg, flush=True)
     except UnicodeEncodeError:
         encoding = sys.stdout.encoding or 'utf-8'
         print(msg.encode(encoding, errors='backslashreplace').decode(encoding), flush=True)
+    if not is_terminal_debug_enabled():
+        return
     try:
         with open(LOG_FILE, 'a', encoding='utf-8') as f:
             f.write(msg + '\n')
@@ -112,7 +118,7 @@ def enqueue_sync_task(fn):
 
 
 def print_live_event(tag, title, lines):
-    if not is_monitor_enabled():
+    if not is_terminal_debug_enabled():
         return
     now = datetime.now().strftime('%H:%M:%S')
     border = '─' * 72
@@ -126,13 +132,27 @@ def print_live_event(tag, title, lines):
     _log_line('\n'.join(output))
 
 
+_SQL_STATE = threading.local()
+
+
+def reset_sql_rows():
+    _SQL_STATE.rows = []
+
+
+def last_sql_rows():
+    """Rows returned by the last statement of the latest successful run_supabase_sql_sync call."""
+    return list(getattr(_SQL_STATE, 'rows', []))
+
+
 def run_supabase_sql_sync(description, sql_statement, attempts=3):
     from .cloud_projects import CloudUnavailable, supabase_query
 
     now = datetime.now().strftime('%H:%M:%S')
+    reset_sql_rows()
     for attempt in range(attempts):
         try:
-            supabase_query(sql_statement, read_only=False)
+            result = supabase_query(sql_statement, read_only=False)
+            _SQL_STATE.rows = result.get('rows', []) if isinstance(result, dict) else []
         except CloudUnavailable as exc:
             _log_line(f"  ↳ [{now}] [SUPABASE-CLOUD RETRY {attempt + 1}/3] {description}: {exc}")
             if attempt < attempts - 1:
@@ -222,6 +242,8 @@ def on_category_deleted(sender, instance, using, **kwargs):
 
 @receiver(user_logged_in)
 def on_user_login(sender, request, user, **kwargs):
+    if not is_terminal_debug_enabled():
+        return
     print_live_event(
         'SESIÓN INICIADA',
         f"Usuario '{user.username}' ingresó a la aplicación",
@@ -234,7 +256,7 @@ def on_user_login(sender, request, user, **kwargs):
 
 @receiver(user_logged_out)
 def on_user_logout(sender, request, user, **kwargs):
-    if user:
+    if user and is_terminal_debug_enabled():
         print_live_event(
             'SESIÓN CERRADA',
             f"Usuario '{user.username}' cerró sesión",
@@ -314,6 +336,8 @@ def _register_pdf_record(rec, plan_pk, plan_name, source, pages_list, assoc_key=
 
 @receiver(post_save, sender=PdfPlan)
 def on_pdf_plan_saved(sender, instance, created, **kwargs):
+    if not is_terminal_debug_enabled():
+        return
     action = 'NUEVO PLANO PDF IMPORTADO' if created else 'PLANO PDF ACTUALIZADO'
     print_live_event(
         action,
@@ -327,27 +351,24 @@ def on_pdf_plan_saved(sender, instance, created, **kwargs):
     )
 
 
-@receiver(post_delete, sender=Plan)
 @receiver(post_delete, sender=PdfPlan)
 def on_plan_deleted(sender, instance, **kwargs):
     if instance.draft_of_id:
         return
     if not is_monitor_enabled() or getattr(instance, 'cloud_snapshot', None) or getattr(instance, '_keep_cloud', False):
         return
-    kind = 'pdf' if sender is PdfPlan else 'dxf'
     project_key = instance.cloud_key
     workbook_id = instance.workbook_id or instance.listing_id
     workbook_key = ''
     if workbook_id:
         references = Q(workbook_id=workbook_id) | Q(listing_id=workbook_id)
-        if not (PdfPlan.objects.filter(references).exists() or Plan.objects.filter(references).exists()
+        if not (PdfPlan.objects.filter(references).exists()
                 or SavedMotor.objects.filter(workbook_id=workbook_id).exists()):
             workbook_key = f'{project_key}_xlsx' if project_key.startswith('project_') else f'local_xlsx_{workbook_id}'
 
     def enqueue():
         enqueue_sync_task(lambda: _delete_drive_copy('excel', 'workbook_documents', workbook_key, project_key))
-        if sender is PdfPlan:
-            enqueue_sync_task(lambda: _delete_drive_copy('pdf', 'pdf_plans', project_key, project_key))
+        enqueue_sync_task(lambda: _delete_drive_copy('pdf', 'pdf_plans', project_key, project_key))
 
     transaction.on_commit(enqueue, using=kwargs.get('using'))
 
@@ -386,7 +407,7 @@ def _delete_drive_copy(folder, table, local_key, project_key):
 
 @receiver(post_save, sender=PdfMarker)
 def on_pdf_marker_saved(sender, instance, created, **kwargs):
-    if not is_monitor_enabled() or instance.plan.cloud_snapshot:
+    if not is_terminal_debug_enabled():
         return
     action = 'BOTÓN CREADO EN PLANO PDF' if created else 'BOTÓN MODIFICADO EN PLANO PDF'
     has_area = bool(instance.has_area)
@@ -411,9 +432,7 @@ def on_pdf_marker_saved(sender, instance, created, **kwargs):
 
 @receiver(post_delete, sender=PdfMarker)
 def on_pdf_marker_deleted(sender, instance, **kwargs):
-    if not is_monitor_enabled() or getattr(kwargs.get('origin'), 'cloud_snapshot', None):
-        return
-    if PdfPlan.objects.filter(pk=instance.plan_id, cloud_snapshot__isnull=False).exists():
+    if not is_terminal_debug_enabled():
         return
     print_live_event(
         'BOTÓN ELIMINADO',
@@ -423,7 +442,6 @@ def on_pdf_marker_deleted(sender, instance, **kwargs):
 
 
 @receiver(post_delete, sender=PdfMarker)
-@receiver(post_delete, sender=Motor)
 def delete_button_source(sender, instance, using, **kwargs):
     if instance.source_workbook_id:
         WorkbookDocument.objects.using(using).filter(pk=instance.source_workbook_id, plan_mode='source').delete()
@@ -437,6 +455,58 @@ def _sync_workbook_worker(wb_pk, wb_revision, wb_plan_mode, wb_is_motor, content
         return
     return _register_workbook_record(rec, wb_pk, wb_revision, wb_plan_mode, wb_is_motor, content_bytes,
                                      assoc_key, drive_filename, manifest, drive_target) if register else rec
+
+
+def _sheets_sql(drive_id, sheets):
+    payload = json.dumps(sheets).replace("'", "''")
+    return f"""
+        DELETE FROM public.plan_workbook_sheets WHERE workbook_id IN
+            (SELECT id FROM public.workbook_documents WHERE drive_file_id = '{drive_id}');
+        INSERT INTO public.plan_workbook_sheets(workbook_id, name, is_listing, is_primary, is_protected, listing_order, origin_uuid)
+        SELECT w.id, item->>'name', (item->>'is_listing')::boolean, (item->>'is_primary')::boolean,
+            (item->>'is_protected')::boolean, (item->>'listing_order')::integer, item->>'origin_uuid'
+        FROM public.workbook_documents w, jsonb_array_elements('{payload}'::jsonb) WITH ORDINALITY AS tabs(item, position)
+        WHERE w.drive_file_id = '{drive_id}' ORDER BY position;
+        """
+
+
+def _refs_sql(drive_id, indices):
+    references = json.dumps(indices)
+    return f"""
+        DELETE FROM public.workbook_button_description_refs WHERE workbook_id IN
+            (SELECT id FROM public.workbook_documents WHERE drive_file_id = '{drive_id}');
+        INSERT INTO public.workbook_button_description_refs(workbook_id, button_index, description_ref)
+        SELECT w.id, idx::integer, 'drive:' || w.drive_file_id || '#markers/' || idx || '/descriptions'
+        FROM public.workbook_documents w, jsonb_array_elements_text('{references}'::jsonb) AS buttons(idx)
+        WHERE w.drive_file_id = '{drive_id}';
+        """
+
+
+def _listing_sql(assoc_key, drive_id, has_listing):
+    listing = 'book.id' if has_listing else 'NULL'
+    return f"""
+        UPDATE public.pdf_plans AS plan
+        SET workbook_id = book.id, listing_id = {listing}
+        FROM public.workbook_documents AS book
+        WHERE plan.company_id = book.company_id AND plan.association_key = '{assoc_key}'
+          AND book.drive_file_id = '{drive_id}';
+        """
+
+
+def _plan_catalog_sql(drive_id, key, manifest, previous):
+    """Tiny per-plan tables are replaced only when their saved value changed."""
+    sheets = manifest['sheets']
+    refs = [index for index, marker in enumerate(manifest['markers']) if marker.get('descriptions')]
+    listing = bool(manifest.get('listing'))
+    known = previous or {}
+    sql = ''
+    if previous is None or sheets != known.get('sheets'):
+        sql += _sheets_sql(drive_id, sheets)
+    if previous is None or refs != known.get('refs'):
+        sql += _refs_sql(drive_id, refs)
+    if previous is None or listing != known.get('listing'):
+        sql += _listing_sql(key, drive_id, listing)
+    return sql
 
 
 def _register_workbook_record(rec, wb_pk, wb_revision, wb_plan_mode, wb_is_motor, content_bytes, assoc_key,
@@ -479,32 +549,10 @@ def _register_workbook_record(rec, wb_pk, wb_revision, wb_plan_mode, wb_is_motor
     );
     """
     if manifest is not None:
-        sheets = json.dumps(manifest['sheets']).replace("'", "''")
-        references = json.dumps([index for index, marker in enumerate(manifest['markers']) if marker.get('descriptions')])
-        sql += f"""
-        DELETE FROM public.plan_workbook_sheets WHERE workbook_id IN
-            (SELECT id FROM public.workbook_documents WHERE drive_file_id = '{drive_id}');
-        INSERT INTO public.plan_workbook_sheets(workbook_id, name, is_listing, is_primary, is_protected, listing_order, origin_uuid)
-        SELECT w.id, item->>'name', (item->>'is_listing')::boolean, (item->>'is_primary')::boolean,
-            (item->>'is_protected')::boolean, (item->>'listing_order')::integer, item->>'origin_uuid'
-        FROM public.workbook_documents w, jsonb_array_elements('{sheets}'::jsonb) WITH ORDINALITY AS tabs(item, position)
-        WHERE w.drive_file_id = '{drive_id}' ORDER BY position;
-        DELETE FROM public.workbook_button_description_refs WHERE workbook_id IN
-            (SELECT id FROM public.workbook_documents WHERE drive_file_id = '{drive_id}');
-        INSERT INTO public.workbook_button_description_refs(workbook_id, button_index, description_ref)
-        SELECT w.id, idx::integer, 'drive:' || w.drive_file_id || '#markers/' || idx || '/descriptions'
-        FROM public.workbook_documents w, jsonb_array_elements_text('{references}'::jsonb) AS buttons(idx)
-        WHERE w.drive_file_id = '{drive_id}';
-        """
+        sql += _sheets_sql(drive_id, manifest['sheets'])
+        sql += _refs_sql(drive_id, [index for index, marker in enumerate(manifest['markers']) if marker.get('descriptions')])
     if (manifest or {}).get('kind') == 'pdf' or assoc_key.startswith('local_pdf_'):
-        listing = 'book.id' if manifest is None or manifest['listing'] else 'NULL'
-        sql += f"""
-        UPDATE public.pdf_plans AS plan
-        SET workbook_id = book.id, listing_id = {listing}
-        FROM public.workbook_documents AS book
-        WHERE plan.company_id = book.company_id AND plan.association_key = '{assoc_key}'
-          AND book.drive_file_id = '{drive_id}';
-        """
+        sql += _listing_sql(assoc_key, drive_id, manifest is None or bool(manifest['listing']))
     if sql_only:
         return sql
     rec['supabase_ok'] = run_supabase_sql_sync(
@@ -516,7 +564,7 @@ def _register_workbook_record(rec, wb_pk, wb_revision, wb_plan_mode, wb_is_motor
 
 @receiver(post_save, sender=WorkbookDocument)
 def on_workbook_saved(sender, instance, created, **kwargs):
-    if not is_monitor_enabled():
+    if not is_terminal_debug_enabled():
         return
     action = 'NUEVO LIBRO EXCEL CREADO' if created else 'CAMBIOS GUARDADOS EN LIBRO EXCEL'
     print_live_event(
@@ -524,14 +572,13 @@ def on_workbook_saved(sender, instance, created, **kwargs):
         f"Libro Excel: '{instance.name}' (ID: {instance.pk})",
         [
             f"Revisión actual     : #{instance.revision}",
-            f"Tamaño en memoria   : {len(instance.content):,} bytes",
         ],
     )
 
 
 @receiver(post_save, sender=PlanWorkbookSheet)
 def on_sheet_saved(sender, instance, created, **kwargs):
-    if created:
+    if created and is_terminal_debug_enabled():
         tipo = 'Listado de motores' if instance.is_listing else 'Ficha de motor'
         print_live_event(
             'HOJA DE EXCEL REGISTRADA',
@@ -545,38 +592,83 @@ def on_sheet_saved(sender, instance, created, **kwargs):
 
 @receiver(post_save, sender=SavedProject)
 def on_project_saved(sender, instance, created, **kwargs):
-    if not is_monitor_enabled():
+    if not is_terminal_debug_enabled():
         return
     action = 'PROYECTO GUARDADO EN BIBLIOTECA' if created else 'PROYECTO ACTUALIZADO EN BIBLIOTECA'
-    content_bytes = bytes(instance.content) if instance.content else b''
     print_live_event(
         action,
         f"Proyecto: '{instance.name}' (ID: {instance.pk})",
         [
             f"Plano PDF vinculado ID: {instance.pdf_plan_id or 'N/A'}",
-            f"Plano DXF vinculado ID: {instance.cad_plan_id or 'N/A'}",
-            f"Tamaño paquete (.planproj): {len(content_bytes):,} bytes",
         ],
     )
 
 
-def _sync_marker_snapshot(pdf_id, manifest, sql_only=False):
-    """Replace only this project's saved buttons; local numeric IDs are not global."""
+_DEFAULT_AREA_COLOR = 'rgba(59, 130, 246, 0.25)'
+
+
+def _sql_text(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _sql_value(value):
+    if value is None:
+        return 'NULL'
+    if isinstance(value, bool):
+        return 'TRUE' if value else 'FALSE'
+    if isinstance(value, float):
+        return repr(value) if math.isfinite(value) else 'NULL'
+    if isinstance(value, int):
+        return str(value)
+    return _sql_text(value)
+
+
+def _marker_cloud_row(item):
+    """The exact public.pdf_markers values that one saved button produces."""
+    scale = item.get('button_scale')
+    return {
+        'page': int(item['page']), 'x': float(item['x']), 'y': float(item['y']),
+        'label': item.get('label') or '', 'sheet': item.get('sheet') or '',
+        'category_id': item.get('category_id'), 'category_name': item.get('category_name'),
+        'has_area': bool(item.get('has_area', False)),
+        'area_radius_x': item.get('area_radius_x'), 'area_radius_y': item.get('area_radius_y'),
+        'area_color': item.get('area_color') or _DEFAULT_AREA_COLOR,
+        'area_shape': item.get('area_shape') or 'ellipse',
+        'button_color': item.get('button_color') or '',
+        'show_description': bool(item.get('show_description', False)),
+        'piece_source': bool(item.get('piece_source', False)),
+        'button_scale': 1 if scale is None else scale,
+    }
+
+
+def _marker_plan_sql(pdf_id):
+    return f"(SELECT p.id FROM public.pdf_plans p WHERE p.drive_file_id = {_sql_text(pdf_id)})"
+
+
+def _marker_lock_sql(pdf_id):
+    return f"SELECT 1 FROM public.pdf_plans WHERE drive_file_id = {_sql_text(pdf_id)} FOR UPDATE;\n"
+
+
+def _marker_setval_sql():
     from .cloud_projects import cloud_schema
-    payload = json.dumps(manifest.get('markers', [])).replace("'", "''")
-    pdf_id = pdf_id.replace("'", "''")
-    sql = f"""
-    SELECT 1 FROM public.pdf_plans WHERE drive_file_id = '{pdf_id}' FOR UPDATE;
-    SELECT setval(pg_get_serial_sequence('{cloud_schema()}.pdf_markers', 'id'),
-        GREATEST(COALESCE((SELECT max(id) FROM public.pdf_markers), 0) + 1, 1), false);
-    INSERT INTO public.button_categories(id, name)
+    return (f"SELECT setval(pg_get_serial_sequence('{cloud_schema()}.pdf_markers', 'id'),\n"
+            "    GREATEST(COALESCE((SELECT max(id) FROM public.pdf_markers), 0) + 1, 1), false);\n")
+
+
+def _marker_categories_sql(markers):
+    payload = json.dumps(markers).replace("'", "''")
+    return f"""INSERT INTO public.button_categories(id, name)
         SELECT DISTINCT (item->>'category_id')::uuid, item->>'category_name'
         FROM jsonb_array_elements('{payload}'::jsonb) item
         WHERE item->>'category_id' IS NOT NULL AND item->>'category_name' IS NOT NULL
         ON CONFLICT DO NOTHING;
-    DELETE FROM public.pdf_markers WHERE plan_id IN
-        (SELECT id FROM public.pdf_plans WHERE drive_file_id = '{pdf_id}');
-    INSERT INTO public.pdf_markers(plan_id, page, x, y, label, sheet_name, workbook_id,
+    """
+
+
+def _marker_insert_sql(pdf_id, markers, expected=None):
+    """Insert buttons in list order; ``expected`` turns a wrong row count into an error."""
+    payload = json.dumps(markers).replace("'", "''")
+    insert = f"""INSERT INTO public.pdf_markers(plan_id, page, x, y, label, sheet_name, workbook_id,
         category_id, has_area, area_radius_x, area_radius_y, area_color, area_shape, button_color, show_description, piece_source, button_scale)
     SELECT p.id, (item->>'page')::int, (item->>'x')::float, (item->>'y')::float,
         COALESCE(item->>'label', ''), COALESCE(item->>'sheet', ''),
@@ -584,14 +676,80 @@ def _sync_marker_snapshot(pdf_id, manifest, sql_only=False):
         (SELECT c.id FROM public.button_categories c
          WHERE c.id::text = item->>'category_id' OR lower(c.name) = lower(item->>'category_name') LIMIT 1),
         COALESCE((item->>'has_area')::boolean, false), (item->>'area_radius_x')::float,
-        (item->>'area_radius_y')::float, COALESCE(item->>'area_color', 'rgba(59, 130, 246, 0.25)'),
+        (item->>'area_radius_y')::float, COALESCE(item->>'area_color', '{_DEFAULT_AREA_COLOR}'),
         COALESCE(item->>'area_shape', 'ellipse'), COALESCE(item->>'button_color', ''), COALESCE((item->>'show_description')::boolean, false), COALESCE((item->>'piece_source')::boolean,false), COALESCE((item->>'button_scale')::float,1)
-    FROM public.pdf_plans p, jsonb_array_elements('{payload}'::jsonb) item
-    WHERE p.drive_file_id = '{pdf_id}';
-    """
+    FROM public.pdf_plans p, jsonb_array_elements('{payload}'::jsonb) WITH ORDINALITY AS t(item, position)
+    WHERE p.drive_file_id = {_sql_text(pdf_id)} ORDER BY t.position"""
+    if expected is None:
+        return insert + ';\n'
+    return (f"WITH i AS ({insert} RETURNING id)\n"
+            f"SELECT 1 / CASE WHEN (SELECT count(*) FROM i) = {int(expected)} THEN 1 ELSE 0 END;\n")
+
+
+def _marker_update_sql(pdf_id, remote_id, row):
+    sheet = _sql_text(row['sheet'])
+    category = (f"(SELECT c.id FROM public.button_categories c WHERE c.id::text = {_sql_value(row['category_id'])} "
+                f"OR lower(c.name) = lower({_sql_value(row['category_name'])}) LIMIT 1)")
+    return (
+        f"WITH u AS (UPDATE public.pdf_markers SET page = {int(row['page'])}, x = {_sql_value(row['x'])}, y = {_sql_value(row['y'])}, "
+        f"label = {_sql_text(row['label'])}, sheet_name = {sheet}, "
+        f"workbook_id = CASE WHEN {sheet} <> '' THEN (SELECT p.workbook_id FROM public.pdf_plans p WHERE p.drive_file_id = {_sql_text(pdf_id)}) END, "
+        f"category_id = {category}, has_area = {_sql_value(row['has_area'])}, "
+        f"area_radius_x = {_sql_value(row['area_radius_x'])}, area_radius_y = {_sql_value(row['area_radius_y'])}, "
+        f"area_color = {_sql_text(row['area_color'])}, area_shape = {_sql_text(row['area_shape'])}, "
+        f"button_color = {_sql_text(row['button_color'])}, show_description = {_sql_value(row['show_description'])}, "
+        f"piece_source = {_sql_value(row['piece_source'])}, button_scale = {_sql_value(row['button_scale'])} "
+        f"WHERE id = {int(remote_id)} AND plan_id = {_marker_plan_sql(pdf_id)} RETURNING id)\n"
+        "SELECT 1 / CASE WHEN (SELECT count(*) FROM u) = 1 THEN 1 ELSE 0 END;\n")
+
+
+def _marker_ids_sql(pdf_id):
+    return ("SELECT m.id FROM public.pdf_markers m JOIN public.pdf_plans p ON p.id = m.plan_id "
+            f"WHERE p.drive_file_id = {_sql_text(pdf_id)} ORDER BY m.id;")
+
+
+def _sync_marker_snapshot(pdf_id, manifest, sql_only=False):
+    """Replace only this project's saved buttons; local numeric IDs are not global."""
+    markers = manifest.get('markers', [])
+    sql = (_marker_lock_sql(pdf_id) + _marker_setval_sql() + _marker_categories_sql(markers)
+           + f"DELETE FROM public.pdf_markers WHERE plan_id IN {_marker_plan_sql(pdf_id)};\n"
+           + _marker_insert_sql(pdf_id, markers))
     if sql_only:
         return sql
     return run_supabase_sql_sync('Botones del proyecto guardado sincronizados', f'BEGIN; {sql} COMMIT;')
+
+
+def _sync_marker_delta(pdf_id, previous, current, remote_ids):
+    """SQL for only the buttons that changed, or None when remote rows cannot be addressed.
+
+    ``previous``/``current`` map local button ids to their cloud rows and
+    ``remote_ids`` maps them to ``public.pdf_markers.id``. Every UPDATE/DELETE
+    checks its row count, so a diverged remote makes the transaction fail.
+    Returns ``(sql, added_ids)``; empty SQL means nothing changed.
+    """
+    removed = [pk for pk in previous if pk not in current]
+    changed = [pk for pk in current if pk in previous and previous[pk] != current[pk]]
+    added = [pk for pk in current if pk not in previous]
+    if any(not isinstance(remote_ids.get(pk), int) for pk in removed + changed):
+        return None
+    if not (removed or changed or added):
+        return '', []
+    touched = [current[pk] for pk in changed + added]
+    sql = _marker_lock_sql(pdf_id)
+    if added:
+        sql += _marker_setval_sql()
+    if touched:
+        sql += _marker_categories_sql(touched)
+    if removed:
+        identifiers = ', '.join(str(remote_ids[pk]) for pk in removed)
+        sql += (f"WITH d AS (DELETE FROM public.pdf_markers WHERE plan_id = {_marker_plan_sql(pdf_id)} "
+                f"AND id IN ({identifiers}) RETURNING id)\n"
+                f"SELECT 1 / CASE WHEN (SELECT count(*) FROM d) = {len(removed)} THEN 1 ELSE 0 END;\n")
+    for pk in changed:
+        sql += _marker_update_sql(pdf_id, remote_ids[pk], current[pk])
+    if added:
+        sql += _marker_insert_sql(pdf_id, [current[pk] for pk in added], expected=len(added))
+    return sql, added
 
 
 def _verify_saved_registration(kind, manifest, source, content, pdf_id, excel_id, key, revision, filename):
@@ -691,36 +849,76 @@ def publication_lock(saved_pk):
                 cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
 
 
-def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference=None):
-    """Publish one immutable save, then record its actual remote outcome."""
+def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference=None, manifest=None,
+                             document=None, marker_pks=None, live=False):
+    """Publish one immutable save, then record its actual remote outcome.
+
+    Files that did not change since the last confirmed publication are never
+    uploaded again: the PDF and the workbook are compared by SHA-256 and, when
+    both match, only the database rows that changed are written.
+    """
     if not is_monitor_enabled():
         return
     from .cloud_projects import (CloudUnavailable, drive_pair_checksums, drive_pair_version,
                                  manifest_metadata, project_title, shared_publish_target, snapshot_identity, workbook_version)
     from .cloud_save import capture_base_state
     from .file_content import read_content
-    from .project_service import open_plan_source, plan_model
+    from .models import WorkbookDocument
+    from .plan_workbook import ensure_workbook
+    from .project_service import build_project_manifest, open_plan_source
     from .tenant_runtime import workspace
 
     plan_pk, plan_name = plan.pk, plan.name
-    document = plan.workbook
+    if document is None:
+        document = ensure_workbook(plan)
     assoc_key = plan.cloud_key
     shared = bool(getattr(plan, 'cloud_origin', ''))
     pdf_id = getattr(plan, 'cloud_origin', '')
     timestamp = timezone.localtime(saved_at).strftime('%Y-%m-%d_%H-%M-%S')
-    title = re.sub(r'\.(pdf|dxf|xlsx|csv)$', '', plan_name, flags=re.IGNORECASE).strip() or 'Plano'
+    title = re.sub(r'\.(pdf|xlsx|csv)$', '', plan_name, flags=re.IGNORECASE).strip() or 'Plano'
     basename = f'{title[:255 - len(timestamp) - 8].rstrip()} - {timestamp}'
     workbook_args = document.pk, document.revision, document.plan_mode, document.is_motor
     previous_workbook_version = getattr(plan, 'cloud_workbook_version', '')
     has_snapshot = bool(getattr(plan, 'cloud_snapshot', None))
-    pages = list(plan.pages) if kind == 'pdf' else []
-    target = {'pdf_plan_id' if kind == 'pdf' else 'cad_plan_id': plan_pk, 'saved_at': saved_at}
+    pages = list(plan.pages)
+    target = {'pdf_plan_id': plan_pk, 'saved_at': saved_at}
     saved_pk = SavedProject.objects.filter(**target).values_list('pk', flat=True).first()
     if content_reference is None:
         content_reference = SavedProject.objects.filter(**target).values_list('content', flat=True).get()
-    if content is None and kind == 'pdf' and content_reference:
-        content = read_content(content_reference)
-    base_state = capture_base_state(plan, content) if kind == 'pdf' else None
+
+    from_zip, zip_bytes = False, content
+    if manifest is None:
+        if zip_bytes is None and content_reference:
+            try:
+                zip_bytes = read_content(content_reference)
+            except OSError:
+                zip_bytes = None
+        if zip_bytes:
+            try:
+                with ZipFile(BytesIO(zip_bytes)) as archive:
+                    manifest = json.loads(archive.read('manifest.json'))
+                from_zip = True
+            except (BadZipFile, KeyError, ValueError):
+                zip_bytes = None
+        if manifest is None:
+            manifest, document, rows = build_project_manifest(plan, document=document)
+            marker_pks = [row.pk for row in rows]
+    if from_zip or (marker_pks is not None and len(marker_pks) != len(manifest['markers'])):
+        marker_pks = None
+    if from_zip:
+        base_state = capture_base_state(plan, zip_bytes, document=document)
+    else:
+        base_state = capture_base_state(plan, manifest=manifest, document=document, marker_pks=marker_pks,
+                                        previous_base=plan.cloud_base_state)
+    zip_bytes = None
+    source_sha256, workbook_sha256 = base_state['source'], base_state['workbook_sha256']
+    workbook_ref = document.__dict__.get('content')
+    if not isinstance(workbook_ref, str):
+        workbook_ref = WorkbookDocument.objects.filter(pk=document.pk).values_list('content', flat=True).first() or ''
+    curr_rows = ({str(pk): _marker_cloud_row(item) for pk, item in zip(marker_pks, manifest['markers'])}
+                 if marker_pks is not None else None)
+    refs = [index for index, item in enumerate(manifest['markers']) if item.get('descriptions')]
+    display = manifest.get('display_settings', {})
     company = workspace.get()
     active_key = (company.company_id if company else None, saved_pk or plan_pk, saved_at.isoformat())
     with _REGISTRATION_LOCK:
@@ -728,12 +926,50 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     SavedProject.objects.filter(**target).update(cloud_status='pending', cloud_error='', cloud_stage='queued', cloud_progress=5)
     queued_at = time.perf_counter()
 
+    def wrap(body, pdf_drive_id, with_ids):
+        tail = _marker_ids_sql(pdf_drive_id) if with_ids else 'SELECT true AS saved;'
+        return f'BEGIN; {body} COMMIT; {tail}'
+
+    def confirmed_ids(with_ids):
+        """Map local button ids to the database ids returned by the last statement."""
+        if not with_ids or curr_rows is None:
+            return None
+        found = [row['id'] for row in last_sql_rows() if isinstance(row, dict) and isinstance(row.get('id'), int)]
+        return dict(zip(curr_rows, found)) if len(found) == len(curr_rows) else None
+
+    def synced_state(pdf_drive_id, excel_drive_id, key, source_hash, workbook_hash, remote_ids):
+        return {
+            'pdf_id': pdf_drive_id, 'excel_id': excel_drive_id, 'key': key,
+            'source_sha256': source_hash, 'workbook_sha256': workbook_hash, 'title': title,
+            'name': manifest['name'], 'display': display, 'sheets': manifest['sheets'], 'refs': refs,
+            'listing': bool(manifest.get('listing')), 'revision': workbook_args[1], 'plan_mode': workbook_args[2],
+            'markers': curr_rows, 'remote_marker_ids': remote_ids,
+        }
+
+    def read_saved_files():
+        """Bytes of exactly this save, read only when something really must be uploaded."""
+        source = workbook_content = None
+        if content_reference:
+            try:
+                with ZipFile(BytesIO(read_content(content_reference))) as archive:
+                    workbook_content = archive.read('workbooks/w1.xlsx')
+                    if 'plan/source.pdf' in archive.namelist():
+                        source = archive.read('plan/source.pdf')
+            except (BadZipFile, KeyError, OSError, ValueError):
+                workbook_content = source = None
+        if workbook_content is None:
+            workbook_content = read_content(workbook_ref)
+        if source is None:
+            with open_plan_source('pdf', PdfPlan.objects.get(pk=plan_pk)) as stream:
+                source = stream.read()
+        return source, workbook_content
+
     def publish():
         state, error = 'error', 'No se pudo almacenar el proyecto completo en la nube. Se reintentará la sincronización automáticamente.'
         completed = 5
         timings = []
         stage, started = 'queued', queued_at
-        pdf_reused = False
+        pdf_reused = unchanged = False
 
         def next_stage(name):
             nonlocal stage, started
@@ -746,147 +982,228 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             next_stage(name)
             completed = value
             SavedProject.objects.filter(**target).update(cloud_stage=name, cloud_progress=value)
+
+        def publish_unchanged(prev_base, prev_cloud, pdf_drive_id, workbook_version_now):
+            """Both files match the last confirmed publication: write only changed rows."""
+            nonlocal completed
+            progress('database', 60)
+            excel_drive_id, key = prev_cloud['excel_id'], prev_cloud['key']
+            remote_ids = {str(pk): value for pk, value in (prev_cloud.get('remote_marker_ids') or {}).items()}
+            pdf_literal = _sql_text(pdf_drive_id)
+            name_sql = (f"UPDATE public.pdf_plans SET name = {_sql_text(plan_name)}, "
+                        f"display_settings = {_sql_text(json.dumps(display))}::jsonb WHERE drive_file_id = {pdf_literal};\n")
+            book_sql = (f"UPDATE public.workbook_documents SET revision = {int(workbook_args[1] or 1)}, "
+                        f"plan_mode = {_sql_text(workbook_args[2] or 'pdf')}, updated_at = CURRENT_TIMESTAMP "
+                        f"WHERE drive_file_id = {_sql_text(excel_drive_id)};\n")
+            full_body = (name_sql + book_sql + _plan_catalog_sql(excel_drive_id, key, manifest, None)
+                         + _sync_marker_snapshot(pdf_drive_id, manifest, sql_only=True))
+            full_script = wrap(full_body, pdf_drive_id, True)
+            delta = None
+            if curr_rows is not None and isinstance(prev_cloud.get('markers'), dict):
+                delta = _sync_marker_delta(pdf_drive_id, prev_cloud['markers'], curr_rows, remote_ids)
+            script, with_ids = full_script, True
+            if delta is not None:
+                head = ''
+                if manifest['name'] != prev_cloud.get('name') or display != prev_cloud.get('display'):
+                    head += name_sql
+                if list(workbook_args[1:3]) != [prev_cloud.get('revision'), prev_cloud.get('plan_mode')]:
+                    head += book_sql
+                head += _plan_catalog_sql(excel_drive_id, key, manifest, prev_cloud)
+                with_ids = bool(delta[0].strip())
+                body = head + delta[0]
+                script = wrap(body, pdf_drive_id, with_ids) if body.strip() else None
+            synced = synced_state(pdf_drive_id, excel_drive_id, key, source_sha256, workbook_sha256,
+                                  remote_ids if delta is not None else {})
+            if script is None:
+                database_ok = True
+            else:
+                receipt = {'sql': full_script, 'pdf_pk': plan_pk, 'workbook_version': workbook_version_now,
+                           'base_state': {**prev_base, **base_state}, 'synced_cloud': {**synced, 'remote_marker_ids': {}}}
+                SavedProject.objects.filter(**target).update(cloud_receipt=receipt, cloud_status='uploaded', cloud_error='',
+                                                             cloud_stage='database', cloud_progress=100)
+                completed = 100
+                database_ok = run_supabase_sql_sync('Cambios del plano registrados', script, attempts=1)
+                if not database_ok and delta is not None:
+                    # The remote rows drifted or the reply was lost: rewrite this plan's rows in one transaction.
+                    database_ok = run_supabase_sql_sync('Plano completo registrado en una transacción', full_script, attempts=1)
+                    with_ids = True
+            if not database_ok:
+                return False
+            ids = confirmed_ids(with_ids and script is not None)
+            if ids is not None:
+                synced['remote_marker_ids'] = ids
+            elif script is not None and with_ids:
+                synced['remote_marker_ids'] = {}
+            PdfPlan.objects.filter(pk=plan_pk, saved_project__saved_at=saved_at).update(
+                cloud_base_state={**prev_base, **base_state, 'synced_cloud': synced})
+            return True
+
         try:
             if not SavedProject.objects.filter(**target).exists():
                 return
-            current_shared = shared
-            current_pdf_id = pdf_id
-            current_previous_workbook_version = previous_workbook_version
-            current_has_snapshot = has_snapshot
-            if kind == 'pdf':
-                latest = PdfPlan.objects.filter(pk=plan_pk).values(
-                    'cloud_origin', 'cloud_workbook_version', 'cloud_snapshot',
-                ).first()
-                if latest:
-                    current_pdf_id = latest['cloud_origin'] or ''
-                    current_shared = bool(current_pdf_id)
-                    current_previous_workbook_version = latest['cloud_workbook_version'] or ''
-                    current_has_snapshot = bool(latest['cloud_snapshot'])
-            # Queued saves retain only a small immutable reference, not every
-            # multi-megabyte archive or its loaded model instances in RAM.
-            with ZipFile(BytesIO(read_content(content_reference))) as archive:
-                manifest = json.loads(archive.read('manifest.json'))
-                source_member = f'plan/source.{kind}'
-                if source_member in archive.namelist():
-                    source = archive.read(source_member)
-                else:
-                    with open_plan_source(kind, plan_model(kind).objects.get(pk=plan_pk)) as stream:
-                        source = stream.read()
-                key = assoc_key
-                workbook_content = archive.read('workbooks/w1.xlsx')
-                pdf_options, workbook_options = {}, {}
-                progress('preparing', 10)
-                if current_shared:
-                    if not current_pdf_id:
-                        raise CloudUnavailable('Vuelve a abrir la versión de la nube para vincular el Excel original.')
-                    remote = shared_publish_target(plan_pk, current_pdf_id, source)
-                    key = remote['projectKey']
-                    if not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', key):
-                        raise CloudUnavailable('El proyecto original tiene una asociación no válida en la nube.')
-                    pdf_options['drive_target'] = {'id': current_pdf_id, 'modifiedTime': remote['pdfVersion'], 'force': True}
-                    if remote.get('excelId'):
-                        workbook_options['drive_target'] = {'id': remote['excelId'], 'modifiedTime': remote['date'], 'force': True}
-                    else:
-                        workbook_options['drive_target'] = {
-                            'missing': True, 'previous_id': current_previous_workbook_version.partition(':')[0], 'force': True,
-                        }
-                source_sha256 = hashlib.sha256(source).hexdigest()
-                can_reuse_pdf = bool(
-                    kind == 'pdf'
-                    and current_shared
-                    and remote.get('id')
-                    and remote.get('pdfChecksum')
-                    and str(remote['pdfChecksum']).lower() == source_sha256
-                    and project_title(remote.get('name', '')).casefold() == title.casefold()
-                )
-                if can_reuse_pdf:
-                    progress('excel', 45)
-                    pdf = {
-                        'drive_file_id': remote['id'],
-                        'name': remote['name'],
-                        'modified_time': remote['pdfVersion'],
-                        'drive_version': remote.get('pdfRevision'),
-                        'sha256_checksum': remote['pdfChecksum'],
-                        'action': 'reused',
-                    }
-                    pdf_reused = True
-                    book = _sync_workbook_worker(
-                        *workbook_args, workbook_content, key, f'{basename}.xlsx',
-                        manifest, source, register=False, **workbook_options,
-                    )
-                else:
-                    progress('pdf', 20)
-                    # Only the two independent file transfers overlap. SQL, version
-                    # checks, receipts and the outer publication queue stay ordered.
-                    from .tenant_runtime import capture_workspace
-                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='project-upload') as uploads:
-                        pdf_job = uploads.submit(capture_workspace(_sync_pdf_plan_worker), plan_pk, plan_name, source, pages,
-                            f'{basename}.pdf', key, register=False, **pdf_options) if kind == 'pdf' else None
-                        book_job = uploads.submit(capture_workspace(_sync_workbook_worker), *workbook_args, workbook_content, key,
-                            f'{basename}.xlsx', manifest, source, register=False, **workbook_options)
-                        pdf = pdf_job.result() if pdf_job else None
-                        if kind == 'pdf' and not pdf:
-                            raise RuntimeError('No se pudo subir el PDF.')
-                        pdf_reused = bool(pdf and pdf.get('action') == 'reused')
-                        progress('excel', 50)
-                        book = book_job.result()
-                if not book:
-                    raise RuntimeError('No se pudo subir el Excel.')
-                if kind == 'pdf':
-                    if not current_shared:
-                        remote = {'id': pdf['drive_file_id'], 'excelId': book['drive_file_id'], 'projectKey': key}
-                    pdf_name = pdf['name'] if pdf_reused and pdf.get('name') else f'{basename}.pdf'
-                    remote.update(excelId=book['drive_file_id'], name=pdf_name, pdfVersion=pdf['modified_time'],
-                                  excelName=f'{basename}.xlsx', date=book['modified_time'])
-                    remote.pop('pdfHash', None)
-                    for field, attr, record in [
-                        ('pdfRevision', 'drive_version', pdf),
-                        ('excelRevision', 'drive_version', book),
-                        ('pdfChecksum', 'sha256_checksum', pdf),
-                        ('excelChecksum', 'sha256_checksum', book),
-                    ]:
-                        remote.pop(field, None)
-                        if record.get(attr):
-                            remote[field] = record[attr]
-                    identity = snapshot_identity(remote, manifest_metadata(manifest), manifest)
-                    local = PdfPlan.objects.filter(pk=plan_pk)
-                    local.update(cloud_origin=pdf['drive_file_id'], cloud_workbook_version=workbook_version(remote),
-                                 owner_username=manifest.get('owner_username', ''), cloud_base_state=base_state)
-                    if current_has_snapshot and not PdfPlan.objects.exclude(pk=plan_pk).filter(cloud_snapshot=identity).exists():
-                        local.update(cloud_snapshot=identity)
-                sql = _register_pdf_record(pdf, plan_pk, plan_name, source, pages, key, pdf_options.get('drive_target'), sql_only=True) if kind == 'pdf' else ''
-                sql += _register_workbook_record(book, *workbook_args, workbook_content, key,
-                    f'{basename}.xlsx', manifest, workbook_options.get('drive_target'), sql_only=True)
-                if kind == 'pdf':
-                    sql += _sync_marker_snapshot(pdf['drive_file_id'], manifest, sql_only=True)
-                    display = json.dumps(manifest.get('display_settings', {})).replace("'", "''")
-                    sql += f"UPDATE public.pdf_plans SET display_settings='{display}'::jsonb WHERE drive_file_id='{pdf['drive_file_id']}';"
-                sql = f'BEGIN; {sql} COMMIT; SELECT true AS saved;'
-                wb_version = workbook_version(remote) if kind == 'pdf' else ''
-                pair = drive_pair_version(remote) if kind == 'pdf' else None
-                checksums = drive_pair_checksums(remote) if kind == 'pdf' else None
-                receipt = {'sql': sql}
-                if kind == 'pdf' and (pair or checksums):
-                    receipt.update(pdf_pk=plan_pk, workbook_version=wb_version,
-                                   drive_pair=pair, drive_checksums=checksums, base_state=base_state)
-                # Receipt survives restarts: retry database registration without uploading files again.
-                SavedProject.objects.filter(**target).update(cloud_receipt=receipt, cloud_status='uploaded', cloud_error='', cloud_stage='database', cloud_progress=100)
-                next_stage('database')
-                completed = 100
-                database_ok = run_supabase_sql_sync('Proyecto completo registrado en una transacción', sql, attempts=1)
-                if not database_ok:
-                    database_ok = _verify_saved_registration(kind, manifest, source, workbook_content,
-                        pdf['drive_file_id'] if pdf else '', book['drive_file_id'], key, workbook_args[1], f'{basename}.xlsx')
+            current_shared, current_pdf_id = shared, pdf_id
+            current_previous_workbook_version, current_has_snapshot = previous_workbook_version, has_snapshot
+            prev_base = {}
+            latest = PdfPlan.objects.filter(pk=plan_pk).values(
+                'cloud_origin', 'cloud_workbook_version', 'cloud_snapshot', 'cloud_base_state',
+            ).first()
+            if latest:
+                current_pdf_id = latest['cloud_origin'] or ''
+                current_shared = bool(current_pdf_id)
+                current_previous_workbook_version = latest['cloud_workbook_version'] or ''
+                current_has_snapshot = bool(latest['cloud_snapshot'])
+                prev_base = latest['cloud_base_state'] if isinstance(latest['cloud_base_state'], dict) else {}
+            prev_cloud = prev_base.get('synced_cloud')
+            if not isinstance(prev_cloud, dict):
+                prev_cloud = None
+            progress('preparing', 10)
+            same_pdf = bool(
+                current_shared and prev_cloud and prev_cloud.get('pdf_id') == current_pdf_id
+                and prev_cloud.get('excel_id') and prev_cloud.get('key')
+                and prev_cloud.get('source_sha256') == source_sha256
+                and (prev_cloud.get('title') or '').casefold() == title.casefold()
+            )
+            if same_pdf and prev_cloud.get('workbook_sha256') == workbook_sha256:
+                unchanged = pdf_reused = True
+                database_ok = publish_unchanged(prev_base, prev_cloud, current_pdf_id, current_previous_workbook_version)
                 state = 'synced' if database_ok else 'uploaded'
                 error = ''
-                if database_ok and kind == 'pdf' and (pair or checksums):
-                    updated_base = dict(base_state)
-                    if pair:
-                        updated_base['drive_pair'] = pair
-                    if checksums:
-                        updated_base['drive_checksums'] = checksums
-                    local.filter(cloud_workbook_version=wb_version, saved_project__saved_at=saved_at).update(
-                        cloud_base_state=updated_base)
+                return
+            source, workbook_content = read_saved_files()
+            key = assoc_key
+            pdf_options, workbook_options = {}, {}
+            if current_shared:
+                if not current_pdf_id:
+                    raise CloudUnavailable('Vuelve a abrir la versión de la nube para vincular el Excel original.')
+                remote = shared_publish_target(plan_pk, current_pdf_id, source)
+                key = remote['projectKey']
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', key):
+                    raise CloudUnavailable('El proyecto original tiene una asociación no válida en la nube.')
+                pdf_options['drive_target'] = {'id': current_pdf_id, 'modifiedTime': remote['pdfVersion'], 'force': True}
+                if remote.get('excelId'):
+                    workbook_options['drive_target'] = {'id': remote['excelId'], 'modifiedTime': remote['date'], 'force': True}
+                else:
+                    workbook_options['drive_target'] = {
+                        'missing': True, 'previous_id': current_previous_workbook_version.partition(':')[0], 'force': True,
+                    }
+            actual_source_sha256 = hashlib.sha256(source).hexdigest()
+            actual_workbook_sha256 = hashlib.sha256(workbook_content).hexdigest()
+            can_reuse_pdf = bool(
+                current_shared
+                and remote.get('id')
+                and remote.get('pdfChecksum')
+                and str(remote['pdfChecksum']).lower() == actual_source_sha256
+                and project_title(remote.get('name', '')).casefold() == title.casefold()
+            )
+            if can_reuse_pdf:
+                progress('excel', 45)
+                pdf = {
+                    'drive_file_id': remote['id'],
+                    'name': remote['name'],
+                    'modified_time': remote['pdfVersion'],
+                    'drive_version': remote.get('pdfRevision'),
+                    'sha256_checksum': remote['pdfChecksum'],
+                    'action': 'reused',
+                }
+                pdf_reused = True
+                book = _sync_workbook_worker(
+                    *workbook_args, workbook_content, key, f'{basename}.xlsx',
+                    manifest, source, register=False, **workbook_options,
+                )
+            else:
+                progress('pdf', 20)
+                # Only the two independent file transfers overlap. SQL, version
+                # checks, receipts and the outer publication queue stay ordered.
+                from .tenant_runtime import capture_workspace
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix='project-upload') as uploads:
+                    pdf_job = uploads.submit(capture_workspace(_sync_pdf_plan_worker), plan_pk, plan_name, source, pages,
+                        f'{basename}.pdf', key, register=False, **pdf_options)
+                    book_job = uploads.submit(capture_workspace(_sync_workbook_worker), *workbook_args, workbook_content, key,
+                        f'{basename}.xlsx', manifest, source, register=False, **workbook_options)
+                    pdf = pdf_job.result()
+                    if not pdf:
+                        raise RuntimeError('No se pudo subir el PDF.')
+                    pdf_reused = pdf.get('action') == 'reused'
+                    progress('excel', 50)
+                    book = book_job.result()
+            if not book:
+                raise RuntimeError('No se pudo subir el Excel.')
+            if not current_shared:
+                remote = {'id': pdf['drive_file_id'], 'excelId': book['drive_file_id'], 'projectKey': key}
+            pdf_name = pdf['name'] if pdf_reused and pdf.get('name') else f'{basename}.pdf'
+            remote.update(excelId=book['drive_file_id'], name=pdf_name, pdfVersion=pdf['modified_time'],
+                          excelName=f'{basename}.xlsx', date=book['modified_time'])
+            remote.pop('pdfHash', None)
+            for field, attr, record in [
+                ('pdfRevision', 'drive_version', pdf),
+                ('excelRevision', 'drive_version', book),
+                ('pdfChecksum', 'sha256_checksum', pdf),
+                ('excelChecksum', 'sha256_checksum', book),
+            ]:
+                remote.pop(field, None)
+                if record.get(attr):
+                    remote[field] = record[attr]
+            identity = snapshot_identity(remote, manifest_metadata(manifest), manifest)
+            local = PdfPlan.objects.filter(pk=plan_pk)
+            local.update(cloud_origin=pdf['drive_file_id'], cloud_workbook_version=workbook_version(remote),
+                         owner_username=manifest.get('owner_username', ''), cloud_base_state=base_state)
+            if current_has_snapshot and not PdfPlan.objects.exclude(pk=plan_pk).filter(cloud_snapshot=identity).exists():
+                local.update(cloud_snapshot=identity)
+            pdf_drive_id, excel_drive_id = pdf['drive_file_id'], book['drive_file_id']
+            body = _register_pdf_record(pdf, plan_pk, plan_name, source, pages, key, pdf_options.get('drive_target'), sql_only=True)
+            body += _register_workbook_record(book, *workbook_args, workbook_content, key,
+                f'{basename}.xlsx', manifest, workbook_options.get('drive_target'), sql_only=True)
+            snapshot_markers = _sync_marker_snapshot(pdf_drive_id, manifest, sql_only=True)
+            display_json = json.dumps(display).replace("'", "''")
+            display_sql = f"UPDATE public.pdf_plans SET display_settings='{display_json}'::jsonb WHERE drive_file_id='{pdf_drive_id}';"
+            full_script = wrap(body + snapshot_markers + display_sql, pdf_drive_id, True)
+            delta = None
+            known_ids = {}
+            if (prev_cloud and curr_rows is not None and isinstance(prev_cloud.get('markers'), dict)
+                    and prev_cloud.get('pdf_id') == pdf_drive_id and prev_cloud.get('excel_id') == excel_drive_id):
+                known_ids = {str(pk): value for pk, value in (prev_cloud.get('remote_marker_ids') or {}).items()}
+                delta = _sync_marker_delta(pdf_drive_id, prev_cloud['markers'], curr_rows, known_ids)
+            script, with_ids = full_script, True
+            if delta is not None:
+                with_ids = bool(delta[0].strip())
+                script = wrap(body + delta[0] + display_sql, pdf_drive_id, with_ids)
+            wb_version = workbook_version(remote)
+            pair = drive_pair_version(remote)
+            checksums = drive_pair_checksums(remote)
+            synced = synced_state(pdf_drive_id, excel_drive_id, key, actual_source_sha256, actual_workbook_sha256,
+                                  known_ids if delta is not None else {})
+            receipt = {'sql': full_script, 'pdf_pk': plan_pk, 'workbook_version': wb_version, 'base_state': base_state,
+                       'synced_cloud': {**synced, 'remote_marker_ids': {}}}
+            if pair or checksums:
+                receipt.update(drive_pair=pair, drive_checksums=checksums)
+            # Receipt survives restarts: retry database registration without uploading files again.
+            SavedProject.objects.filter(**target).update(cloud_receipt=receipt, cloud_status='uploaded', cloud_error='', cloud_stage='database', cloud_progress=100)
+            next_stage('database')
+            completed = 100
+            database_ok = run_supabase_sql_sync('Proyecto completo registrado en una transacción', script, attempts=1)
+            registered = database_ok
+            if not database_ok and delta is not None:
+                database_ok = registered = run_supabase_sql_sync('Proyecto completo registrado en una transacción', full_script, attempts=1)
+                with_ids = True
+            if not database_ok:
+                database_ok = _verify_saved_registration(kind, manifest, source, workbook_content,
+                    pdf_drive_id, excel_drive_id, key, workbook_args[1], f'{basename}.xlsx')
+            state = 'synced' if database_ok else 'uploaded'
+            error = ''
+            if database_ok:
+                ids = confirmed_ids(registered and with_ids)
+                if ids is not None:
+                    synced['remote_marker_ids'] = ids
+                elif not registered or with_ids:
+                    synced['remote_marker_ids'] = {}
+                updated_base = dict(base_state)
+                if pair:
+                    updated_base['drive_pair'] = pair
+                if checksums:
+                    updated_base['drive_checksums'] = checksums
+                updated_base['synced_cloud'] = synced
+                local.filter(cloud_workbook_version=wb_version, saved_project__saved_at=saved_at).update(
+                    cloud_base_state=updated_base)
         except CloudUnavailable as exc:
             error = str(exc)
         except Exception as exc:
@@ -895,7 +1212,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             with _REGISTRATION_LOCK:
                 _ACTIVE_PUBLISH_KEYS.discard(active_key)
             next_stage('finished')
-            _log_line(f"  [PROJECT PERF] kind={kind} state={state} pdf_reused={pdf_reused} {' '.join(timings)}")
+            _log_line(f"  [PROJECT PERF] kind={kind} state={state} live={live} unchanged_files={unchanged} pdf_reused={pdf_reused} {' '.join(timings)}")
             SavedProject.objects.filter(**target).update(cloud_status=state, cloud_error=error,
                 cloud_stage='done' if state == 'synced' else state, cloud_progress=100 if state == 'synced' else completed)
             if state == 'synced':
@@ -936,12 +1253,14 @@ def retry_cloud_registrations(project_ids=None):
             query = SavedProject.objects.filter(pk=pk, saved_at=stamp, cloud_status='uploaded')
             if query.exists() and run_supabase_sql_sync('Confirmación automática del guardado', sql, attempts=1):
                 query.update(cloud_status='synced', cloud_stage='done', cloud_progress=100, cloud_error='')
-                if (receipt.get('drive_pair') or receipt.get('drive_checksums')) and receipt.get('pdf_pk'):
+                if (receipt.get('drive_pair') or receipt.get('drive_checksums') or receipt.get('synced_cloud')) and receipt.get('pdf_pk'):
                     updated_base = dict(receipt.get('base_state') or {})
                     if receipt.get('drive_pair'):
                         updated_base['drive_pair'] = receipt['drive_pair']
                     if receipt.get('drive_checksums'):
                         updated_base['drive_checksums'] = receipt['drive_checksums']
+                    if receipt.get('synced_cloud'):
+                        updated_base['synced_cloud'] = receipt['synced_cloud']
                     PdfPlan.objects.filter(
                         pk=receipt['pdf_pk'],
                         cloud_workbook_version=receipt.get('workbook_version', ''),
@@ -955,69 +1274,24 @@ def retry_cloud_registrations(project_ids=None):
     cutoff = timezone.now() - timedelta(seconds=90)
     stale_pending = SavedProject.objects.filter(
         cloud_status__in=['pending', 'error'], saved_at__lte=cutoff,
-    ).select_related('pdf_plan__workbook', 'cad_plan__workbook')
+    ).select_related('pdf_plan__workbook')
     if project_ids is not None:
         stale_pending = stale_pending.filter(pk__in=project_ids)
     for saved in stale_pending:
-        plan = saved.pdf_plan if saved.pdf_plan_id else saved.cad_plan
+        plan = saved.pdf_plan
         content_ref = saved.__dict__.get('content')
-        if not plan or not plan.workbook_id or not content_ref:
+        if not plan or not plan.workbook_id:
             continue
         with _REGISTRATION_LOCK:
             key = (company.company_id if company else None, saved.pk, saved.saved_at.isoformat())
             if key in _ACTIVE_PUBLISH_KEYS or time.monotonic() - _REGISTRATION_RETRIES.get(key, -1000) < 60:
                 continue
             _REGISTRATION_RETRIES[key] = time.monotonic()
-        kind = 'pdf' if saved.pdf_plan_id else 'dxf'
         try:
-            queue_saved_project_sync(kind, plan, None, saved.saved_at, content_reference=content_ref)
+            queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference=content_ref or '')
         except OSError:
             SavedProject.objects.filter(pk=saved.pk, saved_at=saved.saved_at, cloud_status='pending').update(
                 cloud_status='error',
                 cloud_error='No se pudo reanudar la subida pendiente a la nube. Se reintentará la sincronización automáticamente.',
                 cloud_stage='error',
             )
-
-
-@receiver(post_save, sender=Plan)
-def on_cad_plan_saved(sender, instance, created, **kwargs):
-    action = 'NUEVO PLANO DXF IMPORTADO' if created else 'PLANO DXF ACTUALIZADO'
-    print_live_event(
-        action,
-        f"Plano AutoCAD DXF: '{instance.name}' (ID: {instance.pk})",
-        [f"Tamaño: {instance.size:,} bytes"],
-    )
-
-
-@receiver(post_save, sender=Motor)
-def on_cad_motor_saved(sender, instance, created, **kwargs):
-    if not created:
-        print_live_event(
-            'MOTOR DXF ACTUALIZADO',
-            f"Motor '{instance.name}' (ID: {instance.pk})",
-            [
-                f"Posición (X, Y): ({instance.x:.2f}, {instance.y:.2f})",
-                f"Hoja asignada  : '{instance.sheet_name or 'Sin hoja'}'",
-                f"Área activa    : {'Sí' if instance.has_area else 'No'}",
-            ],
-        )
-
-
-class TerminalDebugMiddleware:
-    """Middleware que informa en la terminal cada cambio o acción interactiva en la app."""
-
-    def __init__(self, get_response):
-        self.get_response = get_response
-
-    def __call__(self, request):
-        if is_monitor_enabled() and request.path.startswith('/api/'):
-            if request.method == 'POST':
-                now = datetime.now().strftime('%H:%M:%S')
-                user_str = request.user.username if getattr(request, 'user', None) and request.user.is_authenticated else 'anónimo'
-                _log_line(f"\n⚡ [{now}] [ACCIÓN EN APP] Usuario '{user_str}' -> {request.method} {request.path}")
-            elif re.match(r'^/api/(pdf/plans|plans|workbooks)/\d+/$', request.path):
-                now = datetime.now().strftime('%H:%M:%S')
-                _log_line(f"👁️  [{now}] [CARGANDO EN VISOR] {request.path} (En memoria - Sin descargar al equipo)")
-
-        response = self.get_response(request)
-        return response

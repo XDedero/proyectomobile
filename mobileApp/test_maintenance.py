@@ -29,7 +29,7 @@ from .models import (
 from .motor_service import template_bytes
 from .project_service import import_project
 from .test_pdf import pdf_upload
-from .tests import dxf_file, plan_fixture
+from .tests import plan_fixture
 
 
 @override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
@@ -55,22 +55,20 @@ class MaintenanceTests(TestCase):
     def post(self, url, data=None, client=None):
         return (client or self.client).post(url, data or {}, content_type='application/json')
 
-    def plan(self, kind):
-        response = plan_fixture(self.client, kind, pdf_upload() if kind == 'pdf' else dxf_file())
-        self.assertEqual(response.status_code, 201 if kind == 'pdf' else 200, response.content)
+    def plan(self, kind='pdf'):
+        response = plan_fixture(self.client, kind, pdf_upload())
+        self.assertEqual(response.status_code, 201, response.content)
         return response.json()
 
-    def button_payload(self, kind, maintenance=None, category=None):
-        position = {'page': 1, 'x': .25, 'y': .35, 'label': 'Bomba de agua'} if kind == 'pdf' else {
-            'svg_x': 30, 'svg_y': 30, 'name': 'Motor de agua',
-        }
-        return {**position, 'origin': 'blank', 'category_id': str((category or self.category).pk),
+    def button_payload(self, kind='pdf', maintenance=None, category=None):
+        return {'page': 1, 'x': .25, 'y': .35, 'label': 'Bomba de agua',
+                'origin': 'blank', 'category_id': str((category or self.category).pk),
                 'maintenance': maintenance}
 
     def add_button(self, kind, plan, client=None, maintenance=None, category=None):
         response = self.post(plan['markers_url'], self.button_payload(kind, maintenance, category), client=client)
         self.assertEqual(response.status_code, 201, response.content)
-        return response.json()['marker' if kind == 'pdf' else 'motor']
+        return response.json()['marker']
 
     def test_daily_alerts_for_the_actual_button_creator_and_legacy_replies(self):
         plan = self.plan('pdf')
@@ -176,10 +174,10 @@ class MaintenanceTests(TestCase):
             alert = MaintenanceNotification.objects.get(kind=MaintenanceNotification.Kind.ALERT, recipient=recipient)
             self.assertEqual(alert.day, date(2026, 11, 30))
 
-    def test_dxf_publishing_maintenance_clears_only_the_overdue_alert_and_restarts_the_cycle(self):
-        plan = self.plan('dxf')
+    def test_publishing_maintenance_clears_only_the_overdue_alert_and_restarts_the_cycle(self):
+        plan = self.plan('pdf')
         draft = self.post(plan['draft_url']).json()['plan']
-        marker = self.add_button('dxf', draft, maintenance=self.schedule)
+        marker = self.add_button('pdf', draft, maintenance=self.schedule)
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
         self.today.return_value = date(2026, 11, 28)
         generate_alerts()
@@ -274,9 +272,9 @@ class MaintenanceTests(TestCase):
         self.assertCountEqual([call.args[0].notification.recipient_id for call in send.call_args_list],
                               [reader.pk, reader.pk, self.admin.pk, self.admin.pk])
 
-    def test_defect_validation_and_updates_on_a_dxf_button(self):
-        plan = self.plan('dxf')
-        marker = self.add_button('dxf', plan, category=self.optional)
+    def test_defect_validation_and_updates_on_a_button(self):
+        plan = self.plan('pdf')
+        marker = self.add_button('pdf', plan, category=self.optional)
         url = marker['details_url']
         defect = {'key': 'Sello', 'value': 'Fuga', 'urgency': 7, 'recipient': str(self.creator.pk)}
         for rows in ([{**defect, 'urgency': 0}], [{**defect, 'urgency': 10.1}], [{**defect, 'urgency': float('inf')}],
@@ -372,10 +370,10 @@ class MaintenanceTests(TestCase):
                     self.assertEqual(task.status, 'done')
 
     def test_admin_recipient_can_decline_published_draft_assignment(self):
-        plan = self.plan('dxf')
+        plan = self.plan('pdf')
         self.client.force_login(self.admin)
         draft = self.post(plan['draft_url']).json()['plan']
-        marker = self.add_button('dxf', draft, category=self.optional)
+        marker = self.add_button('pdf', draft, category=self.optional)
         row = {'key': 'Fusible', 'value': 'Quemado', 'urgency': 5, 'recipient': str(self.other_admin.pk)}
         self.post(marker['details_url'], {'maintenance_defects': [row]})
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
@@ -459,26 +457,24 @@ class MaintenanceTests(TestCase):
         self.assertIs(result.json()['maintenance_required'], False)
         result = self.post(url, {'name': 'Regla inválida', 'maintenance_required': 'false'}, admin_client)
         self.assertEqual(result.status_code, 400)
-        for kind in ('pdf', 'dxf'):
-            with self.subTest(kind=kind):
-                plan = self.plan(kind)
-                self.assertEqual(self.post(plan['markers_url'], self.button_payload(kind)).status_code, 400)
-                marker = self.add_button(kind, plan, category=self.optional)
-                self.assertFalse(marker['maintenance_required'])
-                self.assertIsNone(marker['maintenance'])
-                category = {'action': 'set_category', 'category_id': str(self.category.pk)}
-                self.assertEqual(self.post(marker['assign_url'], category).status_code, 400)
-                self.assertEqual(self.post(marker['assign_url'], {**category, 'maintenance': self.schedule}).status_code, 200)
-                details = self.client.get(marker['details_url']).json()
-                self.assertTrue(details['maintenance_required'])
-                self.assertEqual(details['maintenance']['next_date'], '2026-11-26')
-                self.assertEqual(self.post(marker['details_url'], {'maintenance': None}).status_code, 400)
+        plan = self.plan('pdf')
+        self.assertEqual(self.post(plan['markers_url'], self.button_payload('pdf')).status_code, 400)
+        marker = self.add_button('pdf', plan, category=self.optional)
+        self.assertFalse(marker['maintenance_required'])
+        self.assertIsNone(marker['maintenance'])
+        category = {'action': 'set_category', 'category_id': str(self.category.pk)}
+        self.assertEqual(self.post(marker['assign_url'], category).status_code, 400)
+        self.assertEqual(self.post(marker['assign_url'], {**category, 'maintenance': self.schedule}).status_code, 200)
+        details = self.client.get(marker['details_url']).json()
+        self.assertTrue(details['maintenance_required'])
+        self.assertEqual(details['maintenance']['next_date'], '2026-11-26')
+        self.assertEqual(self.post(marker['details_url'], {'maintenance': None}).status_code, 400)
 
-                copy = {**self.button_payload(kind), 'origin': 'copy', 'copy_button_id': marker['id']}
-                self.assertEqual(self.post(plan['markers_url'], copy).status_code, 400)
-                result = self.post(plan['markers_url'], {**copy, 'maintenance': self.schedule})
-                self.assertEqual(result.status_code, 201, result.content)
-                self.assertEqual(result.json()['marker' if kind == 'pdf' else 'motor']['maintenance']['next_date'], '2026-11-26')
+        copy = {**self.button_payload('pdf'), 'origin': 'copy', 'copy_button_id': marker['id']}
+        self.assertEqual(self.post(plan['markers_url'], copy).status_code, 400)
+        result = self.post(plan['markers_url'], {**copy, 'maintenance': self.schedule})
+        self.assertEqual(result.status_code, 201, result.content)
+        self.assertEqual(result.json()['marker']['maintenance']['next_date'], '2026-11-26')
 
     def test_publication_enforces_the_latest_category_policy_for_new_assignments(self):
         plan = self.plan('pdf')

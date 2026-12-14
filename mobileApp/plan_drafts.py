@@ -1,12 +1,11 @@
 """Private working copies; publishing remains an explicit Guardar plano action."""
 from copy import copy, deepcopy
-from xml.etree import ElementTree
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 
-from .models import LatestMaintenance, Motor, PdfMarker, PdfPlan, Plan, PlanWorkbookSheet, SavedProject, WorkbookDocument
+from .models import LatestMaintenance, PdfMarker, PdfPlan, PlanWorkbookSheet, SavedProject, WorkbookDocument
 
 PERMISSION_CHANGED = 'permission_changed'
 
@@ -22,8 +21,7 @@ def lock_plan_for_button_creation(queryset, plan_id):
 
 
 def saved_version(plan):
-    target = {'cad_plan_id' if isinstance(plan, Plan) else 'pdf_plan_id': plan.pk}
-    stamp = SavedProject.objects.filter(**target).values_list('saved_at', flat=True).first()
+    stamp = SavedProject.objects.filter(pdf_plan_id=plan.pk).values_list('saved_at', flat=True).first()
     return stamp.isoformat() if stamp else ''
 
 
@@ -45,8 +43,7 @@ def offline_draft_for(user, data, *, plan=None, document=None):
             plan.draft_user_id != user.pk or plan.draft_version != data['version'] or not can_edit_plan(user, plan)):
         raise conflict()
     if document is not None and document.pk not in (plan.workbook_id, plan.listing_id):
-        buttons = plan.markers if isinstance(plan, PdfPlan) else plan.motors
-        if not (buttons.filter(workbook=document).exists() or buttons.filter(source_workbook=document).exists()):
+        if not (plan.markers.filter(workbook=document).exists() or plan.markers.filter(source_workbook=document).exists()):
             raise conflict()
     return plan
 
@@ -82,10 +79,9 @@ def copy_markers(source, destination, documents, previous=None, *, additions=Non
     from .maintenance_defects import notify_defects
     from .maintenance_reports import archive_deleted_button, refresh_button_inboxes
 
-    model, related = (Motor, 'motors') if isinstance(source, Plan) else (PdfMarker, 'markers')
     result, retained, created, updated, pairs = {}, [], [], [], []
     publishing = source.draft_of_id == destination.pk
-    targets = getattr(destination, related).all()
+    targets = destination.markers.all()
     if publishing:
         targets = targets.select_for_update()
     existing = {marker.pk: marker for marker in targets}
@@ -95,9 +91,9 @@ def copy_markers(source, destination, documents, previous=None, *, additions=Non
     if additions is not None:
         result.update(previous)
         retained.extend(existing)
-    source_buttons = additions if additions is not None else getattr(source, related).select_related('workbook', 'source_workbook')
+    source_buttons = additions if additions is not None else source.markers.select_related('workbook', 'source_workbook')
     for marker in source_buttons:
-        values = {f.attname: deepcopy(getattr(marker, f.attname)) for f in model._meta.concrete_fields
+        values = {f.attname: deepcopy(getattr(marker, f.attname)) for f in PdfMarker._meta.concrete_fields
                   if not f.primary_key and f.name not in ('plan', 'workbook', 'source_workbook')}
         values['workbook'] = copy_document(marker.workbook, documents)
         if values['workbook'] is None and marker.sheet_name and not marker.source_workbook_id and getattr(destination, 'workbook_id', None):
@@ -120,14 +116,14 @@ def copy_markers(source, destination, documents, previous=None, *, additions=Non
                 setattr(target, key, value)
             updated.append(target)
         else:
-            target = model(plan=destination, **values)
+            target = PdfMarker(plan=destination, **values)
             created.append(target)
             if publishing and target.maintenance_defects:
                 defect_changes.append((target, []))
         pairs.append((marker.pk, target))
-    model.objects.bulk_create(created, batch_size=200)
+    PdfMarker.objects.bulk_create(created, batch_size=200)
     if updated:
-        model.objects.bulk_update(updated, [f.name for f in model._meta.concrete_fields if not f.primary_key and f.name != 'plan'], batch_size=100)
+        PdfMarker.objects.bulk_update(updated, [f.name for f in PdfMarker._meta.concrete_fields if not f.primary_key and f.name != 'plan'], batch_size=100)
     for source_id, target in pairs:
         result[str(source_id)] = target.pk
         retained.append(target.pk)
@@ -141,17 +137,16 @@ def copy_markers(source, destination, documents, previous=None, *, additions=Non
                 refresh_button_inboxes(button, before, users=users)
         if defect_changes:
             notify_defects(defect_changes, source.draft_user)
-    getattr(destination, related).exclude(pk__in=retained).delete()
+    destination.markers.exclude(pk__in=retained).delete()
     return result
 
 
 def validate_maintenance_assignments(draft, original):
-    related = 'motors' if isinstance(original, Plan) else 'markers'
-    incomplete = list(getattr(draft, related).filter(
+    incomplete = list(draft.markers.filter(
         category__maintenance_required=True, next_maintenance__isnull=True,
     ).values_list('pk', 'category_id'))
     original_ids = {draft.draft_markers.get(str(marker_id)) for marker_id, _ in incomplete} - {None}
-    legacy = dict(getattr(original, related).filter(
+    legacy = dict(original.markers.filter(
         pk__in=original_ids, next_maintenance__isnull=True,
     ).values_list('pk', 'category_id'))
     # Existing assignments can be completed when their equipment details are known.
@@ -177,8 +172,6 @@ def publish_sector_additions(draft, original, additions, user):
                 added_sheets[name] = _append(workbook, draft.workbook.content, name, user,
                                              origin=sheet.origin_uuid, deduplicate=False).name
             button.sheet_name = added_sheets[name]
-            if isinstance(button, Motor):
-                button.excel_sheets = [button.sheet_name]
     return copy_markers(draft, original, documents, draft.draft_markers, additions=additions)
 
 
@@ -226,20 +219,15 @@ def publish_draft(draft, user):
 
         if draft.name != original.name or draft.sectors != original.sectors or draft.display_settings != original.display_settings:
             raise ValidationError('Tu permiso no permite modificar los sectores ni la estructura del plano.')
-        related = 'motors' if isinstance(original, Plan) else 'markers'
-        existing_ids = set(getattr(original, related).values_list('pk', flat=True))
+        existing_ids = set(original.markers.values_list('pk', flat=True))
         mapped_ids = {pk for pk in (draft.draft_markers or {}).values() if pk is not None}
         if mapped_ids != existing_ids:
             raise ValidationError('Tu permiso no permite eliminar botones existentes del plano.')
-        additions = list(getattr(draft, related).exclude(pk__in=draft.draft_markers).select_related('workbook', 'source_workbook'))
-        view_box = tuple(map(float, ElementTree.fromstring(original.svg).attrib['viewBox'].split())) if related == 'motors' else None
+        additions = list(draft.markers.exclude(pk__in=draft.draft_markers).select_related('workbook', 'source_workbook'))
         for button in additions:
             if button.sector_id != allowed_sector:
                 raise ValidationError('Solo puedes guardar botones nuevos dentro del sector autorizado.')
-            if related == 'motors':
-                validate_button_sector(original, allowed_sector, 1, (button.svg_x, button.svg_y), view_box=view_box)
-            else:
-                validate_button_sector(original, allowed_sector, button.page, (button.x, button.y))
+            validate_button_sector(original, allowed_sector, button.page, (button.x, button.y))
     validate_maintenance_assignments(draft, original)
     if level == 'sector':
         draft.draft_markers = publish_sector_additions(draft, original, additions, user)

@@ -12,11 +12,11 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
-from .models import ButtonCategory, Motor, PdfMarker, PdfPlan, Plan, PlanRole, UserProfile
+from .models import ButtonCategory, PdfMarker, PdfPlan, PlanRole, UserProfile
 from .project_service import export_project, import_project
 from .sectors import clean_sectors
 from .test_pdf import pdf_upload
-from .tests import dxf_file, plan_fixture
+from .tests import plan_fixture
 
 
 class SectorTests(TestCase):
@@ -36,35 +36,33 @@ class SectorTests(TestCase):
     def post(self, url, data=None, client=None):
         return (client or self.client).post(url, json.dumps(data or {}), content_type='application/json')
 
-    def import_plan(self, kind):
-        response = plan_fixture(self.client, kind, pdf_upload() if kind == 'pdf' else dxf_file())
-        self.assertEqual(response.status_code, 201 if kind == 'pdf' else 200, response.content[:300])
+    def import_plan(self, kind='pdf'):
+        response = plan_fixture(self.client, kind, pdf_upload())
+        self.assertEqual(response.status_code, 201, response.content[:300])
         return response.json()
 
     def sector(self, **values):
         return dict(id=str(uuid4()), name='Sala de bombas', shape='rectangle', color='#22c55e',
                     page=1, x=200, y=200, width=200, height=140, rotation=30, **values)
 
-    def test_sector_persistence_edit_conflict_and_delete_for_both_formats(self):
-        for kind, model in [('pdf', PdfPlan), ('dxf', Plan)]:
-            with self.subTest(kind=kind):
-                plan = self.import_plan(kind)
-                self.assertEqual(plan['sectors'], [])
-                url = plan['sectors_url']
-                first = self.sector()
-                response = self.post(url, {'action': 'save', 'sector': first})
-                self.assertEqual(response.status_code, 200, response.content)
-                self.assertEqual(self.client.get(plan['detail_url']).json()['sectors'], [first])
-                second = self.sector()
-                self.assertEqual(self.post(url, {'action': 'save', 'sector': second}).status_code, 200)
-                changed = dict(first, rotation=85, name='Zona ajustada')
-                self.assertEqual(self.post(url, {'action': 'save', 'sector': changed, 'previous': first}).status_code, 200)
-                self.assertEqual(self.post(url, {'action': 'save', 'sector': first, 'previous': first}).status_code, 409)
-                self.assertEqual(self.post(url, {'action': 'delete', 'id': first['id'], 'previous': first}).status_code, 409)
-                self.assertEqual(self.post(url, {'action': 'delete', 'id': first['id'], 'previous': changed}).status_code, 200)
-                self.assertEqual(model.objects.get(pk=plan['id']).sectors, [second])
-                self.assertEqual(self.post(plan['delete_url']).status_code, 200)
-                self.assertEqual(self.client.get(url).status_code, 404)
+    def test_sector_persistence_edit_conflict_and_delete(self):
+        plan = self.import_plan('pdf')
+        self.assertEqual(plan['sectors'], [])
+        url = plan['sectors_url']
+        first = self.sector()
+        response = self.post(url, {'action': 'save', 'sector': first})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self.client.get(plan['detail_url']).json()['sectors'], [first])
+        second = self.sector()
+        self.assertEqual(self.post(url, {'action': 'save', 'sector': second}).status_code, 200)
+        changed = dict(first, rotation=85, name='Zona ajustada')
+        self.assertEqual(self.post(url, {'action': 'save', 'sector': changed, 'previous': first}).status_code, 200)
+        self.assertEqual(self.post(url, {'action': 'save', 'sector': first, 'previous': first}).status_code, 409)
+        self.assertEqual(self.post(url, {'action': 'delete', 'id': first['id'], 'previous': first}).status_code, 409)
+        self.assertEqual(self.post(url, {'action': 'delete', 'id': first['id'], 'previous': changed}).status_code, 200)
+        self.assertEqual(PdfPlan.objects.get(pk=plan['id']).sectors, [second])
+        self.assertEqual(self.post(plan['delete_url']).status_code, 200)
+        self.assertEqual(self.client.get(url).status_code, 404)
 
     def test_creators_without_extra_permissions_and_readers_with_plan_scope(self):
         plan = self.import_plan('pdf')
@@ -87,52 +85,45 @@ class SectorTests(TestCase):
         viewer = get_user_model().objects.create_user('sector-espectador')
         UserProfile.objects.create(user=worker, rut='11111111-1', role='worker')
         UserProfile.objects.create(user=viewer, rut='22222222-2', role='viewer')
-        for kind in ('pdf', 'dxf'):
-            plan = self.import_plan(kind)
-            url = plan['sectors_url']
-            sector = self.sector()
-            self.assertEqual(self.post(url, {'action': 'save', 'sector': sector}).status_code, 200)
-            self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-            moved = dict(sector, x=sector['x']+10)
-            for user in (worker, viewer):
-                with self.subTest(kind=kind, user=user.username):
-                    client = Client()
-                    client.force_login(user)
-                    detail = client.get(plan['detail_url']).json()
-                    self.assertFalse(detail['permissions']['can_assign'])
-                    self.assertEqual(client.get(url).json(), {'sectors': [sector], 'can_edit': False})
-                    self.assertEqual(self.post(url, {'action': 'save', 'sector': moved, 'previous': sector}, client).status_code, 403)
-                    self.assertEqual(self.post(url, {'action': 'delete', 'id': sector['id'], 'previous': sector}, client).status_code, 403)
-            self.assertEqual(self.client.get(url).json(), {'sectors': [sector], 'can_edit': True})
-            admin = Client()
-            admin.force_login(self.admin)
-            self.assertEqual(self.post(url, {'action': 'save', 'sector': moved, 'previous': sector}, admin).status_code, 200)
+        plan = self.import_plan('pdf')
+        url = plan['sectors_url']
+        sector = self.sector()
+        self.assertEqual(self.post(url, {'action': 'save', 'sector': sector}).status_code, 200)
+        self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+        moved = dict(sector, x=sector['x']+10)
+        for user in (worker, viewer):
+            with self.subTest(user=user.username):
+                client = Client()
+                client.force_login(user)
+                detail = client.get(plan['detail_url']).json()
+                self.assertFalse(detail['permissions']['can_assign'])
+                self.assertEqual(client.get(url).json(), {'sectors': [sector], 'can_edit': False})
+                self.assertEqual(self.post(url, {'action': 'save', 'sector': moved, 'previous': sector}, client).status_code, 403)
+                self.assertEqual(self.post(url, {'action': 'delete', 'id': sector['id'], 'previous': sector}, client).status_code, 403)
+        self.assertEqual(self.client.get(url).json(), {'sectors': [sector], 'can_edit': True})
+        admin = Client()
+        admin.force_login(self.admin)
+        self.assertEqual(self.post(url, {'action': 'save', 'sector': moved, 'previous': sector}, admin).status_code, 200)
 
     def test_project_roundtrip_includes_sectors_and_accepts_older_projects(self):
-        for kind, model in [('pdf', PdfPlan), ('dxf', Plan)]:
-            with self.subTest(kind=kind):
-                data = self.import_plan(kind)
-                plan = model.objects.get(pk=data['id'])
-                plan.sectors = [self.sector()]
-                plan.save(update_fields=['sectors'])
-                content = export_project(kind, plan)
-                if kind == 'dxf':
-                    with ZipFile(BytesIO(content)) as archive:
-                        self.assertEqual(json.loads(archive.read('manifest.json'))['sectors'], plan.sectors)
-                    continue
-                _, restored = import_project(SimpleUploadedFile('zona.planproj', content), self.reader)
-                self.assertEqual(restored.sectors, plan.sectors)
-                output = BytesIO()
-                with ZipFile(BytesIO(content)) as source, ZipFile(output, 'w', ZIP_DEFLATED) as dest:
-                    for name in source.namelist():
-                        payload = source.read(name)
-                        if name == 'manifest.json':
-                            manifest = json.loads(payload)
-                            manifest.pop('sectors')
-                            payload = json.dumps(manifest).encode()
-                        dest.writestr(name, payload)
-                _, old = import_project(SimpleUploadedFile('anterior.planproj', output.getvalue()), self.reader)
-                self.assertEqual(old.sectors, [])
+        data = self.import_plan('pdf')
+        plan = PdfPlan.objects.get(pk=data['id'])
+        plan.sectors = [self.sector()]
+        plan.save(update_fields=['sectors'])
+        content = export_project('pdf', plan)
+        _, restored = import_project(SimpleUploadedFile('zona.planproj', content), self.reader)
+        self.assertEqual(restored.sectors, plan.sectors)
+        output = BytesIO()
+        with ZipFile(BytesIO(content)) as source, ZipFile(output, 'w', ZIP_DEFLATED) as dest:
+            for name in source.namelist():
+                payload = source.read(name)
+                if name == 'manifest.json':
+                    manifest = json.loads(payload)
+                    manifest.pop('sectors')
+                    payload = json.dumps(manifest).encode()
+                dest.writestr(name, payload)
+        _, old = import_project(SimpleUploadedFile('anterior.planproj', output.getvalue()), self.reader)
+        self.assertEqual(old.sectors, [])
 
     def test_rejects_invalid_geometry_strokes_page_and_limits(self):
         for changes in [dict(x=float('nan')), dict(width=-1), dict(rotation=float('inf')),
@@ -149,132 +140,110 @@ class SectorTests(TestCase):
             clean_sectors([self.sector()] * 201)
 
     def test_figures_can_be_stretched_and_their_dimensions_survive_export(self):
-        for kind, model in [('pdf', PdfPlan), ('dxf', Plan)]:
-            plan = self.import_plan(kind)
-            for shape in ('circle', 'square', 'rectangle', 'triangle'):
-                sector = dict(self.sector(), shape=shape, width=240, height=80)
-                result = self.post(plan['sectors_url'], {'action': 'save', 'sector': sector})
-                self.assertEqual(result.status_code, 200, result.content)
-            source = model.objects.get(pk=plan['id'])
-            content = export_project(kind, source)
-            if kind == 'pdf':
-                _, restored = import_project(SimpleUploadedFile('figuras.planproj', content), self.reader)
-                self.assertEqual(restored.sectors, source.sectors)
-            else:
-                with ZipFile(BytesIO(content)) as archive:
-                    self.assertEqual(json.loads(archive.read('manifest.json'))['sectors'], source.sectors)
+        plan = self.import_plan('pdf')
+        for shape in ('circle', 'square', 'rectangle', 'triangle'):
+            sector = dict(self.sector(), shape=shape, width=240, height=80)
+            result = self.post(plan['sectors_url'], {'action': 'save', 'sector': sector})
+            self.assertEqual(result.status_code, 200, result.content)
+        source = PdfPlan.objects.get(pk=plan['id'])
+        content = export_project('pdf', source)
+        _, restored = import_project(SimpleUploadedFile('figuras.planproj', content), self.reader)
+        self.assertEqual(restored.sectors, source.sectors)
 
     def test_opacity_is_never_exposed_saved_exported_or_restored_as_plan_data(self):
-        for kind, model in [('pdf', PdfPlan), ('dxf', Plan)]:
-            with self.subTest(kind=kind):
-                data = self.import_plan(kind)
-                plan = model.objects.get(pk=data['id'])
-                # Previously saved preferences are ignored even before migration.
-                plan.display_settings = {'opacity': .15, 'legend': True, 'hover': True}
-                plan.save(update_fields=['display_settings'])
-                self.assertEqual(self.client.get(data['detail_url']).json()['display_settings'], {})
-                content = export_project(kind, plan)
-                with ZipFile(BytesIO(content)) as archive:
-                    manifest = json.loads(archive.read('manifest.json'))
-                self.assertEqual(manifest['display_settings'], {})
-                result = self.post(data['display_url'], {'display_settings': {'opacity': .3}})
-                self.assertEqual(result.status_code, 200, result.content)
-                plan.refresh_from_db()
-                self.assertEqual(plan.display_settings, {})
-                if kind == 'dxf':
-                    continue
-                # Opening an archive from an older app cannot restore its opacity.
-                output = BytesIO()
-                with ZipFile(BytesIO(content)) as original, ZipFile(output, 'w', ZIP_DEFLATED) as archive:
-                    for name in original.namelist():
-                        payload = original.read(name)
-                        if name == 'manifest.json':
-                            manifest['display_settings'] = {'opacity': 0, 'legend': True}
-                            payload = json.dumps(manifest).encode()
-                        archive.writestr(name, payload)
-                _, restored = import_project(SimpleUploadedFile('legado.planproj', output.getvalue()), self.reader)
-                self.assertEqual(restored.display_settings, {})
+        data = self.import_plan('pdf')
+        plan = PdfPlan.objects.get(pk=data['id'])
+        # Previously saved preferences are ignored even before migration.
+        plan.display_settings = {'opacity': .15, 'legend': True, 'hover': True}
+        plan.save(update_fields=['display_settings'])
+        self.assertEqual(self.client.get(data['detail_url']).json()['display_settings'], {})
+        content = export_project('pdf', plan)
+        with ZipFile(BytesIO(content)) as archive:
+            manifest = json.loads(archive.read('manifest.json'))
+        self.assertEqual(manifest['display_settings'], {})
+        result = self.post(data['display_url'], {'display_settings': {'opacity': .3}})
+        self.assertEqual(result.status_code, 200, result.content)
+        plan.refresh_from_db()
+        self.assertEqual(plan.display_settings, {})
+        # Opening an archive from an older app cannot restore its opacity.
+        output = BytesIO()
+        with ZipFile(BytesIO(content)) as original, ZipFile(output, 'w', ZIP_DEFLATED) as archive:
+            for name in original.namelist():
+                payload = original.read(name)
+                if name == 'manifest.json':
+                    manifest['display_settings'] = {'opacity': 0, 'legend': True}
+                    payload = json.dumps(manifest).encode()
+                archive.writestr(name, payload)
+        _, restored = import_project(SimpleUploadedFile('legado.planproj', output.getvalue()), self.reader)
+        self.assertEqual(restored.display_settings, {})
 
-    def test_new_button_saves_all_options_atomically_for_pdf_and_dxf(self):
+    def test_new_button_saves_all_options_atomically(self):
         category = ButtonCategory.objects.create(name='Bombas de sector', maintenance_required=False)
-        for kind, model in [('pdf', PdfMarker), ('dxf', Motor)]:
-            plan = self.import_plan(kind)
-            values = dict(category_id=str(category.pk), origin='blank', show_description=True,
-                          button_color='#a855f7', descriptions=[{'key': 'Ubicación', 'value': 'Sala norte'}])
-            values.update(page=1, x=.3, y=.4, label='Bomba 1') if kind == 'pdf' else values.update(svg_x=0, svg_y=0, name='Bomba 1')
-            response = self.post(plan['markers_url'], values)
-            self.assertEqual(response.status_code, 201, response.content)
-            result = response.json()['marker' if kind == 'pdf' else 'motor']
-            button = model.objects.get(pk=result['id'])
-            self.assertEqual(button.button_color, '#a855f7')
-            self.assertEqual(button.category, category)
-            self.assertEqual(button.descriptions[0]['value'], 'Sala norte')
-            count = model.objects.count()
-            invalid = dict(values, button_color='invalid')
-            self.assertEqual(self.post(plan['markers_url'], invalid).status_code, 400)
-            self.assertEqual(model.objects.count(), count)
-            # Selecting an existing worksheet shares its data with the new button.
-            linked = self.post(plan['markers_url'], dict(values, origin='sheet', sheet=button.sheet_name))
-            self.assertEqual(linked.status_code, 201, linked.content)
-            self.assertEqual(model.objects.get(pk=linked.json()['marker' if kind == 'pdf' else 'motor']['id']).sheet_name, button.sheet_name)
+        plan = self.import_plan('pdf')
+        values = dict(category_id=str(category.pk), origin='blank', show_description=True,
+                      button_color='#a855f7', descriptions=[{'key': 'Ubicación', 'value': 'Sala norte'}],
+                      page=1, x=.3, y=.4, label='Bomba 1')
+        response = self.post(plan['markers_url'], values)
+        self.assertEqual(response.status_code, 201, response.content)
+        result = response.json()['marker']
+        button = PdfMarker.objects.get(pk=result['id'])
+        self.assertEqual(button.button_color, '#a855f7')
+        self.assertEqual(button.category, category)
+        self.assertEqual(button.descriptions[0]['value'], 'Sala norte')
+        count = PdfMarker.objects.count()
+        invalid = dict(values, button_color='invalid')
+        self.assertEqual(self.post(plan['markers_url'], invalid).status_code, 400)
+        self.assertEqual(PdfMarker.objects.count(), count)
+        # Selecting an existing worksheet shares its data with the new button.
+        linked = self.post(plan['markers_url'], dict(values, origin='sheet', sheet=button.sheet_name))
+        self.assertEqual(linked.status_code, 201, linked.content)
+        self.assertEqual(PdfMarker.objects.get(pk=linked.json()['marker']['id']).sheet_name, button.sheet_name)
 
     def test_explicit_assignment_respects_geometry_and_survives_saving(self):
         vertices = [[-.5, -.5], [.5, -.5], [.5, 0], [0, 0], [0, .5], [-.5, .5]]
-        for kind, plan_model, button_model in [('pdf', PdfPlan, PdfMarker), ('dxf', Plan, Motor)]:
-            with self.subTest(kind=kind):
-                original = self.import_plan(kind)
-                plan = self.post(original['draft_url']).json()['plan']
-                workspace = plan_model.objects.get(pk=plan['id'])
-                if kind == 'pdf':
-                    width, height = (workspace.pages[0][key] for key in ('width', 'height'))
-                else:
-                    left, top, width, height = map(float, ElementTree.fromstring(workspace.svg).get('viewBox').split())
-                unit = max(width, height) / 1000
-                cx, cy = width / unit / 2, height / unit / 2
-                size = min(cx, cy) / 2
-                parent = dict(self.sector(), x=cx, y=cy, width=size * 4, height=size * 4, rotation=0)
-                child = dict(self.sector(), shape='polygon', points=vertices, name='Sector interior',
-                             x=cx, y=cy, width=size, height=size, rotation=0)
-                for sector in (parent, child):
-                    response = self.post(plan['sectors_url'], {'action': 'save', 'sector': sector})
-                    self.assertEqual(response.status_code, 200, response.content)
-                if kind == 'pdf':
-                    def position(offset):
-                        return {'page': 1, 'x': (cx + offset) * unit / width, 'y': (cy + size / 4) * unit / height}
-                    result_key = 'marker'
-                else:
-                    def position(offset):
-                        return {'svg_x': left + (cx + offset) * unit, 'svg_y': top + (cy + size / 4) * unit}
-                    result_key = 'motor'
-                inside, notch = position(-size / 4), position(size / 4)
-                self.assertEqual(self.post(plan['markers_url'], dict(notch, sector_id=child['id'])).status_code, 400)
-                self.assertEqual(self.post(plan['markers_url'], dict(inside, sector_id=str(uuid4()))).status_code, 400)
-                response = self.post(plan['markers_url'], dict(inside, sector_id=child['id']))
-                self.assertEqual(response.status_code, 201, response.content)
-                button = response.json()[result_key]
-                self.assertEqual(button['sector_id'], child['id'])
-                move_url = button['update_url' if kind == 'pdf' else 'move_url']
-                self.assertEqual(self.post(move_url, notch).status_code, 400)
-                self.assertEqual(self.post(move_url, dict(notch, sector_id=child['id'])).status_code, 400)
-                reassigned = self.post(move_url, dict(notch, sector_id=parent['id']))
-                self.assertEqual(reassigned.status_code, 200, reassigned.content)
-                self.assertEqual(reassigned.json()[result_key]['sector_id'], parent['id'])
-                self.assertEqual(self.post(move_url, {'sector_id': child['id']}).status_code, 400)
-                self.assertEqual(self.post(move_url, dict(inside, sector_id=child['id'])).json()[result_key]['sector_id'],
-                                 child['id'])
-                self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-                confirmed = plan_model.objects.get(pk=workspace.draft_of_id)
-                self.assertTrue(button_model.objects.filter(plan=confirmed, sector_id=child['id']).exists())
-                content = export_project(kind, confirmed)
-                with ZipFile(BytesIO(content)) as archive:
-                    manifest = json.loads(archive.read('manifest.json'))
-                self.assertIn(child['id'], {row.get('sector_id') for row in manifest['markers']})
-                if kind == 'pdf':
-                    _, restored = import_project(SimpleUploadedFile('sectores.planproj', content), self.reader)
-                    self.assertEqual(restored.markers.get().sector_id, child['id'])
-                    self.assertEqual(restored.sectors, [parent, child])
-                self.assertEqual(self.post(plan['sectors_url'], {'action': 'delete', 'id': child['id'], 'previous': child}).status_code, 200)
-                self.assertTrue(button_model.objects.filter(plan=workspace, sector_id='').exists())
+        original = self.import_plan('pdf')
+        plan = self.post(original['draft_url']).json()['plan']
+        workspace = PdfPlan.objects.get(pk=plan['id'])
+        width, height = (workspace.pages[0][key] for key in ('width', 'height'))
+        unit = max(width, height) / 1000
+        cx, cy = width / unit / 2, height / unit / 2
+        size = min(cx, cy) / 2
+        parent = dict(self.sector(), x=cx, y=cy, width=size * 4, height=size * 4, rotation=0)
+        child = dict(self.sector(), shape='polygon', points=vertices, name='Sector interior',
+                     x=cx, y=cy, width=size, height=size, rotation=0)
+        for sector in (parent, child):
+            response = self.post(plan['sectors_url'], {'action': 'save', 'sector': sector})
+            self.assertEqual(response.status_code, 200, response.content)
+        def position(offset):
+            return {'page': 1, 'x': (cx + offset) * unit / width, 'y': (cy + size / 4) * unit / height}
+        inside, notch = position(-size / 4), position(size / 4)
+        self.assertEqual(self.post(plan['markers_url'], dict(notch, sector_id=child['id'])).status_code, 400)
+        self.assertEqual(self.post(plan['markers_url'], dict(inside, sector_id=str(uuid4()))).status_code, 400)
+        response = self.post(plan['markers_url'], dict(inside, sector_id=child['id']))
+        self.assertEqual(response.status_code, 201, response.content)
+        button = response.json()['marker']
+        self.assertEqual(button['sector_id'], child['id'])
+        move_url = button['update_url']
+        self.assertEqual(self.post(move_url, notch).status_code, 400)
+        self.assertEqual(self.post(move_url, dict(notch, sector_id=child['id'])).status_code, 400)
+        reassigned = self.post(move_url, dict(notch, sector_id=parent['id']))
+        self.assertEqual(reassigned.status_code, 200, reassigned.content)
+        self.assertEqual(reassigned.json()['marker']['sector_id'], parent['id'])
+        self.assertEqual(self.post(move_url, {'sector_id': child['id']}).status_code, 400)
+        self.assertEqual(self.post(move_url, dict(inside, sector_id=child['id'])).json()['marker']['sector_id'],
+                         child['id'])
+        self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+        confirmed = PdfPlan.objects.get(pk=workspace.draft_of_id)
+        self.assertTrue(PdfMarker.objects.filter(plan=confirmed, sector_id=child['id']).exists())
+        content = export_project('pdf', confirmed)
+        with ZipFile(BytesIO(content)) as archive:
+            manifest = json.loads(archive.read('manifest.json'))
+        self.assertIn(child['id'], {row.get('sector_id') for row in manifest['markers']})
+        _, restored = import_project(SimpleUploadedFile('sectores.planproj', content), self.reader)
+        self.assertEqual(restored.markers.get().sector_id, child['id'])
+        self.assertEqual(restored.sectors, [parent, child])
+        self.assertEqual(self.post(plan['sectors_url'], {'action': 'delete', 'id': child['id'], 'previous': child}).status_code, 200)
+        self.assertTrue(PdfMarker.objects.filter(plan=workspace, sector_id='').exists())
 
     def test_polygon_requires_six_simple_vertices(self):
         polygon = dict(self.sector(), shape='polygon',

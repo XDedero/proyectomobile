@@ -16,7 +16,7 @@ def check_browser(url, directory):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='chrome', headless=True)
         try:
-            for kind, mobile in [('pdf', False), ('dxf', True)]:
+            for mobile in (False, True):
                 context = browser.new_context(
                     viewport={'width': 360 if mobile else 1280, 'height': 740 if mobile else 900},
                     is_mobile=mobile, has_touch=mobile,
@@ -25,11 +25,11 @@ def check_browser(url, directory):
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 page.goto(url)
                 login(page, 'admin', open_import=False)
-                prefix = 'Pdf' if kind == 'pdf' else 'Cad'
-                original = open_test_plan(page, directory, kind)
+                prefix = 'Pdf'
+                original = open_test_plan(page, directory, 'pdf')
                 page.wait_for_function('projectWorkspace.active?.plan.is_draft && !projectWorkspace.active.isBusy()')
                 expect(page.get_by_role('button', name='Excel del plano', exact=True)).to_have_count(0)
-                expect(page.locator('#btnCadWorkbook, #btnPdfWorkbook, #fullscreenManageWorkbook')).to_have_count(0)
+                expect(page.locator('#btnPdfWorkbook, #fullscreenManageWorkbook')).to_have_count(0)
                 expect(page.locator(f'#btn{prefix}WorkbookSheets')).to_be_visible()
                 page.locator(f'#btn{prefix}AssignListing').click()
                 page.locator('#btnDefaultPlanListing').click()
@@ -63,7 +63,7 @@ def check_browser(url, directory):
                 expect(page.locator('#excelListingManager .excel-manager-status')).to_contain_text('Nombre actualizado')
                 bounds = page.locator('#planListingsRows').evaluate('(node) => ({width: node.clientWidth, scroll: node.scrollWidth})')
                 assert bounds['scroll'] <= bounds['width'] + 1, bounds
-                page.screenshot(path=str(ROOT / f'.test-artifacts/listing-names-{kind}.png'))
+                page.screenshot(path=str(ROOT / f'.test-artifacts/listing-names-{"mobile" if mobile else "desktop"}.png'))
                 page.locator('#planListingsRows > div > button:first-child').last.click()
                 expect(page.locator('#workbookEditorSheet')).to_have_value('Sensores y válvulas')
                 assert page.locator('#workbookEditorSheet option').all_text_contents() == ['Tableros eléctricos', 'Sensores y válvulas']
@@ -75,7 +75,7 @@ def check_browser(url, directory):
                 page.evaluate('''async detail => {
                     const response = await fetch(detail);
                     const plan = await response.json();
-                    await (plan.kind === 'pdf' ? pdfWorkflow : planWorkflow).open(plan);
+                    await pdfWorkflow.open(plan);
                 }''', original['detail_url'])
                 page.locator(f'#btn{prefix}Fullscreen').click()
                 page.locator('#btnPlanFullscreenMenu').click()
@@ -98,7 +98,7 @@ def check_browser(url, directory):
                 reader.evaluate('''async detail => {
                     const response = await fetch(detail);
                     const plan = await response.json();
-                    await (plan.kind === 'pdf' ? pdfWorkflow : planWorkflow).open(plan);
+                    await pdfWorkflow.open(plan);
                 }''', original['detail_url'])
                 reader.locator(f'#btn{prefix}OpenListing').click()
                 expect(reader.locator('#workbookEditorSheet')).to_have_value('Tableros eléctricos')
@@ -115,7 +115,7 @@ def check_browser(url, directory):
                 assert denied == 403, denied
                 reader_context.close()
                 context.close()
-                print(f'PASS: {kind} {"mobile" if mobile else "desktop"}: custom names, cancel, validation, saved reopening, fullscreen and reader permissions', flush=True)
+                print(f'PASS: pdf {"mobile" if mobile else "desktop"}: custom names, cancel, validation, saved reopening, fullscreen and reader permissions', flush=True)
             assert not errors, errors
         finally:
             browser.close()
@@ -124,4 +124,4 @@ def check_browser(url, directory):
 if __name__ == '__main__':
     from scripts import browser_smoke
     browser_smoke.check_browser = check_browser
-    browser_smoke.main(legacy_dxf_count=1)
+    browser_smoke.main()

@@ -19,7 +19,7 @@ from pypdf import PdfReader
 
 from .access import api_permissions, capabilities, can_edit_workbook, visible_plans
 from .authorization import can_export_workbook, workbook_plans
-from .models import Motor, PdfMarker, PdfPlan, WorkbookDocument, SavedMotor
+from .models import LatestMaintenance, PdfMarker, PdfPlan, WorkbookDocument, SavedMotor
 from .views import validate_excel
 from .workbook_service import (document_sheets, edited_document, inspect_sheet_for_viewer,
                                positive_integer, read_cells, sheet_names_and_states)
@@ -165,7 +165,7 @@ def workbook_data(document, *, sheets=True, user=None, sheet_name=None, context=
     return result
 
 
-def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None):
+def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None, latest_maintenance_keys=None):
     from .maintenance import schedule_data
     from .plan_workbook import resolve_button_workbook, source_workbook_data
 
@@ -179,6 +179,10 @@ def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None):
         workbook = workbook_data(document, sheets=False, sheet_name=sheet_name)
     else:
         workbook = None
+    if latest_maintenance_keys is not None:
+        has_unscheduled = bool(marker.maintenance_key and not marker.next_maintenance and marker.maintenance_key in latest_maintenance_keys)
+    else:
+        has_unscheduled = marker.has_unscheduled_maintenance_result
     return {
         'id': marker.pk, 'page': marker.page, 'x': marker.x, 'y': marker.y, 'label': marker.label,
         'sector_id': marker.sector_id,
@@ -186,7 +190,7 @@ def marker_data(marker, *, plan_workbook=None, plan_sheet_names=None):
         'maintenance': schedule_data(marker),
         'maintenance_required': marker.maintenance_required,
         'has_maintenance_defects': bool(marker.maintenance_defects),
-        'has_unscheduled_maintenance_result': marker.has_unscheduled_maintenance_result,
+        'has_unscheduled_maintenance_result': has_unscheduled,
         'details_url': reverse('button_details', args=['pdf', marker.pk]),
         '_plan_button': True,
         'sheet_name': marker.sheet_name if is_source else (sheet_name or marker.sheet_name),
@@ -225,9 +229,12 @@ def pdf_data(plan, *, detail=True):
             {row['name'] for row in result.get('sheet_options', []) if not row.get('is_listing')}
             if document is not None and not result.get('workbook_error') else None
         )
+        marker_list = list(plan.markers.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content'))
+        unscheduled_keys = {m.maintenance_key for m in marker_list if m.maintenance_key and not m.next_maintenance}
+        latest_keys = set(LatestMaintenance.objects.filter(pk__in=unscheduled_keys).values_list('pk', flat=True)) if unscheduled_keys else set()
         result['markers'] = [
-            marker_data(marker, plan_workbook=document, plan_sheet_names=plan_sheet_names)
-            for marker in plan.markers.select_related('workbook', 'category', 'source_workbook').defer('workbook__content', 'source_workbook__content')
+            marker_data(marker, plan_workbook=document, plan_sheet_names=plan_sheet_names, latest_maintenance_keys=latest_keys)
+            for marker in marker_list
         ]
     return result
 
@@ -434,10 +441,7 @@ def delete_marker(request, marker_id):
 def list_workbooks(request):
     return JsonResponse({
         'workbooks': [workbook_data(document, sheets=False) for document in WorkbookDocument.objects.filter(is_motor=False, plan_mode='').defer('content').order_by('-updated_at')],
-        'motors': [
-            {'source_motor_id': motor.pk, 'name': motor.excel_name, 'sheets': motor.excel_sheets}
-            for motor in Motor.objects.exclude(excel='').filter(workbook__isnull=True).order_by('id')
-        ],
+        'motors': [],
     })
 
 

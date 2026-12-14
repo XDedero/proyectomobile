@@ -355,12 +355,9 @@ class XlsAndButtonImportTests(TestCase):
             with self.captureOnCommitCallbacks(execute=True):
                 self.assertEqual(self.client.post(plan_json['save_project_url']).status_code, 200)
             saved = SavedProject.objects.get(pdf_plan_id=plan_obj.pk)
-            with ZipFile(BytesIO(bytes(saved.content))) as archive:
-                self.assertNotIn('plan/source.pdf', archive.namelist())
-                self.assertIn('manifest.json', archive.namelist())
-                self.assertIn('workbooks/w1.xlsx', archive.namelist())
+            self.assertEqual(saved.__dict__['content'], '')
 
-            base = capture_base_state(plan_obj, bytes(saved.content))
+            base = capture_base_state(plan_obj)
             self.assertEqual(base['source'], hashlib.sha256(source_bytes).hexdigest())
 
             queue.call_args.args[0]()

@@ -1,46 +1,17 @@
-"""Opt-in auto-save & real-time collaboration across two Chrome sessions (PDF and DXF)."""
-import os
+"""Opt-in auto-save & real-time collaboration across two Chrome sessions (PDF)."""
 from pathlib import Path
-import re
 import sys
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import plan_collaboration_browser_smoke as harness
 from scripts.browser_smoke import login
-from scripts.generate_demo import generate
 from scripts.generate_pdf_demo import generate as generate_pdf
 from playwright.sync_api import expect, sync_playwright
 
 
-def save_dxf_fixture(directory):
-    os.environ.update(DJANGO_SETTINGS_MODULE='proyectomobile.settings', APP_SHARED_ACCOUNTS='0', PLANOS_CLOUD_MODE='0')
-    from django.conf import settings
-    settings.DATABASES['default']['NAME'] = directory / 'test.sqlite3'
-    settings.MEDIA_ROOT = directory / 'media'
-    import django
-    django.setup()
-    from django.contrib.auth import get_user_model
-    from django.core.files.uploadedfile import SimpleUploadedFile
-    from django.db import connections
-    from django.test import Client
-    from mobileApp.tests import plan_fixture
-
-    try:
-        client = Client()
-        client.force_login(get_user_model().objects.get(username='admin'))
-        upload = SimpleUploadedFile('motores_demo.dxf', (directory / 'motores_demo.dxf').read_bytes())
-        plan = plan_fixture(client, 'dxf', upload).json()
-        saved = client.post(plan['save_project_url'], {}, content_type='application/json')
-        assert saved.status_code == 200, saved.content
-    finally:
-        connections.close_all()
-
-
 def check(url, directory):
-    generate(directory)
     generate_pdf(directory)
-    save_dxf_fixture(directory)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='chrome', headless=True)
         owner_context, worker_context = browser.new_context(), browser.new_context()
@@ -190,31 +161,8 @@ def check(url, directory):
             worker.wait_for_function('projectWorkspace.active?.plan.auto_save === false')
             expect(worker.locator('#btnPdfSavePlan')).to_be_visible()
 
-            # 6. DXF opt-in toggle & live movement check.
-            owner.locator('#btnPdfBack').click()
-            owner.locator('#btnSavedPlans').click()
-            owner.locator('#savedPlansContainer').get_by_role('button', name=re.compile('motores_demo')).click()
-            owner.wait_for_function('projectWorkspace.active?.kind === "dxf" && !projectWorkspace.active.isBusy()')
-            expect(owner.locator('#btnCadSavePlan')).to_be_visible()
-            expect(owner.locator('#cadAutoSaveToggle')).not_to_be_checked()
-            owner.locator('#cadAutoSaveToggle').check()
-            owner.wait_for_function('projectWorkspace.active.plan.auto_save === true && !projectWorkspace.active.plan.is_draft')
-            expect(owner.locator('#btnCadSavePlan')).to_be_hidden()
-            cad = owner.evaluate('projectWorkspace.active.plan')
-            owner.evaluate(post, [cad['permissions_url'], {'grants': [{'user_id': worker_id, 'level': 'full'}]}])
-            worker.evaluate('switchView(viewMainMenu)')
-            worker.evaluate('async url => planWorkflow.open(await (await fetch(url)).json())', cad['published_detail_url'])
-            worker.wait_for_function('projectWorkspace.active?.kind === "dxf" && projectWorkspace.active.plan.auto_save === true')
-            motor = worker.evaluate('projectWorkspace.active.plan.motors[0]')
-            new_x = motor['svg_x'] + 25
-            worker.evaluate(post, [motor['move_url'], {'svg_x': new_x, 'svg_y': motor['svg_y']}])
-            owner.wait_for_function(f'Math.abs(projectWorkspace.active.plan.motors[0].svg_x - {new_x}) < 0.01')
-            owner.locator('#cadAutoSaveToggle').uncheck()
-            owner.wait_for_function('projectWorkspace.active.plan.auto_save === false && projectWorkspace.active.plan.is_draft')
-            expect(owner.locator('#btnCadSavePlan')).to_be_visible()
-
             assert not errors, errors
-            print('PASS: opt-in auto-save toggle, live real-time sync, offline/503 replay, and manual modal preserved for PDF & DXF')
+            print('PASS: opt-in auto-save toggle, live real-time sync, offline/503 replay, and manual modal preserved for PDF')
         finally:
             browser.close()
 

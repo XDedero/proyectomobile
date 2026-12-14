@@ -357,7 +357,7 @@
         current.mode = mode;
         current.draft = current.data.descriptions.map(row => ({ ...row }));
         byId('Name').value = current.data.name;
-        byId('Name').maxLength = current.options.kind === 'dxf' ? 255 : 120;
+        byId('Name').maxLength = 120;
         byId('CustomColor').checked = Boolean(current.data.color);
         byId('Enabled').checked = current.data.show_description;
         byId('Color').value = current.data.color || defaultPlanButtonColor;
@@ -432,7 +432,7 @@
     async function refreshLive(plan) {
         const context = current;
         if (!context || context.editing || context.saving || !dialog.classList.contains('show')) return;
-        const buttons = (context.options.kind === 'pdf' ? plan.markers : plan.motors) || [];
+        const buttons = plan.markers || [];
         const updated = buttons.find(item => item.id === context.button.id);
         if (!updated) { modal.hide(); return; }
         Object.assign(context.button, updated);

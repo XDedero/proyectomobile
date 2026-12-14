@@ -619,14 +619,15 @@ def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=Fals
                                   {'w1': {'name': excel_name, 'content': content, 'sheets': sheets}}, manifest, user,
                                   restore_maintenance=True)
             from .cloud_save import capture_base_state
-            bundle = export_project('pdf', plan, source=source)
-            plan.cloud_base_state = capture_base_state(plan, bundle)
+            plan.cloud_base_state = capture_base_state(plan, source=source)
             if pair:
                 plan.cloud_base_state['drive_pair'] = pair
             if checksums:
                 plan.cloud_base_state['drive_checksums'] = checksums
             plan.save(update_fields=['cloud_base_state'])
             if replace_plan and replace_plan.pk != plan.pk:
+                # Cloud copies are regenerated on demand; only local installs keep a zipped snapshot.
+                bundle = b'' if getattr(settings, 'PLANOS_CLOUD_MODE', False) else export_project('pdf', plan, source=source)
                 _replace_cached_plan(replace_plan, plan, content=bundle)
             if merge_duplicates:
                 _merge_duplicate_local_plans(plan, user, pdf_id, project_key)

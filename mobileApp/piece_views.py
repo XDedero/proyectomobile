@@ -16,7 +16,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .access import api_permissions, can_edit_workbook, capabilities
 from .authorization import can_edit_plan_fully, prefetch_plan_edit_keys
-from .models import PdfPlan, Plan, SavedPiece, PieceDeletion, WorkbookDocument
+from .models import PdfPlan, SavedPiece, PieceDeletion, WorkbookDocument
 from .motor_service import inspect_motor, known_motor, motor_name, read_origin, stamp_origin
 from .pdf_views import error_response, json_body, workbook_data
 from .workbook_service import positive_integer
@@ -81,28 +81,23 @@ def saved_pieces(request):
 def piece_source_plans(request):
     prefetch_plan_edit_keys(request.user)
     plans = []
-    for kind, model in (('pdf', PdfPlan), ('dxf', Plan)):
-        for plan in published_piece_sources(model):
-            if can_edit_plan_fully(request.user, plan):
-                plans.append({'id': plan.pk, 'name': plan.name, 'kind': kind,
-                              'buttons_url': reverse('piece_source_buttons', args=[kind, plan.pk])})
+    for plan in published_piece_sources():
+        if can_edit_plan_fully(request.user, plan):
+            plans.append({'id': plan.pk, 'name': plan.name, 'kind': 'pdf',
+                          'buttons_url': reverse('piece_source_buttons', args=['pdf', plan.pk])})
     return JsonResponse({'plans': sorted(plans, key=lambda plan: plan['name'].casefold())})
 
 
-def published_piece_sources(model):
-    published = Q(saved_project__isnull=False)
-    fields = ['name', 'draft_of_id', 'owner_username', 'imported_by_id', 'cloud_key', 'sectors']
-    if model is PdfPlan:
-        published |= ~Q(cloud_origin='')
-        fields.append('cloud_origin')
-    return model.objects.filter(published, draft_of__isnull=True).only(*fields)
+def published_piece_sources():
+    published = Q(saved_project__isnull=False) | ~Q(cloud_origin='')
+    fields = ['name', 'draft_of_id', 'owner_username', 'imported_by_id', 'cloud_key', 'sectors', 'cloud_origin']
+    return PdfPlan.objects.filter(published, draft_of__isnull=True).only(*fields)
 
 
 def piece_source_plan(user, kind, plan_id):
-    from .project_service import plan_model
-
-    model = plan_model(kind)
-    plan = get_object_or_404(published_piece_sources(model), pk=plan_id)
+    if kind != 'pdf':
+        raise ValidationError('Solo se admiten planos PDF.')
+    plan = get_object_or_404(published_piece_sources(), pk=plan_id)
     return plan if can_edit_plan_fully(user, plan) else None
 
 
@@ -126,10 +121,10 @@ def piece_source_buttons(request, kind, plan_id):
         return error_response('Necesitas edición total en el plano para guardar sus fichas como piezas.', 403)
     buttons = markers(plan).select_related('workbook', 'source_workbook').defer('workbook__content', 'source_workbook__content').order_by('pk')
     return JsonResponse({'buttons': [
-        {'id': button.pk, 'number': number, 'name': (button.label if kind == 'pdf' else button.name).strip() or f'Botón {number}',
-         'page': button.page if kind == 'pdf' else None, 'category_id': str(button.category_id) if button.category_id else None}
+        {'id': button.pk, 'number': number, 'name': button.label.strip() or f'Botón {number}',
+         'page': button.page, 'category_id': str(button.category_id) if button.category_id else None}
         for number, button in enumerate(buttons, 1)
-        if button_workbook(button)[0] is not None or (kind == 'dxf' and button.excel)
+        if button_workbook(button)[0] is not None
     ]})
 
 
@@ -145,9 +140,6 @@ def plan_button_document(user, kind, plan_id, button_id):
     document, name = button_workbook(button)
     if document is not None:
         content = bytes(document.content)
-    elif kind == 'dxf' and button.excel:
-        with button.excel.open('rb') as stream:
-            content = stream.read()
     else:
         raise ValidationError('Este botón no tiene una ficha de Excel.')
     names = sheet_names(content)

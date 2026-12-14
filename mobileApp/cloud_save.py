@@ -4,6 +4,7 @@ from copy import deepcopy
 import hashlib
 from io import BytesIO
 import json
+from pathlib import PurePosixPath
 from threading import Lock
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -11,7 +12,7 @@ from zipfile import ZipFile
 from django.core.exceptions import ValidationError
 
 from .models import PdfMarker, PdfPlan, PlanWorkbookSheet, WorkbookDocument
-from .project_service import export_project, open_plan_source
+from .project_service import open_plan_source
 from .sectors import validate_button_sector
 from .xlsx_package import S, append_sheet, arrange_sheets, package, relpath, resolve, sheet_names, write_sheet_origins
 
@@ -139,27 +140,80 @@ def _read_pdf_source(plan, archive=None, source=None):
         return stream.read()
 
 
-def capture_base_state(plan, content=None, *, source=None):
-    if content is None:
-        content = export_project('pdf', plan, source=source, include_source=source is None)
-    with ZipFile(BytesIO(content)) as archive:
-        manifest = json.loads(archive.read('manifest.json'))
-        workbook = archive.read('workbooks/w1.xlsx')
-        source_hash = _digest(_read_pdf_source(plan, archive, source))
-    rows = list(plan.workbook.plan_sheets.all())
+def workbook_digest(document):
+    """SHA-256 of the workbook without downloading it when its reference already carries the hash."""
+    ref = document.__dict__.get('content')
+    if isinstance(ref, str) and ref:
+        stem = PurePosixPath(ref).stem
+        if len(stem) == 64 and all(char in '0123456789abcdef' for char in stem):
+            return stem
+    return _digest(bytes(document.content))
+
+
+def capture_base_state(plan, content=None, *, source=None, manifest=None, document=None, marker_pks=None, previous_base=None):
+    """Describe the last shared state.
+
+    Without ``content`` nothing is zipped: the manifest is read straight from the
+    database and hashes already known in ``previous_base`` are reused when the
+    PDF reference and the workbook bytes did not change.
+    """
+    from .plan_workbook import ensure_workbook
+    from .project_service import build_project_manifest
+
+    workbook = None
+    document = None
+    if content is not None:
+        with ZipFile(BytesIO(content)) as archive:
+            manifest = json.loads(archive.read('manifest.json'))
+            workbook = archive.read('workbooks/w1.xlsx')
+            if source is None and 'plan/source.pdf' in archive.namelist():
+                source = archive.read('plan/source.pdf')
+        marker_pks = None
+        document = ensure_workbook(plan)
+        workbook_sha256 = _digest(workbook)
+    else:
+        if manifest is None:
+            manifest, document, rows = build_project_manifest(plan, document=document)
+            marker_pks = [row.pk for row in rows]
+        elif document is None:
+            document = ensure_workbook(plan)
+        workbook_sha256 = workbook_digest(document)
+    if marker_pks is None:
+        marker_pks = list(plan.markers.order_by('pk').values_list('pk', flat=True))
+    previous = previous_base or {}
+    source_name = plan.source.name if plan.source else ''
+    if source is not None:
+        source_hash = _digest(source)
+    elif (previous.get('source') and source_name and previous.get('source_name') == source_name
+          and previous.get('source_size') == plan.size):
+        source_hash = previous['source']
+    else:
+        source_hash = _digest(_read_pdf_source(plan))
+    rows = list(document.plan_sheets.all())
     by_name = {row.name: str(row.pk) for row in rows}
-    hashes = _sheet_hashes(workbook, rows)
+    used = {item['sheet'] for item in manifest['markers']}
+    included = [row for row in rows if row.name != 'Sin fichas' or row.is_listing or row.name in used]
+    names = [row.name for row in rows]
+    known = previous.get('sheets') or {}
+    if (previous.get('workbook_sha256') == workbook_sha256 and previous.get('sheet_names') == names
+            and all(str(row.pk) in known and known[str(row.pk)].get('hash') for row in included)):
+        hashes = {str(row.pk): known[str(row.pk)]['hash'] for row in included}
+    else:
+        if workbook is None:
+            workbook = bytes(document.content)
+        hashes = _sheet_hashes(workbook, rows)
     buttons = {}
-    for button, item in zip(plan.markers.order_by('pk'), manifest['markers']):
+    for pk, item in zip(marker_pks, manifest['markers']):
         item = dict(item)
         item.pop('workbook', None)
         item['sheet'] = by_name.get(item['sheet'])
-        buttons[str(button.pk)] = item
+        buttons[str(pk)] = item
     return {'name': manifest['name'], 'mode': manifest['workbook_mode'], 'source': source_hash, 'display': manifest.get('display_settings', {}), 'sectors': manifest.get('sectors', []),
+            'source_name': source_name, 'source_size': plan.size, 'workbook_sha256': workbook_sha256, 'sheet_names': names,
             'buttons': buttons, 'sheets': {str(row.pk): {
                 'hash': hashes[str(row.pk)], 'listing': row.is_listing, 'primary': row.is_primary,
                 'protected': row.is_protected, 'order': row.listing_order, 'origin': str(row.origin_uuid or ''),
-            } for row in rows if row.name != 'Sin fichas' or row.is_listing or row.name in {item['sheet'] for item in manifest['markers']}}}
+            } for row in included}}
 
 
 def added_buttons(base, current):
@@ -182,13 +236,8 @@ def remote_changed_since_base(plan, content=None):
 
     if not plan.cloud_origin or not plan.cloud_base_state:
         return False
-    if content is not None:
-        with ZipFile(BytesIO(content)) as archive:
-            source = _read_pdf_source(plan, archive)
-    else:
-        source = _read_pdf_source(plan)
     try:
-        target = shared_publish_target(plan.pk, plan.cloud_origin, source)
+        target = shared_publish_target(plan.pk, plan.cloud_origin, b'')
     except CloudUnavailable:
         return False
     if not target.get('excelId'):
@@ -215,13 +264,10 @@ def merge_only_additions(plan, user, content=None):
 
     if not plan.cloud_origin or not plan.cloud_base_state:
         return False
-    if content is None:
-        content = export_project('pdf', plan)
-    additions = added_buttons(plan.cloud_base_state, capture_base_state(plan, content))
+    additions = added_buttons(plan.cloud_base_state, capture_base_state(plan, content, previous_base=plan.cloud_base_state))
     if not additions:
         return False
-    with ZipFile(BytesIO(content)) as archive:
-        source = _read_pdf_source(plan, archive)
+    source = _read_pdf_source(plan)
     target = shared_publish_target(plan.pk, plan.cloud_origin, source)
     if not target.get('excelId'):
         return False
@@ -293,6 +339,7 @@ def merge_only_additions(plan, user, content=None):
         plan.workbook = document
         plan.save(update_fields=['name', 'owner_username', 'cloud_workbook_version', 'display_settings', 'sectors'])
         organize_project_sheets(plan, user)
+        plan.workbook = WorkbookDocument.objects.get(pk=plan.workbook_id)
         return True
     finally:
         if remote.pk not in existing:
