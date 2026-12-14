@@ -231,13 +231,18 @@ def added_buttons(base, current):
     return additions
 
 
-def remote_changed_since_base(plan, content=None):
+def remote_changed_since_base(plan, content=None, *, prefetched_target=None):
     from .cloud_projects import CloudUnavailable, drive_pair_checksums, drive_pair_version, shared_publish_target, workbook_version
 
     if not plan.cloud_origin or not plan.cloud_base_state:
         return False
     try:
-        target = shared_publish_target(plan.pk, plan.cloud_origin, b'')
+        if callable(prefetched_target):
+            target = prefetched_target()
+        elif prefetched_target is not None:
+            target = prefetched_target
+        else:
+            target = shared_publish_target(plan.pk, plan.cloud_origin)
     except CloudUnavailable:
         return False
     if not target.get('excelId'):
@@ -257,18 +262,23 @@ def remote_changed_since_base(plan, content=None):
     return not unchanged
 
 
-def merge_only_additions(plan, user, content=None):
+def merge_only_additions(plan, user, content=None, *, prefetched_target=None, prefetched_base=None):
     from .cloud_projects import drive_pair_checksums, drive_pair_version, open_cloud_project, shared_publish_target, workbook_version
     from .plan_workbook import EMPTY_SHEET, organize_project_sheets, store
     from .project_views import clear_plan_files
 
     if not plan.cloud_origin or not plan.cloud_base_state:
         return False
-    additions = added_buttons(plan.cloud_base_state, capture_base_state(plan, content, previous_base=plan.cloud_base_state))
+    base_now = prefetched_base if prefetched_base is not None else capture_base_state(plan, content, previous_base=plan.cloud_base_state)
+    additions = added_buttons(plan.cloud_base_state, base_now)
     if not additions:
         return False
-    source = _read_pdf_source(plan)
-    target = shared_publish_target(plan.pk, plan.cloud_origin, source)
+    if callable(prefetched_target):
+        target = prefetched_target()
+    elif prefetched_target is not None:
+        target = prefetched_target
+    else:
+        target = shared_publish_target(plan.pk, plan.cloud_origin)
     if not target.get('excelId'):
         return False
     saved_checksums = plan.cloud_base_state.get('drive_checksums')
@@ -283,6 +293,7 @@ def merge_only_additions(plan, user, content=None):
         unchanged = workbook_version(target) == plan.cloud_workbook_version
     if unchanged:
         return False
+    source = _read_pdf_source(plan)
     existing = set(PdfPlan.objects.values_list('pk', flat=True))
     remote, _ = open_cloud_project(plan.cloud_origin, user)
     if remote.pk == plan.pk:

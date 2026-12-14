@@ -239,7 +239,7 @@
         }
         return account?.id===owner?published:[];
     }
-    async function writeDownload(plan,files) {
+    async function writeDownload(plan,files,{keepKeys=null}={}) {
         await updateStores(['meta','downloads','downloadFiles'],(tx,abort)=>{
             const session=tx.objectStore('meta').get('session');
             session.onsuccess=()=>{
@@ -261,10 +261,18 @@
                         abort('Libera espacio quitando una copia descargada antes de guardar este plano.');return;
                     }
                     for(const copy of previous) {
-                        for(const url of copy.urls) objects.delete(copy.key+'|'+url);
+                        for(const url of copy.urls) {
+                            const fileKey=copy.key+'|'+url;
+                            if(keepKeys && copy.key===plan.key && keepKeys.has(fileKey)) continue;
+                            objects.delete(fileKey);
+                        }
                         downloads.delete(copy.key);
                     }
-                    for(const {url,body} of files) objects.put({key:plan.key+'|'+url,accountUrl:plan.user+'|'+url,time:plan.time,body});
+                    for(const {url,body} of files) {
+                        const fileKey=plan.key+'|'+url;
+                        if(keepKeys && keepKeys.has(fileKey)) continue;
+                        objects.put({key:fileKey,accountUrl:plan.user+'|'+url,time:plan.time,body});
+                    }
                     downloads.put(plan);
                 };
             };
@@ -1136,7 +1144,10 @@
     async function storePlan(owner,detail,sourceBody,copy) {
         navigator.storage?.persist?.().catch(()=>{});
         const started=Date.now();
-        const urls=[], files=[];
+        const key=copyKey(owner,detail);
+        const existingCopy=await get('downloads',key);
+        const urls=[], files=[], keepKeys=new Set();
+        let keptBytes=0;
         function append(url,body) {
             const absolute=new URL(url,location.href).href;
             urls.push(absolute);files.push({url:absolute,body});
@@ -1145,18 +1156,35 @@
         const source=detail.source_url;
         append(detail.detail_url,json(detail));
         append(detail.sectors_url,json({sectors:detail.sectors||[]}));
-        append(source,sourceBody||await cachedSource(owner,detail)||await fileBody(await checkedDownload(source,owner)));
+        const absSource=new URL(source,location.href).href;
+        const sameSourcePath=Boolean(existingCopy?.user===owner && existingCopy.source_url &&
+            new URL(existingCopy.source_url,location.href).pathname===new URL(absSource).pathname);
+        const samePdf=sameSourcePath && (!detail.source_revision || !existingCopy.source_revision || existingCopy.source_revision===detail.source_revision);
+        const existingSourceRecord=samePdf ? await get('downloadFiles',existingCopy.key+'|'+absSource) : null;
+        if(existingSourceRecord?.body && existingCopy.key===key) {
+            urls.push(absSource);
+            keepKeys.add(key+'|'+absSource);
+            keptBytes+=existingSourceRecord.body.size||0;
+        } else {
+            append(source,sourceBody||await cachedSource(owner,detail)||await fileBody(await checkedDownload(source,owner)));
+        }
         const book=detail.workbook;
         let workbookUrl;
         let workbookRevision;
         if(book?.download_url&&detail.permissions?.can_export===true) {
-            const existingCopy=await get('downloads',copyKey(owner,detail));
+            const absBook=new URL(book.download_url,location.href).href;
             const existingWorkbookUrl=existingCopy?.user===owner && existingCopy.workbook_url===book.download_url &&
                 existingCopy.workbook_revision!=null && existingCopy.workbook_revision===book.revision
                 ? existingCopy.workbook_url : null;
             const existingFile=existingWorkbookUrl ? await get('downloadFiles',existingCopy.key+'|'+new URL(existingWorkbookUrl,location.href).href) : null;
             if(existingFile?.body) {
-                append(book.download_url,existingFile.body);
+                if(existingCopy.key===key && new URL(existingWorkbookUrl,location.href).href===absBook) {
+                    urls.push(absBook);
+                    keepKeys.add(key+'|'+absBook);
+                    keptBytes+=existingFile.body.size||0;
+                } else {
+                    append(book.download_url,existingFile.body);
+                }
                 workbookUrl=book.download_url;
                 workbookRevision=book.revision;
             } else {
@@ -1176,18 +1204,18 @@
             ...(book?[book.metadata_url,book.cells_url,book.download_url]:[]),
             ...buttons.flatMap(button=>[button.details_url,button.workbook?.metadata_url,button.workbook?.cells_url])];
         const download={
-            key:copyKey(owner,detail),revision:copy.revision,
+            key,revision:copy.revision,
             user:owner,kind:detail.kind,plan_id:detail.id,name:detail.name,version:detail.project_version,
             date:detail.saved_at||detail.date,time:started,cloud_key:detail.cloud_key,cloud_origin:detail.cloud_origin,
             detail_url:detail.detail_url,source_url:source,workbook_url:workbookUrl,workbook_name:book?.name,
             workbook_revision:workbookRevision??null,
             source_revision:detail.source_revision,
             urls,paths:[...new Set(paths.filter(Boolean).map(url=>new URL(url,location.href).pathname))],
-            size:files.reduce((size,file)=>size+file.body.size,0),
+            size:keptBytes+files.reduce((size,file)=>size+file.body.size,0),
         };
         if(copy.cancelled) return;
         try {
-            await writeDownload(download,files);
+            await writeDownload(download,files,{keepKeys});
         } catch(error) {
             if(error.name==='QuotaExceededError') throw new Error('El navegador se quedó sin espacio. Quita una copia de este dispositivo y vuelve a abrir el plano.');
             throw error;

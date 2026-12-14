@@ -169,11 +169,19 @@ class SharedAccountMiddleware:
         if enabled() and profile and profile.cloud_id:
             key = str(profile.cloud_id)
             try:
+                now = time.monotonic()
                 with _lock:
                     cached = _checked.get(key)
-                    if cached is None or time.monotonic() - cached[0] > 5:
-                        rows = query('SELECT * FROM app_identity.accounts WHERE id=' + literal(key) + '::uuid;')
-                        cached = (time.monotonic(), rows[0] if rows else None)
+                if cached is None or now - cached[0] > 5:
+                    rows = query('SELECT * FROM app_identity.accounts WHERE id=' + literal(key) + '::uuid;')
+                    cached = (time.monotonic(), rows[0] if rows else None)
+                    with _lock:
+                        if len(_checked) >= 256:
+                            cutoff = cached[0] - 300
+                            for stale in [k for k, v in _checked.items() if v[0] < cutoff]:
+                                _checked.pop(stale, None)
+                            while len(_checked) >= 256:
+                                _checked.pop(next(iter(_checked)), None)
                         _checked[key] = cached
                 if cached[1] is None:
                     return JsonResponse({'error': 'Esta cuenta ya no está disponible.'}, status=401)

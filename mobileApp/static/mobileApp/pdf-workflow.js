@@ -259,6 +259,8 @@
         await window.buttonDetails.open(marker, {
             kind: 'pdf', name: markerName(marker), edit,
             defaultName: `Botón ${plan.markers.findIndex(item => item.id === marker.id) + 1}`,
+            workbook: initialWorkbook,
+            getWorkbook: (button) => markerWorkbook(button, currentPlan),
             openExcel: initialWorkbook ? () => openWorkbook(initialWorkbook) : null,
             getOpenExcel: (button) => {
                 const resolved = markerWorkbook(button, currentPlan);

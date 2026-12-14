@@ -124,8 +124,14 @@ def list_cloud_projects(*, force=False):
             if cached and now - cached[0] < _CLOUD_PROJECTS_TTL:
                 return [dict(item) for item in cached[1]]
     projects = _deduplicate_cloud_rows(drive_command('--list-projects')['projects'])
+    stored_at = time.monotonic()
     with _CLOUD_PROJECTS_LOCK:
-        _CLOUD_PROJECTS_CACHE[key] = (time.monotonic(), [dict(item) for item in projects])
+        cutoff = stored_at - (_CLOUD_PROJECTS_TTL * 2)
+        for stale in [k for k, entry in _CLOUD_PROJECTS_CACHE.items() if entry[0] < cutoff]:
+            _CLOUD_PROJECTS_CACHE.pop(stale, None)
+        while len(_CLOUD_PROJECTS_CACHE) >= 64:
+            _CLOUD_PROJECTS_CACHE.pop(next(iter(_CLOUD_PROJECTS_CACHE)), None)
+        _CLOUD_PROJECTS_CACHE[key] = (stored_at, [dict(item) for item in projects])
     return projects
 
 
@@ -482,7 +488,7 @@ def cloud_project_reference(pdf_id, *, excel_id=''):
     return drive_command(*args)['project']
 
 
-def shared_publish_target(plan_id, pdf_id, source):
+def shared_publish_target(plan_id, pdf_id, source=None):
     """Resolve the original files; an explicit save replaces their current contents."""
     excel_id = ''
     if plan_id:

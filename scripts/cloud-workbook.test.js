@@ -80,3 +80,10 @@ test('a shared workbook updates its original Drive ID only while the expected ve
         drive._fetchWithAuth = oldFetch;
     }
 });
+
+test('attachMetadata accepts precomputed 64-hex PDF sha256 without raw PDF buffer', async () => {
+    const sha = require('node:crypto').createHash('sha256').update(pdf).digest('hex');
+    const result = await attachMetadata(source, manifest, sha, key);
+    assert.deepEqual(await readMetadata(result, pdf, key), manifest);
+    await assert.rejects(attachMetadata(source, manifest, 'not-a-sha256', key));
+});

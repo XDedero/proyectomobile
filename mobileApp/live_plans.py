@@ -1,8 +1,11 @@
 """Commit shared drawing operations and coalesce their portable cloud backups."""
 from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
+from threading import Lock, Timer
+from time import monotonic
 import logging
+import sys
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import close_old_connections, transaction
 from django.db.models import F
@@ -18,6 +21,10 @@ from .tenant_runtime import capture_workspace, workspace
 _workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix='plan-backup')
 _lock = Lock()
 _scheduled = set()
+_timers = {}
+_first_queued = {}
+
+IMMEDIATE_BACKUP_VIEWS = frozenset({'create_marker'})
 
 EDIT_VIEWS = {
     'project_display', 'plan_sectors', 'button_details', 'update_pdf_plan', 'create_marker',
@@ -26,18 +33,28 @@ EDIT_VIEWS = {
 }
 
 
+def backup_debounce_seconds():
+    configured = getattr(settings, 'PLANOS_LIVE_BACKUP_DEBOUNCE_SECONDS', None)
+    if configured is not None:
+        return max(0.0, float(configured))
+    return 0.0 if 'test' in sys.argv else 1.0
+
+
+def cancel_pending_backup(state_id):
+    company = workspace.get()
+    key = (company.company_id if company else None, state_id)
+    with _lock:
+        timer = _timers.pop(key, None)
+        _first_queued.pop(key, None)
+    if timer is not None:
+        timer.cancel()
+
+
 def target(plan):
     return {'pdf_plan_id': plan.pk}
 
 
-def queue_backup(state_id):
-    company = workspace.get()
-    key = (company.company_id if company else None, state_id)
-    with _lock:
-        if key in _scheduled:
-            return
-        _scheduled.add(key)
-
+def _submit_backup(key, state_id):
     def work():
         close_old_connections()
         succeeded = False
@@ -67,6 +84,57 @@ def queue_backup(state_id):
     _workers.submit(capture_workspace(work))
 
 
+def queue_backup(state_id, *, immediate=False):
+    company = workspace.get()
+    key = (company.company_id if company else None, state_id)
+    delay = backup_debounce_seconds()
+    if immediate or delay <= 0:
+        with _lock:
+            timer = _timers.pop(key, None)
+            _first_queued.pop(key, None)
+            if timer is not None:
+                timer.cancel()
+            if key in _scheduled:
+                return
+            _scheduled.add(key)
+        _submit_backup(key, state_id)
+        return
+
+    with _lock:
+        if key in _scheduled:
+            return
+        prior = _timers.pop(key, None)
+        if prior is not None:
+            prior.cancel()
+        first_at = _first_queued.setdefault(key, monotonic())
+        remaining_cap = max(0.0, (delay * 2.5) - (monotonic() - first_at))
+        wait_s = min(delay, remaining_cap)
+        if wait_s <= 0.01:
+            _first_queued.pop(key, None)
+            _scheduled.add(key)
+            _submit_backup(key, state_id)
+            return
+
+        timer_holder = [None]
+
+        def fire():
+            with _lock:
+                if _timers.get(key) is not timer_holder[0]:
+                    return
+                _timers.pop(key, None)
+                _first_queued.pop(key, None)
+                if key in _scheduled:
+                    return
+                _scheduled.add(key)
+            _submit_backup(key, state_id)
+
+        timer = Timer(wait_s, capture_workspace(fire))
+        timer.daemon = True
+        timer_holder[0] = timer
+        _timers[key] = timer
+        timer.start()
+
+
 @transaction.atomic
 def backup(state_id):
     from .project_views import persist_project
@@ -83,16 +151,21 @@ def backup(state_id):
     LivePlanState.objects.filter(pk=state.pk).update(archived_revision=target_revision)
 
 
-def changed(plan, user):
+def changed(plan, user, *, immediate=False):
     state, _ = LivePlanState.objects.get_or_create(**target(plan))
     LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=user)
     state.refresh_from_db(fields=['revision'])
-    transaction.on_commit(lambda pk=state.pk: queue_backup(pk))
+    transaction.on_commit(lambda pk=state.pk, imm=immediate: queue_backup(pk, immediate=imm))
     return state.revision
 
 
-def resume_backups():
-    for pk in LivePlanState.objects.filter(revision__gt=F('archived_revision')).values_list('pk', flat=True)[:50]:
+def resume_backups(plan_targets=None):
+    qs = LivePlanState.objects.filter(revision__gt=F('archived_revision'))
+    if plan_targets is not None:
+        if not plan_targets:
+            return
+        qs = qs.filter(pdf_plan_id__in=list(plan_targets))
+    for pk in qs.values_list('pk', flat=True)[:50]:
         transaction.on_commit(lambda pk=pk: queue_backup(pk))
 
 
@@ -156,9 +229,10 @@ def edit(request, view, args, kwargs):
         receipt.save(update_fields=['kind', 'plan_id'])
         response['X-Live-Applied'] = str(receipt.token)
     latest_revision = 0
+    immediate_backup = view.__name__ in IMMEDIATE_BACKUP_VIEWS
     for related_plan in related:
         if not related_plan.draft_of_id and related_plan.auto_save:
-            latest_revision = max(latest_revision, changed(related_plan, request.user))
+            latest_revision = max(latest_revision, changed(related_plan, request.user, immediate=immediate_backup))
     if latest_revision:
         response['X-Live-Revision'] = str(latest_revision)
     return response
@@ -180,9 +254,8 @@ def changes(request, kind, plan_id):
     if state and state['revision'] != state['archived_revision']:
         transaction.on_commit(lambda pk=state['pk']: queue_backup(pk))
     rev = state['revision'] if state else 0
-    arch = state['archived_revision'] if state else 0
     level, allowed_sector = plan_edit_grant(request.user, plan)
-    revision = f'{rev}.{arch}.{int(plan.auto_save)}.{level or ""}.{allowed_sector}'
+    revision = f'{rev}.{int(plan.auto_save)}.{level or ""}.{allowed_sector}'
     if request.GET.get('since') == revision:
         return HttpResponse(status=204)
     full_plan = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by').get(pk=plan.pk)
@@ -240,6 +313,7 @@ def toggle_auto_save(request, kind, plan_id):
             original.save(update_fields=['auto_save'])
             state = LivePlanState.objects.filter(**target(original)).select_for_update().first()
             if state:
+                cancel_pending_backup(state.pk)
                 if state.revision > state.archived_revision or not SavedProject.objects.filter(**target(original)).exists():
                     persist_project('pdf', original, request.user, live=True)
                 LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=request.user)

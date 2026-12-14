@@ -9,6 +9,14 @@ const RELS = 'xl/_rels/workbook.xml.rels';
 const MAX_METADATA = 8 * 1024 * 1024;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
+function resolvePdfSha256(pdf) {
+    if (typeof pdf === 'string') {
+        if (!/^[a-f0-9]{64}$/i.test(pdf)) throw new Error('El resumen SHA-256 del PDF no es válido.');
+        return pdf.toLowerCase();
+    }
+    return digest(pdf);
+}
+
 function appendElement(xml, root, name, attributes) {
     const prefix = xml.match(new RegExp(`<((?:[\\w.-]+:)?)${root}\\b`))?.[1];
     if (prefix === undefined) throw new Error('El Excel no contiene un paquete válido.');
@@ -37,7 +45,7 @@ async function workbookDigest(zip) {
 
 async function attachMetadata(content, manifest, pdf, projectKey) {
     const zip = await JSZip.loadAsync(content);
-    const metadata = { version: 1, projectKey, pdfSha256: digest(pdf), workbookSha256: await workbookDigest(zip), manifest };
+    const metadata = { version: 1, projectKey, pdfSha256: resolvePdfSha256(pdf), workbookSha256: await workbookDigest(zip), manifest };
     const json = Buffer.from(JSON.stringify(metadata));
     if (json.length > MAX_METADATA) throw new Error('La configuración del proyecto supera el tamaño permitido.');
     zip.file(PART, '<?xml version="1.0" encoding="UTF-8"?><project xmlns="urn:reloncavi:project:1">' + json.toString('base64') + '</project>');
@@ -54,7 +62,7 @@ async function attachMetadata(content, manifest, pdf, projectKey) {
         types = appendElement(types, 'Types', 'Override', `PartName="/${PART}" ContentType="application/xml"`);
         zip.file('[Content_Types].xml', types);
     }
-    return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 1 } });
 }
 
 async function readMetadata(content, pdf, projectKey) {

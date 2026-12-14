@@ -64,7 +64,8 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_FILE = os.path.join(BASE_DIR, 'debug_app.log')
 GDRIVE_CLI = os.path.join(BASE_DIR, 'gdrive-sync-cli.js')
 
-_SYNC_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix='cloud-sync')
+_CLOUD_WORKERS = 2 if (os.environ.get('RENDER') or os.environ.get('PLANOS_CLOUD_MODE', '').lower() in {'1', 'true', 'yes'}) else 4
+_SYNC_EXECUTOR = ThreadPoolExecutor(max_workers=_CLOUD_WORKERS, thread_name_prefix='cloud-sync')
 
 
 def is_monitor_enabled():
@@ -92,10 +93,6 @@ def _log_line(msg):
             f.write(msg + '\n')
     except OSError:
         pass
-
-
-def _ensure_worker():
-    pass
 
 
 def enqueue_sync_task(fn):
@@ -264,7 +261,7 @@ def on_user_logout(sender, request, user, **kwargs):
         )
 
 
-def _upload_drive_content(content, file_name, assoc_key, local_key, manifest=None, project_source=None, drive_target=None):
+def _upload_drive_content(content, file_name, assoc_key, local_key, manifest=None, project_source=None, drive_target=None, project_source_sha256=None):
     if not content:
         return None
     with tempfile.TemporaryDirectory(prefix='planos-publish-') as directory:
@@ -272,10 +269,13 @@ def _upload_drive_content(content, file_name, assoc_key, local_key, manifest=Non
         path = Path(directory)
         (path / 'content').write_bytes(content)
         extra = []
-        if manifest is not None and project_source is not None:
+        if manifest is not None and (project_source is not None or project_source_sha256):
             (path / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
-            (path / 'plan.source').write_bytes(project_source)
-            extra = ['--manifest', str(path / 'manifest.json'), '--project-source', str(path / 'plan.source')]
+            if project_source is None and isinstance(project_source_sha256, str) and re.fullmatch(r'[0-9a-fA-F]{64}', project_source_sha256):
+                extra = ['--manifest', str(path / 'manifest.json'), '--pdf-sha256', project_source_sha256.lower()]
+            elif project_source is not None:
+                (path / 'plan.source').write_bytes(project_source)
+                extra = ['--manifest', str(path / 'manifest.json'), '--project-source', str(path / 'plan.source')]
         if drive_target:
             if drive_target.get('force'):
                 extra += ['--force-replace']
@@ -294,11 +294,12 @@ def _sync_pdf_plan_worker(plan_pk, plan_name, source, pages_list, file_name, ass
     return _register_pdf_record(rec, plan_pk, plan_name, source, pages_list, assoc_key, drive_target) if register else rec
 
 
-def _register_pdf_record(rec, plan_pk, plan_name, source, pages_list, assoc_key=None, drive_target=None, sql_only=False):
+def _register_pdf_record(rec, plan_pk, plan_name, source, pages_list, assoc_key=None, drive_target=None, sql_only=False, source_size=None):
     local_key = assoc_key or f"local_pdf_{plan_pk}"
     drive_id = rec['drive_file_id']
     stream_url = rec.get('drive_stream_url', f"https://www.googleapis.com/drive/v3/files/{drive_id}?alt=media")
     preview_url = rec.get('drive_preview_url', f"https://drive.google.com/file/d/{drive_id}/preview")
+    byte_len = int(source_size if source_size is not None else len(source))
 
     safe_name = plan_name.replace("'", "''")
     pages_json = json.dumps(pages_list or []).replace("'", "''")
@@ -308,7 +309,7 @@ def _register_pdf_record(rec, plan_pk, plan_name, source, pages_list, assoc_key=
     SET association_key = '{local_key}',
         name = '{safe_name}',
         drive_file_id = '{drive_id}',
-        size_bytes = {len(source)},
+        size_bytes = {byte_len},
         pages_data = '{pages_json}',
         drive_stream_url = '{stream_url}',
         drive_preview_url = '{preview_url}'
@@ -320,7 +321,7 @@ def _register_pdf_record(rec, plan_pk, plan_name, source, pages_list, assoc_key=
     )
     SELECT
         1, '{local_key}', '{safe_name}', '{drive_id}', '1d7sf6i8zPsi52JVQJuaPu-Vv25GHHXoX',
-        {len(source)}, '{pages_json}', '{stream_url}', '{preview_url}'
+        {byte_len}, '{pages_json}', '{stream_url}', '{preview_url}'
     WHERE NOT EXISTS (
         SELECT 1 FROM public.pdf_plans WHERE drive_file_id = '{drive_id}'
     );
@@ -448,13 +449,20 @@ def delete_button_source(sender, instance, using, **kwargs):
 
 
 def _sync_workbook_worker(wb_pk, wb_revision, wb_plan_mode, wb_is_motor, content_bytes, assoc_key, drive_filename,
-                          manifest=None, project_source=None, drive_target=None, register=True):
+                          manifest=None, project_source=None, drive_target=None, register=True, project_source_sha256=None):
     local_key = f"{assoc_key}_xlsx" if assoc_key.startswith("project_") else f"local_xlsx_{wb_pk}"
-    rec = _upload_drive_content(content_bytes, drive_filename, assoc_key, local_key, manifest, project_source, drive_target)
+    rec = _upload_drive_content(
+        content_bytes, drive_filename, assoc_key, local_key, manifest, project_source, drive_target,
+        project_source_sha256=project_source_sha256,
+    )
     if not rec or not rec.get('drive_file_id'):
         return
     return _register_workbook_record(rec, wb_pk, wb_revision, wb_plan_mode, wb_is_motor, content_bytes,
                                      assoc_key, drive_filename, manifest, drive_target) if register else rec
+
+
+_ORIGINAL_SYNC_PDF_WORKER = _sync_pdf_plan_worker
+_ORIGINAL_SYNC_WORKBOOK_WORKER = _sync_workbook_worker
 
 
 def _sheets_sql(drive_id, sheets):
@@ -752,7 +760,7 @@ def _sync_marker_delta(pdf_id, previous, current, remote_ids):
     return sql, added
 
 
-def _verify_saved_registration(kind, manifest, source, content, pdf_id, excel_id, key, revision, filename):
+def _verify_saved_registration(kind, manifest, source, content, pdf_id, excel_id, key, revision, filename, source_size=None):
     """Confirm the exact saved data when a write response was lost or timed out."""
     from .cloud_projects import CloudUnavailable, supabase_query
 
@@ -776,7 +784,8 @@ def _verify_saved_registration(kind, manifest, source, content, pdf_id, excel_id
     } for button in manifest['markers']] if kind == 'pdf' else []
     pdf_ok, markers_ok = 'TRUE', 'TRUE'
     if kind == 'pdf':
-        pdf_ok = f"EXISTS(SELECT 1 FROM public.pdf_plans WHERE drive_file_id={literal(pdf_id)} AND name={literal(manifest['name'])} AND size_bytes={len(source)})"
+        src_bytes = int(source_size if source_size is not None else len(source))
+        pdf_ok = f"EXISTS(SELECT 1 FROM public.pdf_plans WHERE drive_file_id={literal(pdf_id)} AND name={literal(manifest['name'])} AND size_bytes={src_bytes})"
         actual_markers = f"""COALESCE((SELECT jsonb_agg(jsonb_build_object(
             'page', m.page, 'x', m.x, 'y', m.y, 'label', m.label, 'sheet', m.sheet_name,
             'category_name', c.name, 'has_area', m.has_area, 'area_radius_x', m.area_radius_x,
@@ -849,8 +858,47 @@ def publication_lock(saved_pk):
                 cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
 
 
+def _run_gdrive_publish_batch(spec):
+    from pathlib import Path
+    from .tenant_runtime import drive_environment
+
+    with tempfile.TemporaryDirectory(prefix='planos-batch-') as directory:
+        temp_dir = Path(directory)
+        payload = {k: v for k, v in spec.items() if k not in ('workbookBytes', 'pdfBytes', 'manifest')}
+        wb_path = temp_dir / 'workbook.xlsx'
+        wb_path.write_bytes(spec['workbookBytes'])
+        payload['workbookFile'] = str(wb_path)
+        if spec.get('pdfBytes') is not None:
+            pdf_path = temp_dir / 'source.pdf'
+            pdf_path.write_bytes(spec['pdfBytes'])
+            payload['pdfFile'] = str(pdf_path)
+        if spec.get('manifest') is not None:
+            manifest_path = temp_dir / 'manifest.json'
+            manifest_path.write_text(json.dumps(spec['manifest']), encoding='utf-8')
+            payload['manifestFile'] = str(manifest_path)
+        spec_path = temp_dir / 'spec.json'
+        spec_path.write_text(json.dumps(payload), encoding='utf-8')
+        proc = subprocess.run(
+            ['node', GDRIVE_CLI, '--publish-project', '--spec', str(spec_path)],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+            timeout=120,
+            env=drive_environment(),
+        )
+        output = (proc.stdout or '').strip().splitlines()
+        result = json.loads(output[-1]) if output else {}
+        if result.get('ok'):
+            return result
+        err_msg = str(result.get('error') or proc.stderr or '')
+        if 'FALLBACK_PDF_UPLOAD_REQUIRED' in err_msg:
+            return None
+        if err_msg:
+            _log_line(f"  ↳ [GDRIVE-CLOUD BATCH ERROR] {err_msg}")
+        return None
+
+
 def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference=None, manifest=None,
-                             document=None, marker_pks=None, live=False):
+                             document=None, marker_pks=None, live=False,
+                             prefetched_base_state=None, prefetched_remote=None):
     """Publish one immutable save, then record its actual remote outcome.
 
     Files that did not change since the last confirmed publication are never
@@ -869,6 +917,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     from .tenant_runtime import workspace
 
     plan_pk, plan_name = plan.pk, plan.name
+    plan_size = int(getattr(plan, 'size', 0) or 0)
     if document is None:
         document = ensure_workbook(plan)
     assoc_key = plan.cloud_key
@@ -907,6 +956,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         marker_pks = None
     if from_zip:
         base_state = capture_base_state(plan, zip_bytes, document=document)
+    elif prefetched_base_state is not None:
+        base_state = prefetched_base_state
     else:
         base_state = capture_base_state(plan, manifest=manifest, document=document, marker_pks=marker_pks,
                                         previous_base=plan.cloud_base_state)
@@ -946,23 +997,25 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             'markers': curr_rows, 'remote_marker_ids': remote_ids,
         }
 
-    def read_saved_files():
-        """Bytes of exactly this save, read only when something really must be uploaded."""
-        source = workbook_content = None
+    def read_workbook_only():
         if content_reference:
             try:
                 with ZipFile(BytesIO(read_content(content_reference))) as archive:
-                    workbook_content = archive.read('workbooks/w1.xlsx')
-                    if 'plan/source.pdf' in archive.namelist():
-                        source = archive.read('plan/source.pdf')
+                    return archive.read('workbooks/w1.xlsx')
             except (BadZipFile, KeyError, OSError, ValueError):
-                workbook_content = source = None
-        if workbook_content is None:
-            workbook_content = read_content(workbook_ref)
-        if source is None:
-            with open_plan_source('pdf', PdfPlan.objects.get(pk=plan_pk)) as stream:
-                source = stream.read()
-        return source, workbook_content
+                pass
+        return read_content(workbook_ref)
+
+    def read_source_only():
+        if content_reference:
+            try:
+                with ZipFile(BytesIO(read_content(content_reference))) as archive:
+                    if 'plan/source.pdf' in archive.namelist():
+                        return archive.read('plan/source.pdf')
+            except (BadZipFile, KeyError, OSError, ValueError):
+                pass
+        with open_plan_source('pdf', PdfPlan.objects.get(pk=plan_pk)) as stream:
+            return stream.read()
 
     def publish():
         state, error = 'error', 'No se pudo almacenar el proyecto completo en la nube. Se reintentará la sincronización automáticamente.'
@@ -1069,13 +1122,15 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 state = 'synced' if database_ok else 'uploaded'
                 error = ''
                 return
-            source, workbook_content = read_saved_files()
+            workbook_content = read_workbook_only()
+            source = None
             key = assoc_key
             pdf_options, workbook_options = {}, {}
+            remote = None
             if current_shared:
                 if not current_pdf_id:
                     raise CloudUnavailable('Vuelve a abrir la versión de la nube para vincular el Excel original.')
-                remote = shared_publish_target(plan_pk, current_pdf_id, source)
+                remote = prefetched_remote if prefetched_remote is not None else shared_publish_target(plan_pk, current_pdf_id)
                 key = remote['projectKey']
                 if not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', key):
                     raise CloudUnavailable('El proyecto original tiene una asociación no válida en la nube.')
@@ -1086,16 +1141,56 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     workbook_options['drive_target'] = {
                         'missing': True, 'previous_id': current_previous_workbook_version.partition(':')[0], 'force': True,
                     }
-            actual_source_sha256 = hashlib.sha256(source).hexdigest()
             actual_workbook_sha256 = hashlib.sha256(workbook_content).hexdigest()
             can_reuse_pdf = bool(
                 current_shared
+                and remote
                 and remote.get('id')
                 and remote.get('pdfChecksum')
-                and str(remote['pdfChecksum']).lower() == actual_source_sha256
+                and str(remote['pdfChecksum']).lower() == source_sha256
                 and project_title(remote.get('name', '')).casefold() == title.casefold()
             )
-            if can_reuse_pdf:
+            use_batched = (
+                _sync_pdf_plan_worker is _ORIGINAL_SYNC_PDF_WORKER
+                and _sync_workbook_worker is _ORIGINAL_SYNC_WORKBOOK_WORKER
+            )
+            if use_batched:
+                progress('excel' if can_reuse_pdf else 'pdf', 45 if can_reuse_pdf else 20)
+                batch_spec = {
+                    'shared': current_shared,
+                    'pdfId': current_pdf_id,
+                    'expectedExcelId': current_previous_workbook_version.partition(':')[0],
+                    'associationKey': key,
+                    'pdfLocalKey': assoc_key or f'local_pdf_{plan_pk}',
+                    'workbookLocalKey': f"{key}_xlsx" if key.startswith('project_') else f'local_xlsx_{workbook_args[0]}',
+                    'pdfName': f'{basename}.pdf',
+                    'workbookName': f'{basename}.xlsx',
+                    'pdfSha256': source_sha256,
+                    'forceReplace': True,
+                    'remote': remote,
+                    'workbookBytes': workbook_content,
+                    'manifest': manifest,
+                }
+                if not can_reuse_pdf:
+                    source = read_source_only()
+                    batch_spec['pdfSha256'] = hashlib.sha256(source).hexdigest()
+                    batch_spec['pdfBytes'] = source
+                batch_res = _run_gdrive_publish_batch(batch_spec)
+                if not batch_res and current_shared and batch_spec.get('pdfBytes') is None:
+                    source = read_source_only()
+                    batch_spec['pdfSha256'] = hashlib.sha256(source).hexdigest()
+                    batch_spec['pdfBytes'] = source
+                    progress('pdf', 20)
+                    batch_res = _run_gdrive_publish_batch(batch_spec)
+                if not batch_res or not batch_res.get('pdf') or not batch_res.get('workbook'):
+                    raise RuntimeError('No se pudo subir el proyecto en la nube.')
+                if batch_res.get('remote'):
+                    remote = batch_res['remote']
+                    key = remote.get('projectKey') or key
+                pdf = batch_res['pdf']
+                book = batch_res['workbook']
+                pdf_reused = pdf.get('action') == 'reused'
+            elif can_reuse_pdf:
                 progress('excel', 45)
                 pdf = {
                     'drive_file_id': remote['id'],
@@ -1106,26 +1201,40 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     'action': 'reused',
                 }
                 pdf_reused = True
-                book = _sync_workbook_worker(
-                    *workbook_args, workbook_content, key, f'{basename}.xlsx',
-                    manifest, source, register=False, **workbook_options,
-                )
+                if _sync_workbook_worker is _ORIGINAL_SYNC_WORKBOOK_WORKER:
+                    book = _sync_workbook_worker(
+                        *workbook_args, workbook_content, key, f'{basename}.xlsx',
+                        manifest, None, register=False, project_source_sha256=source_sha256, **workbook_options,
+                    )
+                else:
+                    source = read_source_only()
+                    book = _sync_workbook_worker(
+                        *workbook_args, workbook_content, key, f'{basename}.xlsx',
+                        manifest, source, register=False, **workbook_options,
+                    )
             else:
                 progress('pdf', 20)
+                source = read_source_only()
                 # Only the two independent file transfers overlap. SQL, version
                 # checks, receipts and the outer publication queue stay ordered.
                 from .tenant_runtime import capture_workspace
                 with ThreadPoolExecutor(max_workers=2, thread_name_prefix='project-upload') as uploads:
-                    pdf_job = uploads.submit(capture_workspace(_sync_pdf_plan_worker), plan_pk, plan_name, source, pages,
-                        f'{basename}.pdf', key, register=False, **pdf_options)
-                    book_job = uploads.submit(capture_workspace(_sync_workbook_worker), *workbook_args, workbook_content, key,
-                        f'{basename}.xlsx', manifest, source, register=False, **workbook_options)
+                    pdf_job = uploads.submit(
+                        capture_workspace(_sync_pdf_plan_worker),
+                        plan_pk, plan_name, source, pages, f'{basename}.pdf', key, register=False, **pdf_options,
+                    )
+                    book_job = uploads.submit(
+                        capture_workspace(_sync_workbook_worker),
+                        *workbook_args, workbook_content, key, f'{basename}.xlsx', manifest, source, register=False, **workbook_options,
+                    )
                     pdf = pdf_job.result()
                     if not pdf:
                         raise RuntimeError('No se pudo subir el PDF.')
                     pdf_reused = pdf.get('action') == 'reused'
                     progress('excel', 50)
                     book = book_job.result()
+            actual_source_sha256 = hashlib.sha256(source).hexdigest() if source is not None else source_sha256
+            src_size = len(source) if source is not None else plan_size
             if not book:
                 raise RuntimeError('No se pudo subir el Excel.')
             if not current_shared:
@@ -1150,7 +1259,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             if current_has_snapshot and not PdfPlan.objects.exclude(pk=plan_pk).filter(cloud_snapshot=identity).exists():
                 local.update(cloud_snapshot=identity)
             pdf_drive_id, excel_drive_id = pdf['drive_file_id'], book['drive_file_id']
-            body = _register_pdf_record(pdf, plan_pk, plan_name, source, pages, key, pdf_options.get('drive_target'), sql_only=True)
+            body = _register_pdf_record(pdf, plan_pk, plan_name, source or b'', pages, key, pdf_options.get('drive_target'), sql_only=True, source_size=src_size)
             body += _register_workbook_record(book, *workbook_args, workbook_content, key,
                 f'{basename}.xlsx', manifest, workbook_options.get('drive_target'), sql_only=True)
             snapshot_markers = _sync_marker_snapshot(pdf_drive_id, manifest, sql_only=True)
@@ -1186,8 +1295,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 database_ok = registered = run_supabase_sql_sync('Proyecto completo registrado en una transacción', full_script, attempts=1)
                 with_ids = True
             if not database_ok:
-                database_ok = _verify_saved_registration(kind, manifest, source, workbook_content,
-                    pdf_drive_id, excel_drive_id, key, workbook_args[1], f'{basename}.xlsx')
+                database_ok = _verify_saved_registration(kind, manifest, source or b'', workbook_content,
+                    pdf_drive_id, excel_drive_id, key, workbook_args[1], f'{basename}.xlsx', source_size=src_size)
             state = 'synced' if database_ok else 'uploaded'
             error = ''
             if database_ok:
@@ -1231,6 +1340,17 @@ _ACTIVE_PUBLISH_KEYS = set()
 _REGISTRATION_LOCK = threading.Lock()
 
 
+_MAX_REGISTRATION_RETRIES = 512
+
+
+def _prune_registration_retries(now):
+    cutoff = now - 600
+    for stale in [k for k, ts in _REGISTRATION_RETRIES.items() if ts < cutoff]:
+        _REGISTRATION_RETRIES.pop(stale, None)
+    while len(_REGISTRATION_RETRIES) >= _MAX_REGISTRATION_RETRIES:
+        _REGISTRATION_RETRIES.pop(next(iter(_REGISTRATION_RETRIES)), None)
+
+
 def retry_cloud_registrations(project_ids=None):
     """Resume acknowledged file uploads after a lost DB reply or an app restart."""
     if not is_monitor_enabled():
@@ -1246,9 +1366,11 @@ def retry_cloud_registrations(project_ids=None):
             continue
         with _REGISTRATION_LOCK:
             key = (company.company_id if company else None, saved.pk, saved.saved_at.isoformat())
-            if time.monotonic() - _REGISTRATION_RETRIES.get(key, -1000) < 60:
+            now = time.monotonic()
+            if now - _REGISTRATION_RETRIES.get(key, -1000) < 60:
                 continue
-            _REGISTRATION_RETRIES[key] = time.monotonic()
+            _prune_registration_retries(now)
+            _REGISTRATION_RETRIES[key] = now
         def resume(pk=saved.pk, stamp=saved.saved_at, sql=sql, receipt=saved.cloud_receipt):
             query = SavedProject.objects.filter(pk=pk, saved_at=stamp, cloud_status='uploaded')
             if query.exists() and run_supabase_sql_sync('Confirmación automática del guardado', sql, attempts=1):
@@ -1284,9 +1406,11 @@ def retry_cloud_registrations(project_ids=None):
             continue
         with _REGISTRATION_LOCK:
             key = (company.company_id if company else None, saved.pk, saved.saved_at.isoformat())
-            if key in _ACTIVE_PUBLISH_KEYS or time.monotonic() - _REGISTRATION_RETRIES.get(key, -1000) < 60:
+            now = time.monotonic()
+            if key in _ACTIVE_PUBLISH_KEYS or now - _REGISTRATION_RETRIES.get(key, -1000) < 60:
                 continue
-            _REGISTRATION_RETRIES[key] = time.monotonic()
+            _prune_registration_retries(now)
+            _REGISTRATION_RETRIES[key] = now
         try:
             queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference=content_ref or '')
         except OSError:

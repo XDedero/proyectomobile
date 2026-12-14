@@ -196,7 +196,7 @@ def saved_projects(request):
         else:
             projects = projects.none()
     from .live_plans import resume_backups
-    resume_backups()
+    resume_backups([state['id'] for state in availability.values()] if status_only else None)
     retry_cloud_registrations(projects.values('pk') if status_only else None)
     from .authorization import prefetch_plan_edit_keys
     prefetch_plan_edit_keys(request.user)
@@ -492,7 +492,8 @@ def _schedule_cleanup_replaced_content(reference_name):
 
 
 def persist_project(kind, plan, user, *, check_conflict=False, live=False):
-    from .cloud_save import merge_only_additions, remote_changed_since_base
+    from .cloud_projects import CloudUnavailable, shared_publish_target
+    from .cloud_save import capture_base_state, merge_only_additions, remote_changed_since_base
     from .plan_workbook import materialize_button_sources, organize_project_sheets
     from .project_service import build_project_manifest
     from .terminal_monitor import is_monitor_enabled, queue_saved_project_sync
@@ -500,16 +501,36 @@ def persist_project(kind, plan, user, *, check_conflict=False, live=False):
     layout_changed = materialize_button_sources(plan, user)
     if not live:
         layout_changed = organize_project_sheets(plan, user) or layout_changed
-    if not live and kind == 'pdf' and is_monitor_enabled():
-        if merge_only_additions(plan, user):
+    monitor_enabled = is_monitor_enabled()
+    remote_cache = [False, None]
+
+    def get_remote_target():
+        if not remote_cache[0]:
+            remote_cache[0] = True
+            remote_cache[1] = shared_publish_target(plan.pk, plan.cloud_origin)
+        return remote_cache[1]
+
+    manifest, document, marker_rows = build_project_manifest(plan)
+    marker_pks = [row.pk for row in marker_rows]
+    base_state = None
+    if not live and kind == 'pdf' and monitor_enabled:
+        if plan.cloud_origin and plan.cloud_base_state:
+            base_state = capture_base_state(
+                plan, manifest=manifest, document=document, marker_pks=marker_pks, previous_base=plan.cloud_base_state,
+            )
+        if merge_only_additions(plan, user, prefetched_target=get_remote_target, prefetched_base=base_state):
             layout_changed = True
-        elif check_conflict and remote_changed_since_base(plan):
+            manifest, document, marker_rows = build_project_manifest(plan)
+            marker_pks = [row.pk for row in marker_rows]
+            base_state = capture_base_state(
+                plan, manifest=manifest, document=document, marker_pks=marker_pks, previous_base=plan.cloud_base_state,
+            )
+        elif check_conflict and remote_changed_since_base(plan, prefetched_target=get_remote_target):
             raise ValidationError(
                 'Otro usuario guardó cambios más recientes en la nube para este plano. Revisa o exporta tu borrador antes de continuar para no perder el trabajo del otro usuario.',
                 code='draft_conflict',
             )
-    manifest, document, marker_rows = build_project_manifest(plan)
-    marker_pks = [row.pk for row in marker_rows]
+    prefetched_remote = remote_cache[1] if remote_cache[0] else None
     # Cloud and live saves never zip or upload the whole project: .planproj files are
     # rebuilt on demand. Only a manual save on a local install keeps its portable snapshot.
     keep_zip = not live and not getattr(settings, 'PLANOS_CLOUD_MODE', False)
@@ -524,7 +545,8 @@ def persist_project(kind, plan, user, *, check_conflict=False, live=False):
         transaction.on_commit(lambda ref=previous_ref: _schedule_cleanup_replaced_content(ref))
     queue_saved_project_sync(kind, plan, content or None, saved.saved_at,
                              content_reference=saved.__dict__['content'],
-                             manifest=manifest, document=document, marker_pks=marker_pks, live=live)
+                             manifest=manifest, document=document, marker_pks=marker_pks, live=live,
+                             prefetched_base_state=base_state, prefetched_remote=prefetched_remote)
     return saved, layout_changed
 
 def project_sync_receipt(user, token):

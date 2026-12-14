@@ -145,6 +145,72 @@ test('a different PDF still uploads its bytes to the validated original ID', asy
     assert.equal(result.action, 'updated');
 });
 
+test('publishProjectBatch skips PDF bytes upload when SHA-256 and title match and requires fallback on drift', async () => {
+    const crypto = require('node:crypto');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { publishProjectBatch } = require('../gdrive-sync-cli');
+    const { readMetadata } = require('./cloud-workbook');
+
+    const pdfBytes = Buffer.from('%PDF-batch-test');
+    const pdfSha = crypto.createHash('sha256').update(pdfBytes).digest('hex');
+    const workbookBytes = fs.readFileSync(path.join(__dirname, '../mobileApp/data/motor-template.xlsx'));
+    const manifestData = { name: 'Plano Batch', markers: [] };
+    const calls = [];
+    const remote = {
+        id: 'drv-pdf-1',
+        name: 'Plano Batch - 2026-12-14_10-00-00.pdf',
+        projectKey: 'project_batch_1',
+        pdfVersion: '2026-12-14T10:00:00Z',
+        pdfRevision: '1',
+        pdfChecksum: pdfSha,
+        excelId: 'drv-xlsx-1',
+        excelName: 'Plano Batch - 2026-12-14_10-00-00.xlsx',
+        date: '2026-12-14T10:00:01Z',
+    };
+    const fakeDrive = {
+        upsertFileToProjectFolder: async (opts) => {
+            calls.push(opts);
+            return {
+                drive_file_id: 'drv-xlsx-1',
+                modified_time: '2026-12-14T10:05:00Z',
+                drive_version: '2',
+                sha256_checksum: crypto.createHash('sha256').update(opts.content).digest('hex'),
+                action: 'updated',
+            };
+        },
+    };
+    const res = await publishProjectBatch({
+        shared: true,
+        pdfId: 'drv-pdf-1',
+        expectedExcelId: 'drv-xlsx-1',
+        associationKey: 'project_batch_1',
+        pdfName: 'Plano Batch - 2026-12-14_10-05-00.pdf',
+        workbookName: 'Plano Batch - 2026-12-14_10-05-00.xlsx',
+        pdfSha256: pdfSha,
+        workbookBytes,
+        manifestData,
+    }, { driveService: fakeDrive, resolveTarget: async () => remote });
+
+    assert.equal(res.pdf.action, 'reused');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(await readMetadata(calls[0].content, pdfBytes, 'project_batch_1'), manifestData);
+
+    await assert.rejects(
+        publishProjectBatch({
+            shared: true,
+            pdfId: 'drv-pdf-1',
+            associationKey: 'project_batch_1',
+            pdfName: 'Plano Batch.pdf',
+            workbookName: 'Plano Batch.xlsx',
+            pdfSha256: '0'.repeat(64),
+            workbookBytes,
+            manifestData,
+        }, { driveService: fakeDrive, resolveTarget: async () => remote }),
+        /FALLBACK_PDF_UPLOAD_REQUIRED/,
+    );
+});
+
 test('forced recovery updates an Excel recreated since the initial lookup', async () => {
     const service = {
         ...GoogleDriveService,

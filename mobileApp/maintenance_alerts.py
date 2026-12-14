@@ -135,12 +135,12 @@ def generate_all_workspaces(*, check_maintenance=True):
         return
     from .company_access import usable_companies
     from .models import CompanyAccount, CompanyAdminSetup, CompanyDriveConnection, RELONCAVI_COMPANY_ID, UserProfile
-    from .tenant_runtime import Workspace, load_drive, schema_name, using_schema, workspace, workspace_is_ready, workspace_user
+    from .tenant_runtime import Workspace, _cached_company_drive, _cached_workspace_ready, schema_name, using_schema, workspace, workspace_user
 
     companies = usable_companies().exclude(pk=RELONCAVI_COMPANY_ID)
     for company_id in companies.values_list('pk', flat=True):
         schema = schema_name(company_id)
-        if not workspace_is_ready(schema):
+        if not _cached_workspace_ready(schema):
             continue
         try:
             accounts, drive = [], None
@@ -149,7 +149,10 @@ def generate_all_workspaces(*, check_maintenance=True):
                     *CompanyAdminSetup.objects.filter(company_id=company_id),
                     *CompanyAccount.objects.filter(company_id=company_id, role=UserProfile.Role.ADMINISTRATOR),
                 ]
-                drive = load_drive(company_id, CompanyDriveConnection.objects.filter(company_id=company_id).first())
+                drive = _cached_company_drive(
+                    company_id,
+                    lambda cid=company_id: CompanyDriveConnection.objects.filter(company_id=cid).first(),
+                )
             with using_schema(schema):
                 for account in accounts:
                     workspace_user(account)
@@ -182,7 +185,7 @@ def watch_for_maintenance_notifications():
             logger.exception('No se pudieron generar las alertas de mantención.')
         finally:
             close_old_connections()
-        push_worker_wakeup.wait(30)
+        push_worker_wakeup.wait(60)
 
 
 def start_maintenance_worker():

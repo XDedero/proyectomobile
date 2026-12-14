@@ -534,8 +534,20 @@
     }
     let checkingChanges = false;
     let editEpoch = 0;
+    let livePollTimer = null;
+    let liveIdleCount = 0;
+    function scheduleReceiveChanges(delayMs) {
+        clearTimeout(livePollTimer);
+        const wait = delayMs ?? (liveIdleCount >= 6 ? 4000 : liveIdleCount >= 3 ? 2500 : liveIdleCount >= 1 ? 1500 : 1200);
+        livePollTimer = setTimeout(() => {
+            livePollTimer = null;
+            receiveChanges();
+        }, wait);
+    }
     function dirty() {
         editEpoch++;
+        liveIdleCount = 0;
+        scheduleReceiveChanges(1200);
         if (!active) return;
         if (active.plan.auto_save) {
             active.plan._projectDirty = false;
@@ -760,15 +772,16 @@
         }
     }
     async function receiveChanges() {
-        const current = active;
-        const plan = current?.plan;
-        if (!plan || !plan.auto_save || plan.is_draft || checkingChanges || document.hidden || !navigator.onLine
-            || current.isBusy?.() || saving || deleting || plan._queuedOfflineSave
-            || window.relOffline?.liveSending || window.planSectors?.editing
-            || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) return;
-        const epoch = editEpoch;
+        if (checkingChanges) return;
         checkingChanges = true;
         try {
+            const current = active;
+            const plan = current?.plan;
+            if (!plan || !plan.auto_save || plan.is_draft || document.hidden || !navigator.onLine
+                || current.isBusy?.() || saving || deleting || plan._queuedOfflineSave
+                || window.relOffline?.liveSending || window.planSectors?.editing
+                || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) return;
+            const epoch = editEpoch;
             const baseUrl = plan.live_changes_url || (`/api/projects/${plan.kind}/${plan.id}/changes/`);
             const response = await fetch(`${baseUrl}?since=${encodeURIComponent(plan._liveRevision ?? '')}`, {
                 cache: 'no-store', credentials: 'same-origin',
@@ -781,7 +794,11 @@
                 }
                 return;
             }
-            if (!response.ok || response.status === 204) return;
+            if (!response.ok || response.status === 204) {
+                if (response.status === 204) liveIdleCount = Math.min(liveIdleCount + 1, 10);
+                return;
+            }
+            liveIdleCount = 0;
             const data = await response.json();
             if (active?.plan !== plan || editEpoch !== epoch || current.isBusy?.() || saving || deleting
                 || plan._queuedOfflineSave || window.relOffline?.liveSending || window.planSectors?.editing) return;
@@ -818,10 +835,17 @@
             }, 1800);
         } catch (_) {
             // Keep the current view while reconnecting.
-        } finally { checkingChanges = false; }
+            liveIdleCount = Math.min(liveIdleCount + 1, 10);
+        } finally {
+            checkingChanges = false;
+            scheduleReceiveChanges();
+        }
     }
-    setInterval(receiveChanges, 850);
-    window.addEventListener('online', receiveChanges);
+    scheduleReceiveChanges(1200);
+    window.addEventListener('online', () => { liveIdleCount = 0; receiveChanges(); });
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) { liveIdleCount = 0; scheduleReceiveChanges(150); }
+    });
     window.addEventListener('live-plan-synced', async ({detail}) => {
         const plan = active?.plan;
         if (!plan || plan.detail_url !== detail) return;

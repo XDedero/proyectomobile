@@ -100,6 +100,8 @@
             this.tiles = new Map();
             this.inflight = new Map();
             this.sheetPositions = new Map();
+            this.openCache = new Map();
+            this.prefetchInflight = new Map();
             this.epoch = 0;
             this.selectionRevision = 0;
             this.zoom = 1;
@@ -325,7 +327,54 @@
             this.panel.classList.toggle('is-readonly', !this.canEdit);
         }
 
-        async open(metadata) {
+        cacheKeyFor(metadata) {
+            return metadata?.metadata_url || (metadata?.id ? `/api/pdf/workbooks/${metadata.id}/metadata/` : '');
+        }
+
+        storeOpenCache(url, fresh) {
+            if (!url || !fresh || typeof fresh !== 'object') return;
+            this.openCache.delete(url);
+            this.openCache.set(url, { revision: fresh.revision, fresh, cachedAt: Date.now() });
+            while (this.openCache.size > 12) this.openCache.delete(this.openCache.keys().next().value);
+        }
+
+        invalidateCache(metadata = this.metadata) {
+            const url = this.cacheKeyFor(metadata);
+            if (url) {
+                this.openCache.delete(url);
+                this.prefetchInflight.delete(url);
+            }
+            const id = metadata?.id;
+            if (id != null) {
+                const needle = `/workbooks/${id}/`;
+                for (const key of [...this.openCache.keys()]) {
+                    if (key.includes(needle)) this.openCache.delete(key);
+                }
+                for (const key of [...this.prefetchInflight.keys()]) {
+                    if (key.includes(needle)) this.prefetchInflight.delete(key);
+                }
+            }
+        }
+
+        prefetch(metadata) {
+            const url = this.cacheKeyFor(metadata);
+            if (!url || window.relOffline?.offline) return Promise.resolve(null);
+            const cached = this.openCache.get(url);
+            if (cached && metadata.revision && cached.revision === metadata.revision && (Date.now() - cached.cachedAt) < 20_000) {
+                return Promise.resolve(cached.fresh);
+            }
+            if (this.prefetchInflight.has(url)) return this.prefetchInflight.get(url);
+            const promise = this.request(url).then((fresh) => {
+                if (fresh && typeof fresh === 'object') this.storeOpenCache(url, fresh);
+                return fresh;
+            }).catch(() => null).finally(() => {
+                if (this.prefetchInflight.get(url) === promise) this.prefetchInflight.delete(url);
+            });
+            this.prefetchInflight.set(url, promise);
+            return promise;
+        }
+
+        async open(metadata, { forceFresh = false } = {}) {
             if (this.visible && !(await this.requestClose())) return false;
             const epoch = ++this.epoch;
             this.returnFocus = document.activeElement;
@@ -364,8 +413,23 @@
             this.setStatus('Abriendo libro Excel…');
             this.closeButton.focus();
             try {
-                const fresh = await this.request(metadata.metadata_url || `/api/pdf/workbooks/${metadata.id}/metadata/`);
-                if (epoch !== this.epoch || !this.visible) return false;
+                const url = this.cacheKeyFor(metadata);
+                let fresh = null;
+                if (!forceFresh && url) {
+                    const cached = this.openCache.get(url);
+                    if (cached && metadata.revision && cached.revision === metadata.revision && (Date.now() - cached.cachedAt) < 20_000) {
+                        fresh = cached.fresh;
+                    } else if (this.prefetchInflight.has(url)) {
+                        fresh = await this.prefetchInflight.get(url);
+                        if (epoch !== this.epoch || !this.visible) return false;
+                        if (fresh && metadata.revision && fresh.revision !== metadata.revision) fresh = null;
+                    }
+                }
+                if (!fresh) {
+                    fresh = await this.request(url);
+                    if (epoch !== this.epoch || !this.visible) return false;
+                    if (url && fresh && typeof fresh === 'object') this.storeOpenCache(url, fresh);
+                }
                 this.metadata = fresh;
                 this.offlineDraft.clear();
                 const draft = await window.relOffline?.draftsFor?.(fresh).catch(() => null);
@@ -1112,6 +1176,7 @@
                 const result = window.relOffline && this.context !== 'piece-import' && !this.pieceEdit
                     ? await window.relOffline.workbookRequest(this.metadata, payload, send) : await send();
                 if (epoch !== this.epoch || !this.visible) return false;
+                this.invalidateCache(this.metadata);
                 this.metadata = result;
                 this.applyPermissions();
                 this.pending.clear();
@@ -1177,6 +1242,7 @@
                     body: JSON.stringify({ revision: this.metadata.revision, edits, operations: [operation], sheet: this.sheet, context: this.context }),
                 });
                 if (epoch !== this.epoch || !this.visible) return;
+                this.invalidateCache(this.metadata);
                 this.metadata = result;
                 this.applyPermissions();
                 this.prepareLayout();
@@ -1199,6 +1265,7 @@
         }
 
         markStale() {
+            this.invalidateCache(this.metadata);
             this.staleRevision = true;
             this.setStatus('Otro usuario guardó cambios en este Excel. Sus cambios siguen aquí. Copie los valores que necesite y use Recargar para abrir la versión actual.', 'error');
             this.rowButton.disabled = true;
@@ -1226,8 +1293,9 @@
                 piece_edit:this.pieceEdit, piece_unpublished:this.pieceUnpublished,
                 piece_name:this.context === 'piece-import' ? this.pieceNameInput.value : this.pieceDraftName, piece_category_id:this.pieceCategoryId,
                 removeMarker: this.removeMarker, select_source_url: this.selectSourceUrl };
+            this.invalidateCache(metadata);
             this.close(true);
-            await this.open(metadata);
+            await this.open(metadata, { forceFresh: true });
         }
 
         async download(format = 'xlsx') {
