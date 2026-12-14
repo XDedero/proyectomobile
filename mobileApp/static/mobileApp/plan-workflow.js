@@ -303,6 +303,7 @@
         await window.buttonDetails.open(motor, {
             kind: 'dxf', name: motorName(motor), edit, defaultName: `Botón ${plan.motors.indexOf(motor) + 1}`,
             openExcel: motor.excel ? showPreview : null,
+            getOpenExcel: (button) => (button?.excel ? showPreview : null),
             assign: motor.can_edit && permissions().can_assign ? chooseExcel : null,
             onSaved(updated) {
                 if (appState.currentPlan !== plan) return;

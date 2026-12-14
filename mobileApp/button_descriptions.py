@@ -3,10 +3,12 @@ from io import BytesIO
 import re
 import unicodedata
 from uuid import uuid4
+from zipfile import BadZipFile
 
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 
 from .models import Motor, PdfMarker, WorkbookDocument
 from .workbook_service import formatted_value
@@ -60,10 +62,13 @@ class TemplateReader:
             return {}
         key = (identifier, name)
         if key not in self.values:
-            if identifier not in self.books:
-                self.books[identifier] = load_workbook(BytesIO(self.document(identifier).content), read_only=True, data_only=True)
-            book = self.books[identifier]
-            self.values[key] = template_values(book[name], book.epoch) if name in book.sheetnames else {}
+            try:
+                if identifier not in self.books:
+                    self.books[identifier] = load_workbook(BytesIO(self.document(identifier).content), read_only=True, data_only=True)
+                book = self.books[identifier]
+                self.values[key] = template_values(book[name], book.epoch) if name in book.sheetnames else {}
+            except (OSError, BadZipFile, InvalidFileException, KeyError, ValueError):
+                self.values[key] = {}
         return self.values[key]
 
 

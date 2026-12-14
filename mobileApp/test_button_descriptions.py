@@ -5,6 +5,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from django.contrib.auth import get_user_model
+from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -120,3 +121,33 @@ class ButtonDescriptionTests(TestCase):
         self.assertIn("jsonb_array_elements_text('[0]'::jsonb)", sql)
         self.assertIn("'#markers/'", sql)
         self.assertNotIn('Contenido de prueba en Drive', sql)
+
+    def test_details_returns_200_when_workbook_storage_fails_or_is_unreadable(self):
+        template = template_bytes()
+        button = self.button(enabled=True, upload=SimpleUploadedFile('Plantilla.xlsx', template))
+        marker = PdfMarker.objects.select_related('workbook', 'source_workbook').get(pk=button['id'])
+        target_doc = marker.source_workbook or marker.workbook
+        ref = target_doc.__dict__.get('content')
+
+        # Stored descriptions still load if the underlying storage raises OSError.
+        saved = self.post(button['details_url'], {
+            'name': 'Bomba resguardada', 'color': '', 'show_description': True,
+            'descriptions': [{'key': 'Nota', 'value': 'Visible sin Drive'}],
+        })
+        self.assertEqual(saved.status_code, 200, saved.content)
+        with patch.object(default_storage, 'open', side_effect=OSError('Drive unavailable')):
+            response = self.client.get(button['details_url'])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['descriptions'][0]['value'], 'Visible sin Drive')
+
+        # Uncached template reads degrade gracefully instead of failing with HTTP 500.
+        template_button = self.button(enabled=True)
+        with patch.object(default_storage, 'open', side_effect=FileNotFoundError(ref or 'missing.xlsx')):
+            missing_response = self.client.get(template_button['details_url'])
+        self.assertEqual(missing_response.status_code, 200, missing_response.content)
+        self.assertEqual(missing_response.json()['descriptions'], [])
+
+        with patch('mobileApp.file_content.read_content', return_value=b'not-a-valid-zip'):
+            corrupt_response = self.client.get(template_button['details_url'])
+        self.assertEqual(corrupt_response.status_code, 200, corrupt_response.content)
+        self.assertEqual(corrupt_response.json()['descriptions'], [])

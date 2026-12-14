@@ -345,14 +345,17 @@
         const saved=await downloadedFile(owner,url);
         const row=saved||await get('reads',owner+'|'+url.href);
         if(!row && account?.id===owner) {
-            const tempMatch=/^\/api\/buttons\/(pdf|dxf)\/(-\d+)\/details\/$/.exec(url.pathname);
+            const detailMatch=/^\/api\/buttons\/(pdf|dxf)\/(-?\d+)\/details\/$/.exec(url.pathname);
             const activePlan=window.projectWorkspace?.active?.plan;
-            if(tempMatch && activePlan?.kind===tempMatch[1]) {
-                const btn=(activePlan.markers||activePlan.motors||[]).find(item=>item.id===Number(tempMatch[2]));
+            if(detailMatch && activePlan?.kind===detailMatch[1]) {
+                const buttonId=Number(detailMatch[2]);
+                const btn=(activePlan.markers||activePlan.motors||[]).find(item=>item.id===buttonId);
                 if(btn) {
+                    const editableOffline=buttonId<0 || activePlan.auto_save===true;
                     return offlineResponse({
                         name:btn.label||btn.name||'', color:btn.button_color||'',
-                        can_edit:Boolean(btn.can_edit), show_description:Boolean(btn.show_description),
+                        can_edit:editableOffline && Boolean(btn.can_edit),
+                        show_description:Boolean(btn.show_description),
                         maintenance:btn.maintenance||null, maintenance_required:Boolean(btn.maintenance_required),
                         descriptions:btn.descriptions||[], latest_maintenance:null,
                         maintenance_defects:btn.maintenance_defects||[],
@@ -1056,10 +1059,18 @@
     }
     async function draftsFor(metadata) {
         const url=metadata.save_url||('/api/pdf/workbooks/'+metadata.id+'/save/');
-        const rows=(await pending()).filter(row=>row.url===url);
+        let rows;
+        try { rows=(await pending()).filter(row=>row.url===url); }
+        catch { return null; }
         const cells=new Map();
         for(const row of rows.sort((a,b)=>a.time-b.time||a.seq-b.seq)) {
-            const body=row.kind==='live' ? JSON.parse(await row.payload.text()) : row.body;
+            let body;
+            if(row.kind==='live') {
+                try { body=row.payload ? JSON.parse(await row.payload.text()) : null; }
+                catch { body=null; }
+            } else {
+                body=row.body;
+            }
             for(const edit of body?.edits||[]) cells.set(JSON.stringify([edit.sheet,edit.row,edit.col]),edit);
         }
         return cells.size ? {body:{edits:[...cells.values()]}} : null;

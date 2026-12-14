@@ -242,6 +242,7 @@
             kind: 'pdf', name: markerName(marker), edit,
             defaultName: `Botón ${plan.markers.findIndex(item => item.id === marker.id) + 1}`,
             openExcel: marker.workbook ? () => openWorkbook(marker.workbook) : null,
+            getOpenExcel: (button) => (button?.workbook ? () => openWorkbook(button.workbook) : null),
             assign: marker.can_edit && getPermissions().can_assign ? configureMarker : null,
             onSaved(updated) {
                 if (plan !== currentPlan) return;

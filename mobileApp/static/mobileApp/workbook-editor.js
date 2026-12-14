@@ -368,7 +368,7 @@
                 if (epoch !== this.epoch || !this.visible) return false;
                 this.metadata = fresh;
                 this.offlineDraft.clear();
-                const draft=await window.relOffline?.draftsFor(fresh);
+                const draft = await window.relOffline?.draftsFor?.(fresh).catch(() => null);
                 if(epoch!==this.epoch||!this.visible) return false;
                 for(const edit of draft?.body.edits||[]) this.offlineDraft.set(this.cellKey(edit.sheet,edit.row,edit.col),edit);
                 this.applyPermissions();

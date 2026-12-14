@@ -227,9 +227,99 @@ def check(url, directory):
         page.wait_for_function('projectWorkspace.active.viewer.moving === false')
         expect(page.locator('#fullscreenMoveMarkerQuick')).to_have_attribute('aria-pressed', 'false')
         page.locator('#btnExitPlanFullscreen').click()
+        page.wait_for_function('projectWorkspace.full === false')
+
+        # 7. Button details -> "Ver más detalles" (#buttonDetailsExcel) MUST open Excel reliably
+        #    even on rapid click during modal entrance animation, /details/ 500, draftsFor failure, and live updates.
+        page.locator('#pdfViewport').scroll_into_view_if_needed()
+        page.locator('#btnPdfAddMarker').click()
+        page.locator('#newButtonSector').select_option('none')
+        page.locator('#newButtonCategory').select_option(label='Motores')
+        page.locator('#newButtonDescriptionEnabled').check()
+        page.locator('#newButtonOrigin').select_option('upload')
+        page.locator('#newButtonFile').set_input_files(xlsx_path)
+        page.locator('#btnConfirmNewButton').click()
+        page.wait_for_function('projectWorkspace.active.viewer.placing')
+        page.locator('#pdfViewport').scroll_into_view_if_needed()
+        empty_box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
+        with page.expect_response('**/markers/') as created_details:
+            page.mouse.click(empty_box['x'] + empty_box['width'] * .15, empty_box['y'] + empty_box['height'] * .15)
+        assert created_details.value.ok
+        details_marker = created_details.value.json()['marker']
+        details_marker_id = details_marker['id']
+        details_sheet = details_marker['sheet_name']
+        expect(page.locator('#autoSaveUploadBar')).to_have_attribute('data-state', 'done', timeout=15000)
+        expect(page.locator('#autoSaveUploadBar')).to_be_hidden(timeout=6000)
+
+        details_pin = page.locator(f'#pdfViewport .pdf-plan-marker[data-pdf-marker-id="{details_marker_id}"]')
+        # (a) Rapid click right while #buttonDetailsModal opens
+        details_pin.click()
+        page.wait_for_function('!document.getElementById("buttonDetailsExcel").disabled', timeout=5000)
+        page.evaluate('document.getElementById("buttonDetailsExcel").click()')
+        page.wait_for_function('window.workbookEditor?.visible === true && !window.workbookEditor.busy', timeout=8000)
+        assert details_sheet in page.evaluate('window.workbookEditor.metadata?.sheets?.map(s => s.name) || []')
+        page.locator('#workbookEditorClose').click()
+        page.wait_for_function('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
+
+        # (b) Backend /details/ HTTP 500 still allows opening linked Excel
+        page.route('**/buttons/pdf/*/details/', lambda route: route.fulfill(
+            status=500, content_type='application/json', body='{"error": "Drive temporary error"}',
+        ))
+        details_pin.click()
+        page.locator('#buttonDetailsModal.show').wait_for(timeout=5000)
+        expect(page.locator('#buttonDetailsExcel')).to_be_enabled()
+        page.locator('#buttonDetailsExcel').click()
+        page.wait_for_function('window.workbookEditor?.visible === true && !window.workbookEditor.busy', timeout=8000)
+        page.unroute('**/buttons/pdf/*/details/')
+        page.locator('#workbookEditorClose').click()
+        page.wait_for_function('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
+
+        # (c) Failure in relOffline.draftsFor must not block opening Excel in PWA
+        page.evaluate("""() => {
+            window.__origDraftsFor = window.relOffline?.draftsFor;
+            if (window.relOffline) window.relOffline.draftsFor = () => Promise.reject(new Error('IndexedDB failed'));
+        }""")
+        details_pin.click()
+        page.locator('#buttonDetailsModal.show').wait_for(timeout=5000)
+        expect(page.locator('#buttonDetailsExcel')).to_be_enabled()
+        page.locator('#buttonDetailsExcel').click()
+        page.wait_for_function('window.workbookEditor?.visible === true && !window.workbookEditor.busy', timeout=8000)
+        page.evaluate("""() => {
+            if (window.relOffline && window.__origDraftsFor) window.relOffline.draftsFor = window.__origDraftsFor;
+            delete window.__origDraftsFor;
+        }""")
+        page.locator('#workbookEditorClose').click()
+        page.wait_for_function('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
+
+        # (d) Live update attaching workbook enables #buttonDetailsExcel dynamically
+        page.route('**/changes/**', lambda route: route.fulfill(status=204, body=''))
+        page.evaluate("""(markerId) => {
+            const m = projectWorkspace.active.plan.markers.find(item => item.id === markerId);
+            window.__savedMarkerWorkbook = m.workbook;
+            m.workbook = null;
+        }""", details_marker_id)
+        details_pin.click()
+        page.locator('#buttonDetailsModal.show').wait_for(timeout=5000)
+        page.wait_for_function('!bootstrap.Modal.getInstance(document.getElementById("buttonDetailsModal"))?._isTransitioning')
+        expect(page.locator('#buttonDetailsExcel')).to_be_disabled()
+        page.evaluate("""(markerId) => {
+            const plan = projectWorkspace.active.plan;
+            const wb = window.__savedMarkerWorkbook;
+            delete window.__savedMarkerWorkbook;
+            window.buttonDetails.refreshLive({
+                ...plan,
+                markers: plan.markers.map(item => item.id === markerId ? { ...item, workbook: wb } : item),
+            });
+        }""", details_marker_id)
+        page.wait_for_function('!document.getElementById("buttonDetailsExcel").disabled', timeout=5000)
+        page.locator('#buttonDetailsExcel').click()
+        page.wait_for_function('window.workbookEditor?.visible === true && !window.workbookEditor.busy', timeout=8000)
+        page.unroute('**/changes/**')
+        page.locator('#workbookEditorClose').click()
+        page.wait_for_function('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
 
         assert not errors, errors
-        print('PASS: signal meter (3,2,1,0), auto-save upload bar (sector save only), and double-tap move mode exit')
+        print('PASS: signal meter (3,2,1,0), auto-save upload bar (sector save only), double-tap move mode exit, and button details Excel viewer')
 
 
 if __name__ == '__main__':
