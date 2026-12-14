@@ -170,6 +170,33 @@ html, body {
     color: var(--company-ink, #0f172a);
 }
 
+.native-version-corner {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.native-version-corner--login {
+    align-self: flex-end;
+    margin: -6px 0 4px;
+}
+.native-version-corner--header {
+    margin-left: auto;
+    margin-right: 8px;
+}
+.native-version-tag {
+    font-size: 0.7rem;
+    font-weight: 600;
+    line-height: 1.25;
+    color: var(--text-muted, #58718a);
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid var(--company-border, #c9ddf3);
+    border-radius: 999px;
+    padding: 3px 8px;
+    white-space: nowrap;
+    user-select: none;
+}
+
 .btn-excel {
     background: linear-gradient(135deg, var(--company-hover, #174e83), var(--company-primary, #2878b7));
     color: white;
