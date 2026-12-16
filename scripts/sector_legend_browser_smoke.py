@@ -60,13 +60,21 @@ def check(url, directory):
                 expect(labels).to_have_count(0)
                 expect(frames).to_have_count(0)
 
-                # Minimize and maximize legend
+                # Minimize and maximize legend keeping "Sectores" visible in both states
+                title = legend.locator('.plan-sector-legend-title')
+                expect(title).to_be_visible()
+                expect(title).to_have_text('Sectores')
                 toggle.click()
                 expect(legend).to_have_class('plan-sector-legend is-collapsed')
                 expect(legend_list).to_be_hidden()
-                expect(toggle).to_have_text('Leyenda +')
+                expect(title).to_be_visible()
+                expect(title).to_have_text('Sectores')
+                expect(toggle).to_have_text('+')
                 toggle.click()
                 expect(legend_list).to_be_visible()
+                expect(title).to_be_visible()
+                expect(title).to_have_text('Sectores')
+                expect(toggle).to_have_text('−')
                 expect(toggle).to_have_attribute('aria-expanded', 'true')
 
                 # Click first legend label -> frame + gentle zoom + visible label ONLY on selected sector

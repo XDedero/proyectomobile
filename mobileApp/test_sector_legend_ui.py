@@ -282,14 +282,18 @@ vm.runInContext(fs.readFileSync({sectors_path!r}, 'utf8'), sandbox);
 const layer = viewport.querySelector('.plan-sectors-layer');
 const legend = frame.querySelector('.plan-sector-legend');
 const toggle = legend.querySelector('.plan-sector-legend-toggle');
+const title = legend.querySelector('.plan-sector-legend-title');
 const legendList = legend.querySelector('.plan-sector-legend-list');
 const items = legend.querySelectorAll('.sector-legend-item');
 
 assert.ok(layer, 'SVG layer should mount');
 assert.ok(legend && !legend.hidden, 'Legend should be visible');
+assert.equal(title.textContent, 'Sectores');
+assert.equal(title.hidden, false);
 assert.equal(legend.querySelectorAll('li').length, 2, 'Preserve li rows for legend compatibility');
 assert.equal(layer.querySelectorAll('.sector-label').length, 0, 'Sector labels must be hidden by default');
 assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+assert.equal(toggle.textContent, '−');
 assert.equal(legendList.hidden, false);
 
 // Repeated render and pure zoom event must not rebuild SVG or legend DOM
@@ -304,10 +308,15 @@ assert.equal(legendList.replaceCalls, legendCallsBefore, 'Unchanged re-render/zo
 toggle.click();
 assert.equal(legend.classList.contains('is-collapsed'), true);
 assert.equal(legendList.hidden, true);
+assert.equal(title.hidden, false);
+assert.equal(title.textContent, 'Sectores');
 assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-assert.equal(toggle.textContent, 'Leyenda +');
+assert.equal(toggle.textContent, '+');
 assert.equal(layer.replaceCalls, svgCallsBefore);
 toggle.click();
+assert.equal(title.hidden, false);
+assert.equal(title.textContent, 'Sectores');
+assert.equal(toggle.textContent, '−');
 assert.equal(legend.classList.contains('is-collapsed'), false);
 assert.equal(legendList.hidden, false);
 assert.equal(toggle.getAttribute('aria-expanded'), 'true');

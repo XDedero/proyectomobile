@@ -79,11 +79,10 @@
     function syncLegendCollapsed() {
         legend.classList.toggle('is-collapsed',legendCollapsed);
         legendList.hidden=legendCollapsed;
-        legendTitle.hidden=legendCollapsed;
         legendToggle.setAttribute('aria-expanded',String(!legendCollapsed));
-        legendToggle.setAttribute('aria-label',legendCollapsed?'Maximizar leyenda de sectores':'Minimizar leyenda de sectores');
-        legendToggle.title=legendCollapsed?'Mostrar leyenda':'Minimizar leyenda';
-        legendToggle.textContent=legendCollapsed?'Leyenda +':'−';
+        legendToggle.setAttribute('aria-label',legendCollapsed?'Maximizar sectores':'Minimizar sectores');
+        legendToggle.title=legendCollapsed?'Mostrar sectores':'Minimizar sectores';
+        legendToggle.textContent=legendCollapsed?'+':'−';
     }
     syncLegendCollapsed();
     legendToggle.addEventListener('click',()=>{
