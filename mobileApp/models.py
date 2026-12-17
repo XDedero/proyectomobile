@@ -285,7 +285,7 @@ class ButtonSource(models.Model):
 
 
 class PdfPlan(models.Model):
-    auto_save = models.BooleanField(default=False)
+    auto_save = models.BooleanField(default=True)
     draft_dirty = models.BooleanField(default=False)
     draft_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='drafts')
     draft_user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.CASCADE, related_name='+')

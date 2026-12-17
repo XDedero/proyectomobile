@@ -547,6 +547,7 @@
             if (currentRevision !== revision || !loaded) return;
             updateMarkers();
             activateProject();
+            if (!plan._fromOfflineCache) window.projectWorkspace?.keepOnDevice?.(plan, nextPlan._localSourceFile);
             status(plan.workbook_error || 'Plano listo. Puede recorrer sus páginas y añadir botones.');
             clearError();
             return true;
@@ -598,11 +599,10 @@
                 imported = await upload('/api/pdf/plans/import/', file);
                 imported._localSourceFile = file;
             } catch (error) {
-                if (!appState.user?.permissions?.can_save_pdf_plan || !window.relOffline?.projectUnavailable(error)) throw error;
-                const draft = await window.relOffline.createProjectDraft(file, 'pdf');
-                status('Borrador guardado en este dispositivo.');
-                await window.offlineProjectEditor.open(draft);
-                return;
+                if (!navigator.onLine) {
+                    throw new Error('Sin conexión con la nube. Necesitas conexión para importar y guardar un plano en la nube.');
+                }
+                throw error;
             }
             await openPlan(imported, currentRevision);
         }

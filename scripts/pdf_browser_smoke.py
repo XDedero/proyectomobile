@@ -117,12 +117,9 @@ def run_checks(url, directory):
         owner.locator('#workbookEditorSave').click()
         expect(owner.locator('#workbookEditorStatus')).to_contain_text('Cambios de Excel guardados')
         owner.locator('#workbookEditorClose').click()
-        with owner.expect_response(lambda response: response.url.endswith(draft['save_project_url']) and
-                                   response.request.method == 'POST') as saved:
-            owner.locator('#btnPdfSavePlan').click()
-        assert saved.value.ok, saved.value.text()
-        plan = saved.value.json()['published_plan']
-        print('PASS: PDF validation, current Add button form, page-specific pins, Excel editing and publication', flush=True)
+        owner.wait_for_function('Boolean(projectWorkspace.active?.plan?.saved_at)')
+        plan = owner.evaluate('projectWorkspace.active.plan')
+        print('PASS: PDF validation, current Add button form, page-specific pins, Excel editing and auto-save', flush=True)
 
         reader = browser.new_page(**options)
         reader.on('pageerror', lambda error: errors.append(str(error)))

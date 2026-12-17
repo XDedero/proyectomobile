@@ -105,7 +105,6 @@ def check_browser(url, directory):
                 page.locator('#workbookEditorDownload').click()
             assert xlsx_download.value.suggested_filename.endswith('.xlsx')
             page.locator('#workbookEditorClose').click()
-            page.locator('#fullscreenSavePlan').click()
             page.wait_for_function('!projectWorkspace.active.plan._projectDirty')
             with page.expect_download() as pdf_export:
                 menu(page, 'export')

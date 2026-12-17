@@ -419,17 +419,17 @@ class XlsAndButtonImportTests(TestCase):
         m3 = PdfMarker.objects.get(pk=r3.json()['marker']['id'])
         self.assertIsNotNone(m3.source_workbook_id)
 
-        # Manual mode: materializing 2 dirty buttons invokes store() only once (batched)
-        manual = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        # Direct DB source staging (multiple dirty buttons): materializing 2 dirty buttons invokes store() only once (batched).
+        from .models import WorkbookDocument
+        batched_plan = PdfPlan.objects.get(pk=plan_fixture(self.client, 'pdf', pdf_upload()).json()['id'])
         for idx, pos in enumerate((0.2, 0.4), start=1):
-            res = self.client.post(manual['markers_url'], {
-                'placement': json.dumps({'page': 1, 'x': pos, 'y': pos, 'origin': 'upload', 'category_id': cat_id, 'button_color': '#2563eb'}),
-                'file': SimpleUploadedFile(f'batch{idx}.xlsx', single_bytes),
-            })
-            self.assertEqual(res.status_code, 201)
-        manual_plan = PdfPlan.objects.get(pk=manual['id'])
+            src_doc = WorkbookDocument.objects.create(name=f'batch{idx}.xlsx', content=single_bytes, updated_by=self.owner)
+            PdfMarker.objects.create(
+                plan=batched_plan, page=1, x=pos, y=pos, category_id=cat_id,
+                button_color='#2563eb', source_workbook=src_doc, source_sheet='FichaMotor',
+            )
         with patch.object(plan_workbook, 'store', wraps=plan_workbook.store) as store_spy:
-            self.assertTrue(plan_workbook.materialize_button_sources(manual_plan, self.owner))
+            self.assertTrue(plan_workbook.materialize_button_sources(batched_plan, self.owner))
             self.assertEqual(store_spy.call_count, 1)
 
     def test_drive_oauth_token_cache_and_publish_target_excel_id_and_sheet_hash_cache(self):

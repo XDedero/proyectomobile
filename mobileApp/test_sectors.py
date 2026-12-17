@@ -233,7 +233,7 @@ class SectorTests(TestCase):
         self.assertEqual(self.post(move_url, dict(inside, sector_id=child['id'])).json()['marker']['sector_id'],
                          child['id'])
         self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-        confirmed = PdfPlan.objects.get(pk=workspace.draft_of_id)
+        confirmed = PdfPlan.objects.get(pk=original['id'])
         self.assertTrue(PdfMarker.objects.filter(plan=confirmed, sector_id=child['id']).exists())
         content = export_project('pdf', confirmed)
         with ZipFile(BytesIO(content)) as archive:

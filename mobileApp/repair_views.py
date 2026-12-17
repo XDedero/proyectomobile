@@ -124,10 +124,11 @@ def submit_repair(request, repair_id):
     return redirect('notifications')
 
 
-def detach_defect(task, *, resolved):
+def detach_defect(task, *, resolved, user=None):
     # A working copy or another local version of the drawing may still be open.
     buttons = PdfMarker.objects.select_for_update().filter(maintenance_key=task.maintenance_key).order_by('pk')
-    for button in buttons.only('maintenance_defects'):
+    touched_plan_ids = set()
+    for button in buttons.only('maintenance_defects', 'plan_id'):
         rows = []
         for row in button.maintenance_defects:
             if row.get('repair_id') != str(task.pk):
@@ -137,6 +138,12 @@ def detach_defect(task, *, resolved):
         if rows != button.maintenance_defects:
             button.maintenance_defects = rows
             button.save(update_fields=['maintenance_defects'])
+            touched_plan_ids.add(button.plan_id)
+    if touched_plan_ids:
+        from . import live_plans
+
+        for plan in PdfPlan.objects.filter(pk__in=touched_plan_ids, draft_of__isnull=True):
+            live_plans.changed(plan, user)
     if resolved:
         ResolvedDefect.objects.get_or_create(pk=task.pk)
 
@@ -181,10 +188,14 @@ def review_repair(request, repair_id):
                                                    task.maintenance_description, task.assignee_id, task.assignee_name,
                                                    task.button_name, affected, used_parts=confirmed_parts)
                         touch_inboxes(affected)
+                        if not button.plan.draft_of_id:
+                            from . import live_plans
+
+                            live_plans.changed(button.plan, request.user)
                 task.maintenance_result = 'accepted' if maintained else 'rejected'
             task.status = DefectRepair.Status.DONE if fixed else DefectRepair.Status.OPEN
             if fixed:
-                detach_defect(task, resolved=True)
+                detach_defect(task, resolved=True, user=request.user)
             task.save()
             release_evidence(task)
             task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).delete()
@@ -207,7 +218,7 @@ def decline_repair(request, repair_id):
     published_button(key, lock=True)
     task = get_object_or_404(tasks.select_for_update())
     restore_maintenance_parts(repair=task, actor=request.user, note=f'Arreglo declinado: {task.piece}')
-    detach_defect(task, resolved=False)
+    detach_defect(task, resolved=False, user=request.user)
     release_evidence(task)
     if task.assigned_by_id:
         MaintenanceNotification.objects.create(kind=MaintenanceNotification.Kind.GENERAL, recipient_id=task.assigned_by_id,

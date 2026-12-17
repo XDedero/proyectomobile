@@ -103,8 +103,6 @@ def check_browser(url, directory):
             sectors = response.value.json()['sectors']
             brush = next(row for row in sectors if row['shape'] == 'brush')
             assert len(brush['strokes']) == 1 and len(brush['strokes'][0]) > 1
-            page.locator('#fullscreenSavePlan').click()
-            page.wait_for_function('!projectWorkspace.active.plan._projectDirty')
             page.locator('#btnExitPlanFullscreen').click()
             print('PASS: free painting, disconnected strokes, undo and brush persistence', flush=True)
 

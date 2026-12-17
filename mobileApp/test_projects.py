@@ -70,7 +70,9 @@ class ProjectTests(TestCase):
 
     def test_plans_are_explicitly_saved_in_one_library_without_duplicates(self):
         pdf = self.plan('pdf')
-        self.assertEqual(self.client.get(reverse('saved_projects')).json()['plans'], [])
+        initial = self.client.get(reverse('saved_projects')).json()['plans']
+        self.assertEqual(len(initial), 1)
+        self.assertTrue(initial[0]['auto_save'])
         self.assertEqual(self.post(pdf['save_project_url']).status_code, 200)
         self.assertEqual(self.post(pdf['save_project_url']).status_code, 200)
         saved = self.client.get(reverse('saved_projects')).json()['plans']
@@ -764,7 +766,7 @@ class ProjectTests(TestCase):
             'file': SimpleUploadedFile('Nuevo.csv', b'Equipo,ID\r\nTablero,001\r\n'),
         })
         self.assertEqual(replacement.status_code, 200)
-        self.assertEqual(shared_sheets(), ['Controladores'])
+        self.assertEqual(shared_sheets(), ['Controladores', 'Nuevo'])
         self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
         self.assertEqual(shared_sheets(), ['Controladores'])
         self.assertEqual(replacement.json()['marker']['category_name'], 'Controladores')

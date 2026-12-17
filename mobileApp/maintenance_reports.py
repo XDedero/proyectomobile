@@ -209,6 +209,10 @@ def review_report(report, reviewer, *, accept):
         performed_on = timezone.localdate(report.created_at)
         confirm_button_maintenance(button, performed_on, report.title, report.description, report.submitted_by_id,
                                    report.responsible_name, report.button_name, affected, used_parts=confirmed_parts)
+        if button and not button.plan.draft_of_id:
+            from . import live_plans
+
+            live_plans.changed(button.plan, reviewer)
     elif button.next_maintenance and report.submitted_by in responsible:
         active_notices(button).filter(recipient=report.submitted_by).delete()
         MaintenanceNotification.objects.create(

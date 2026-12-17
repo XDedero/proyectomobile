@@ -28,7 +28,7 @@ def check(url, directory):
                 expect(page.locator('#loginForm')).to_be_visible()
                 login(page, 'admin', open_import=False)
                 open_test_plan(page, directory, 'pdf', fixture_index=int(mobile))
-                page.wait_for_function('projectWorkspace.active?.plan.is_draft && !projectWorkspace.active.isBusy()')
+                page.wait_for_function('projectWorkspace.active?.plan.auto_save === true && !projectWorkspace.active.plan.is_draft && !projectWorkspace.active.isBusy()')
 
                 page.evaluate('''async () => {
                     const p = projectWorkspace.active.plan;

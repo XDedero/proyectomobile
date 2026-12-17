@@ -80,42 +80,22 @@ def check(url, directory):
         page.wait_for_function('window.appSignalMeter.level === 3')
         expect(meter).to_have_attribute('data-level', '3')
 
-        # 2. Import PDF -> manual mode (auto_save=False) must NOT show #autoSaveUploadBar,
-        #    but MUST show loading state on the pending button/add trigger while saving
+        # 2. Import PDF -> mandatory auto_save=True immediately without toggle or manual Save button.
+        expect(page.locator('#pwaSync')).to_have_count(0)
+        expect(page.locator('#planUpdateDialog')).to_have_count(0)
+        expect(page.locator('#pdfAutoSaveWrap')).to_have_count(0)
+        expect(page.locator('#btnPdfSavePlan')).to_have_count(0)
         page.locator('#btnGoToPdfSection').click()
         with page.expect_response('**/api/pdf/plans/import/') as imported:
             page.locator('#pdfFileInput').set_input_files(pdf)
         assert imported.value.ok
-        page.wait_for_function("projectWorkspace.active?.kind === 'pdf' && !projectWorkspace.active.isBusy()")
+        page.wait_for_function("projectWorkspace.active?.kind === 'pdf' && projectWorkspace.active.plan.auto_save === true && !projectWorkspace.active.plan.is_draft && !projectWorkspace.active.isBusy()")
 
         page.locator('#btnPdfFullscreen').click()
         expect(page.locator('[data-signal-meter].is-fullscreen')).to_be_visible()
         page.locator('#btnExitPlanFullscreen').click()
 
-        page.locator('#btnPdfAddMarker').click()
-        page.locator('#newButtonCategory').select_option(label='Motores')
-        page.locator('#newButtonOrigin').select_option('upload')
-        page.locator('#newButtonFile').set_input_files(xlsx_path)
-        page.locator('#btnConfirmNewButton').click()
-        page.wait_for_function('projectWorkspace.active.viewer.placing')
-        page.locator('#pdfViewport').scroll_into_view_if_needed()
-        box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
-
-        def slow_marker_create(route):
-            time.sleep(0.35)
-            route.continue_()
-
-        page.route('**/markers/', slow_marker_create)
-        page.mouse.click(box['x'] + box['width'] * .3, box['y'] + box['height'] * .3)
-        expect(page.locator('#pdfViewport .plan-pin-pending')).to_be_visible()
-        expect(page.locator('#btnPdfAddMarker')).to_have_attribute('aria-busy', 'true')
-        expect(page.locator('#autoSaveUploadBar')).to_be_hidden()
-        page.wait_for_function("() => !document.querySelector('#pdfViewport .plan-pin-pending') && !document.querySelector('#btnPdfAddMarker').hasAttribute('aria-busy')")
-        page.unroute('**/markers/')
-        expect(page.locator('#autoSaveUploadBar')).to_be_hidden()
-
-        # 3. Enable auto_save -> adding button with Excel and saving sector MUST show #autoSaveUploadBar BELOW the button with timer and auto-hide
-        page.locator('#pdfAutoSaveToggle').check()
+        # 3. Adding button with Excel and saving sector MUST show #autoSaveUploadBar BELOW the button with timer and auto-hide
         page.wait_for_function('projectWorkspace.active.plan.auto_save === true && !projectWorkspace.active.plan.is_draft')
 
         def assert_bar_below_marker(marker_id):
@@ -142,6 +122,7 @@ def check(url, directory):
         page.locator('#btnConfirmNewButton').click()
         page.wait_for_function('projectWorkspace.active.viewer.placing')
         page.locator('#pdfViewport').scroll_into_view_if_needed()
+        box = page.locator('#pdfViewport .pdf-plan-page').bounding_box()
         with page.expect_response('**/markers/') as created_live:
             page.mouse.click(box['x'] + box['width'] * .55, box['y'] + box['height'] * .35)
         assert created_live.value.ok
@@ -344,6 +325,25 @@ def check(url, directory):
         page.unroute('**/changes/**')
         page.locator('#workbookEditorClose').click()
         page.wait_for_function('!window.workbookEditor?.visible && !document.getElementById("buttonDetailsModal")?.classList.contains("show")')
+
+        # 8. Slow connection + stale local version automatically loads cloud plan & shows slow-signal banner
+        def slow_version_route(route):
+            time.sleep(0.25)
+            route.continue_()
+
+        page.route('**/version/**', slow_version_route)
+        page.evaluate('() => window.appSignalMeter.applyLevel(1, 1200)')
+        slow_sync_promise = page.evaluate("""async () => {
+            const copy = {...projectWorkspace.active.plan, project_version: '1999-01-01T00:00:00Z', live_revision: 'stale-rev'};
+            window.__slowBeforeOpenPromise = planVersions.beforeOpen(copy);
+            return true;
+        }""")
+        assert slow_sync_promise
+        expect(page.locator('#cloudSlowSyncBanner')).to_be_visible(timeout=5000)
+        expect(page.locator('#cloudSlowSyncBanner')).to_contain_text('Señal lenta')
+        resolved_plan = page.evaluate('() => window.__slowBeforeOpenPromise')
+        assert resolved_plan['auto_save'] is True and resolved_plan['project_version'] != '1999-01-01T00:00:00Z', resolved_plan
+        page.unroute('**/version/**')
 
         assert not errors, errors
         print('PASS: signal meter (3,2,1,0), auto-save upload bar (sector save only), double-tap move mode exit, and button details Excel viewer')

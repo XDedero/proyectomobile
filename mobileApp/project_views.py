@@ -309,14 +309,36 @@ def open_cloud_project(request, pdf_id):
             if requested_key:
                 cached = next((p for p in PdfPlan.objects.filter(cloud_key=requested_key, draft_of__isnull=True)
                                if can_access_plan(request.user, p)), None)
-        if cached and cached.auto_save:
-            from .cloud_projects import sync_mobile_workbook
-            sync_mobile_workbook(cached, request.user)
-            plan, warning = cached, ''
-        elif cached:
-            plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
+        if cached:
+            from django.db.models import F
+            from .cloud_projects import cloud_project_reference, drive_pair_matches, sync_mobile_workbook
+            from .models import LivePlanState
+            pending_upload = (
+                SavedProject.objects.filter(pdf_plan=cached, cloud_status__in=('pending', 'uploaded', 'partial')).exists()
+                or LivePlanState.objects.filter(pdf_plan=cached, revision__gt=F('archived_revision')).exists()
+            )
+            if pending_upload:
+                plan, warning = cached, ''
+            elif cached.cloud_origin == pdf_id and not cached.cloud_snapshot and (
+                (cached.cloud_base_state or {}).get('drive_checksums')
+                or (cached.cloud_base_state or {}).get('drive_pair')
+                or cached.cloud_workbook_version
+            ):
+                remote = cloud_project_reference(pdf_id)
+                if remote and remote.get('excelId') and drive_pair_matches(cached, remote):
+                    sync_mobile_workbook(cached, request.user)
+                    plan, warning = cached, ''
+                else:
+                    plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
+            else:
+                plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
         else:
             plan, warning = restore(pdf_id, request.user, merge_duplicates=True)
+        if not plan.auto_save:
+            plan.auto_save = True
+            plan.save(update_fields=['auto_save'])
+        from .models import LivePlanState
+        LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
         if not can_access_plan(request.user, plan):
             return error_response('Su rol no permite abrir este plano.', 403)
         response = JsonResponse({'plan': pdf_data(plan), 'warning': warning})
@@ -589,6 +611,11 @@ def sync_new_project(request):
                 plan = create_offline_pdf(upload, request.user, request.POST.get('draft', '{}'), request.FILES)
             else:
                 kind, plan = import_project(upload, request.user)
+            if not plan.auto_save:
+                plan.auto_save = True
+                plan.save(update_fields=['auto_save'])
+            from .models import LivePlanState
+            LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
             persist_project(kind, plan, request.user)
             if kind == 'pdf':
                 from .maintenance_reports import refresh_button_inboxes
@@ -649,11 +676,18 @@ def download_saved_project(request, saved_id):
 @require_POST
 @api_permissions()
 def upload_project(request):
+    from .models import LivePlanState
     upload = request.FILES.get('file')
     if upload is None:
         return error_response('Seleccione un archivo de proyecto .planproj.')
     try:
-        kind, plan = import_project(upload, request.user)
+        with transaction.atomic():
+            kind, plan = import_project(upload, request.user)
+            if not plan.auto_save:
+                plan.auto_save = True
+                plan.save(update_fields=['auto_save'])
+            LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
+            persist_project(kind, plan, request.user, live=True)
     except ValidationError as exc:
         return error_response(exc)
     return JsonResponse({'kind': kind, 'plan': pdf_data(plan)}, status=201)
@@ -794,7 +828,10 @@ def workbook_csv(request, workbook_id):
 @require_GET
 @api_permissions()
 def project_version(request, kind, plan_id):
+    from django.db.models import F
     from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches
+    from .live_plans import revision_token
+    from .models import LivePlanState
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
         plan = plan.draft_of
@@ -802,12 +839,14 @@ def project_version(request, kind, plan_id):
     current = saved['saved_at'].isoformat() if saved and saved['saved_at'] else ''
     known = request.GET.get('version', current)
     stale = bool(known and current and known != current)
+    pending_upload = (
+        bool(saved and saved['cloud_status'] in ('pending', 'uploaded', 'partial'))
+        or LivePlanState.objects.filter(pdf_plan=plan, revision__gt=F('archived_revision')).exists()
+    )
     result = {'stale': stale, 'remote': False, 'latest_version': current,
+              'live_revision': revision_token(request.user, plan),
               'auto_save': bool(plan.auto_save),
               'refresh_url': reverse('refresh_project', args=[kind, plan.pk]), 'verified': True}
-    if plan.auto_save and hasattr(plan, 'live_state'):
-        return JsonResponse(result)
-    pending_upload = bool(saved and saved['cloud_status'] in ('pending', 'uploaded'))
     if plan.cloud_origin and plan.cloud_workbook_version and not pending_upload:
         try:
             remote = cloud_project_reference(plan.cloud_origin)
@@ -825,20 +864,30 @@ def project_version(request, kind, plan_id):
 @api_permissions()
 def refresh_project(request, kind, plan_id):
     from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches, open_cloud_project as restore
+    from .models import LivePlanState
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
         plan = plan.draft_of
     try:
         warning = ''
+        restored = False
         if plan.cloud_origin:
             saved = SavedProject.objects.filter(pdf_plan_id=plan.pk).values('cloud_status').first()
-            if saved and saved['cloud_status'] in ('pending', 'uploaded'):
+            if saved and saved['cloud_status'] in ('pending', 'uploaded', 'partial'):
                 return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             if plan.cloud_workbook_version:
                 remote = cloud_project_reference(plan.cloud_origin)
                 if remote and remote.get('excelId') and drive_pair_matches(plan, remote):
                     return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             plan, warning = restore(plan.cloud_origin, request.user, replace_plan=plan)
+            restored = True
+        if not plan.auto_save:
+            plan.auto_save = True
+            plan.save(update_fields=['auto_save'])
+        state, _ = LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
+        if restored:
+            next_rev = state.revision + 1
+            LivePlanState.objects.filter(pk=state.pk).update(revision=next_rev, archived_revision=next_rev, editor=request.user)
         return JsonResponse({'plan': pdf_data(plan), 'warning': warning})
     except CloudUnavailable as exc:
         return error_response(exc, 503)

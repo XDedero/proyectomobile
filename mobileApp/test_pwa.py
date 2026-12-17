@@ -174,3 +174,108 @@ class PwaResourcesTests(TestCase):
             self.assertIn('Otro usuario', response.json()['error'])
             self.assertEqual(plan.markers.count(), 0)
             self.assertEqual(draft.markers.count(), 1)
+
+    def test_button_details_uses_self_row_lock_for_postgresql_and_saves_maintenance_and_defects(self):
+        import json
+        from datetime import date
+        from pathlib import Path
+        import tempfile
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from django.urls import reverse
+        from pypdf import PdfWriter
+        from .models import ButtonCategory, PdfMarker, PdfPlan
+
+        source_text = (Path(__file__).resolve().parent / 'button_views.py').read_text(encoding='utf-8')
+        self.assertIn("PdfMarker.objects.select_for_update(of=('self',)).select_related('plan', 'category')", source_text)
+
+        with tempfile.TemporaryDirectory(prefix='pwa-details-') as directory, override_settings(MEDIA_ROOT=directory):
+            user = get_user_model().objects.create_superuser('pg_lock_admin', password='clave')
+            self.client.force_login(user)
+            pdf_stream = BytesIO()
+            writer = PdfWriter()
+            writer.add_blank_page(width=600, height=400)
+            writer.write(pdf_stream)
+            plan = PdfPlan.objects.create(
+                name='plano.pdf', size=len(pdf_stream.getvalue()), pages=[{'width': 600, 'height': 400}],
+                source=SimpleUploadedFile('plano.pdf', pdf_stream.getvalue(), content_type='application/pdf'),
+                imported_by=user, auto_save=True,
+            )
+            cat = ButtonCategory.objects.create(name='Bombas PG', maintenance_required=False)
+            marker = PdfMarker.objects.create(plan=plan, page=1, x=0.3, y=0.4, category=cat)
+            today = date.today().isoformat()
+            response = self.client.post(
+                reverse('button_details', args=['pdf', marker.pk]),
+                json.dumps({
+                    'name': 'Bomba PG 01',
+                    'maintenance': {'last_date': today, 'interval': 30, 'unit': 'days'},
+                    'maintenance_defects': [{'key': 'Sello', 'value': 'Goteo', 'urgency': 5.0, 'recipient': ''}],
+                }),
+                content_type='application/json',
+            )
+            self.assertEqual(response.status_code, 200, response.content[:300])
+            marker.refresh_from_db()
+            self.assertEqual(marker.label, 'Bomba PG 01')
+            self.assertEqual(marker.maintenance_interval, 30)
+            self.assertEqual(len(marker.maintenance_defects), 1)
+
+    def test_cloud_version_and_open_always_check_cloud_updates_with_mandatory_auto_save(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from django.urls import reverse
+        from pypdf import PdfWriter
+        from .models import LivePlanState, PdfPlan, SavedProject
+
+        with tempfile.TemporaryDirectory(prefix='pwa-cloud-check-') as directory, override_settings(MEDIA_ROOT=directory):
+            user = get_user_model().objects.create_superuser('cloud_sync_admin', password='clave')
+            self.client.force_login(user)
+            pdf_stream = BytesIO()
+            writer = PdfWriter()
+            writer.add_blank_page(width=600, height=400)
+            writer.write(pdf_stream)
+            plan = PdfPlan.objects.create(
+                name='nube.pdf', size=len(pdf_stream.getvalue()), pages=[{'width': 600, 'height': 400}],
+                source=SimpleUploadedFile('nube.pdf', pdf_stream.getvalue(), content_type='application/pdf'),
+                imported_by=user, cloud_origin='drive-pdf-1',
+                cloud_workbook_version='drive-xls-1:2026-12-10T10:00:00Z',
+                cloud_base_state={'drive_pair': ['k1', 'drive-pdf-1', '1', 'drive-xls-1', '2']},
+                auto_save=True,
+            )
+            LivePlanState.objects.create(pdf_plan=plan, revision=1, archived_revision=1)
+            SavedProject.objects.create(pdf_plan=plan, name='nube.pdf', content='', cloud_status='synced')
+            remote_changed = {
+                'id': 'drive-pdf-1', 'name': 'nube.pdf', 'date': '2026-12-10T11:00:00Z',
+                'excelId': 'drive-xls-1', 'excelName': 'nube.xlsx', 'projectKey': 'k1',
+                'pdfRevision': '1', 'excelRevision': '3',
+            }
+            with patch('mobileApp.cloud_projects.cloud_project_reference', return_value=remote_changed):
+                ver = self.client.get(reverse('project_version', args=['pdf', plan.pk])).json()
+                self.assertTrue(ver['remote'])
+                self.assertTrue(ver['stale'])
+                self.assertTrue(ver['auto_save'])
+                self.assertIn('live_revision', ver)
+
+            with patch('mobileApp.cloud_projects.open_cloud_project', return_value=(plan, '')) as mock_restore:
+                opened = self.client.post(reverse('open_cloud_project', args=['drive-pdf-1']))
+                self.assertEqual(opened.status_code, 200)
+                mock_restore.assert_called_once()
+
+    def test_frontend_removed_pending_sync_button_and_stale_modal_and_has_slow_banner(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parent
+        index_html = (root / 'templates' / 'mobileApp' / 'index.html').read_text(encoding='utf-8')
+        pwa_js = (root / 'static' / 'mobileApp' / 'pwa.js').read_text(encoding='utf-8')
+        plan_versions_js = (root / 'static' / 'mobileApp' / 'plan-versions.js').read_text(encoding='utf-8')
+        workflow_js = (root / 'static' / 'mobileApp' / 'project-workflow.js').read_text(encoding='utf-8')
+        for forbidden in ('pwaSync', 'Sincronizar pendientes', 'btnPdfSavePlan', 'pdfAutoSaveWrap'):
+            self.assertNotIn(forbidden, index_html)
+            self.assertNotIn(forbidden, pwa_js)
+        for forbidden in ('planUpdateDialog', 'Este plano está desactualizado', 'btnUpdateStalePlan'):
+            self.assertNotIn(forbidden, plan_versions_js)
+        for forbidden in ('fullscreenAutoSave', 'fullscreenSavePlan', 'fullscreenSaveMenu'):
+            self.assertNotIn(forbidden, workflow_js)
+        self.assertIn('Señal lenta: cargando plano de la nube', plan_versions_js)
+        self.assertIn('Señal lenta: cargando plano de la nube', workflow_js)

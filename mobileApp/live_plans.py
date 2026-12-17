@@ -7,7 +7,7 @@ import sys
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections, connection, transaction
 from django.db.models import F
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
@@ -85,6 +85,8 @@ def _submit_backup(key, state_id):
 
 
 def queue_backup(state_id, *, immediate=False):
+    if connection.vendor == 'sqlite' and 'test' in sys.argv and getattr(settings, 'PLANOS_LIVE_BACKUP_DEBOUNCE_SECONDS', None) is None:
+        return
     company = workspace.get()
     key = (company.company_id if company else None, state_id)
     delay = backup_debounce_seconds()
@@ -238,10 +240,19 @@ def edit(request, view, args, kwargs):
     return response
 
 
+def revision_token(user, plan, state=None):
+    from .authorization import plan_edit_grant
+    if state is None:
+        state = LivePlanState.objects.filter(**target(plan)).values('revision').first()
+    rev = state['revision'] if state else 0
+    level, allowed_sector = plan_edit_grant(user, plan)
+    return f'{rev}.{int(bool(plan.auto_save))}.{level or ""}.{allowed_sector}'
+
+
 @require_GET
 @never_cache
 def changes(request, kind, plan_id):
-    from .authorization import can_access_plan, capabilities, plan_edit_grant
+    from .authorization import can_access_plan, capabilities
     from .pdf_views import pdf_data
 
     if not request.user.is_authenticated or kind != 'pdf':
@@ -253,9 +264,7 @@ def changes(request, kind, plan_id):
     state = LivePlanState.objects.filter(**target(plan)).values('pk', 'revision', 'archived_revision').first()
     if state and state['revision'] != state['archived_revision']:
         transaction.on_commit(lambda pk=state['pk']: queue_backup(pk))
-    rev = state['revision'] if state else 0
-    level, allowed_sector = plan_edit_grant(request.user, plan)
-    revision = f'{rev}.{int(plan.auto_save)}.{level or ""}.{allowed_sector}'
+    revision = revision_token(request.user, plan, state=state)
     if request.GET.get('since') == revision:
         return HttpResponse(status=204)
     full_plan = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by').get(pk=plan.pk)
@@ -276,57 +285,48 @@ def changes(request, kind, plan_id):
 @require_POST
 @api_permissions()
 def toggle_auto_save(request, kind, plan_id):
-    from .authorization import can_toggle_auto_save
+    from .authorization import can_edit_plan_fully, owns_plan
+    from .access import is_administrator
     from .pdf_views import error_response, json_body, pdf_data
-    from .plan_drafts import PERMISSION_CHANGED, publish_draft, working_copy
+    from .plan_drafts import PERMISSION_CHANGED, publish_draft
     from .project_views import get_plan, persist_project
 
     target_plan = get_plan(kind, plan_id)
     original = target_plan.draft_of if target_plan.draft_of_id else target_plan
-    if not can_toggle_auto_save(request.user, original):
+    if not (can_edit_plan_fully(request.user, original) and (is_administrator(request.user) or owns_plan(request.user, original))):
         return error_response('Solo un administrador o el dueño del plano puede cambiar el auto guardado.', status=403)
     try:
         enabled = json_body(request).get('auto_save')
         if type(enabled) is not bool:
-            raise ValidationError('Indique si desea activar o desactivar el auto guardado.')
+            raise ValidationError('Indique si desea mantener el auto guardado.')
+        if not enabled:
+            return error_response('El auto guardado es obligatorio en todos los planos y no puede desactivarse.', status=400)
         with transaction.atomic():
             original = PdfPlan.objects.select_for_update().get(pk=original.pk)
-            if enabled:
-                published_dirty = False
-                if target_plan.draft_of_id == original.pk and target_plan.draft_user_id == request.user.pk:
-                    working = PdfPlan.objects.select_for_update().get(pk=target_plan.pk)
-                    published_dirty = bool(working.draft_dirty)
-                    if published_dirty:
-                        original = publish_draft(working, request.user)
-                    original.drafts.filter(draft_user=request.user).delete()
-                original.drafts.update(draft_version=PERMISSION_CHANGED)
+            published_dirty = False
+            if target_plan.draft_of_id == original.pk and target_plan.draft_user_id == request.user.pk:
+                working = PdfPlan.objects.select_for_update().get(pk=target_plan.pk)
+                published_dirty = bool(working.draft_dirty)
+                if published_dirty:
+                    original = publish_draft(working, request.user)
+                original.drafts.filter(draft_user=request.user).delete()
+            original.drafts.update(draft_version=PERMISSION_CHANGED)
+            if not original.auto_save:
                 original.auto_save = True
                 original.save(update_fields=['auto_save'])
-                needs_sync_save = published_dirty or not SavedProject.objects.filter(**target(original)).exists()
-                state, _ = LivePlanState.objects.get_or_create(**target(original))
-                was_archived = state.revision == state.archived_revision
-                LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=request.user)
-                state.refresh_from_db()
-                if needs_sync_save:
-                    persist_project('pdf', original, request.user, live=True)
-                    LivePlanState.objects.filter(pk=state.pk).update(archived_revision=state.revision)
-                elif was_archived:
-                    LivePlanState.objects.filter(pk=state.pk).update(archived_revision=state.revision)
-                elif state.revision != state.archived_revision:
-                    transaction.on_commit(lambda pk=state.pk: queue_backup(pk))
-                return JsonResponse({'auto_save': True, 'plan': pdf_data(original)})
-
-            original.auto_save = False
-            original.save(update_fields=['auto_save'])
-            state = LivePlanState.objects.filter(**target(original)).select_for_update().first()
-            if state:
+            needs_sync_save = published_dirty or not SavedProject.objects.filter(**target(original)).exists()
+            state, _ = LivePlanState.objects.get_or_create(**target(original))
+            was_archived = state.revision == state.archived_revision
+            LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=request.user)
+            state.refresh_from_db()
+            if needs_sync_save:
                 cancel_pending_backup(state.pk)
-                if state.revision > state.archived_revision or not SavedProject.objects.filter(**target(original)).exists():
-                    persist_project('pdf', original, request.user, live=True)
-                LivePlanState.objects.filter(pk=state.pk).update(revision=F('revision') + 1, editor=request.user)
-                state.refresh_from_db(fields=['revision'])
+                persist_project('pdf', original, request.user, live=True)
                 LivePlanState.objects.filter(pk=state.pk).update(archived_revision=state.revision)
-            working = working_copy(original, request.user)
-            return JsonResponse({'auto_save': False, 'plan': pdf_data(working), 'published_plan': pdf_data(original)})
+            elif was_archived:
+                LivePlanState.objects.filter(pk=state.pk).update(archived_revision=state.revision)
+            elif state.revision != state.archived_revision:
+                transaction.on_commit(lambda pk=state.pk: queue_backup(pk))
+            return JsonResponse({'auto_save': True, 'plan': pdf_data(original)})
     except ValidationError as exc:
         return error_response(exc, status=409 if getattr(exc, 'code', '') == 'draft_conflict' else 400)

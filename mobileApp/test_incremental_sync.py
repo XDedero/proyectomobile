@@ -191,6 +191,22 @@ class IncrementalSyncAndPerfTests(TestCase):
             excel_worker.assert_not_called()
             self.assertEqual(sql_statements, [])
 
+            # 6.5) Maintenance/defect/sector changes force an Excel update (reusing PDF) so portable Drive metadata never goes stale.
+            sql_statements.clear()
+            target_mock.return_value = {
+                'id': 'pdf-drive-1', 'name': plan['name'], 'projectKey': plan['cloud_key'],
+                'pdfVersion': '2026-12-14T10:00:00Z', 'pdfChecksum': plan_obj.cloud_base_state['source'],
+                'excelId': 'xls-drive-1', 'date': '2026-12-14T10:00:01Z',
+            }
+            self.assertEqual(self.post(m1['details_url'], {
+                'maintenance_defects': [{'key': 'Rodamiento', 'value': 'Ruido', 'urgency': 6.0, 'recipient': ''}],
+            }).status_code, 200)
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+            flush_sync()
+            pdf_worker.assert_not_called()
+            self.assertEqual(excel_worker.call_count, 1)
+
             # 7) Edit Excel cell only -> 0 PDF upload calls, 1 Excel upload call, 0 marker DELETEs.
             sql_statements.clear()
             target_mock.return_value = {
@@ -208,7 +224,7 @@ class IncrementalSyncAndPerfTests(TestCase):
                 self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
             flush_sync()
             pdf_worker.assert_not_called()
-            self.assertEqual(excel_worker.call_count, 1)
+            self.assertEqual(excel_worker.call_count, 2)
             self.assertNotIn('DELETE FROM public.pdf_markers', sql_statements[0])
             self.assertNotIn('UPDATE public.pdf_markers', sql_statements[0])
 
@@ -251,7 +267,7 @@ class IncrementalSyncAndPerfTests(TestCase):
 
         plan = self.create_plan()
         doc = PdfPlan.objects.get(pk=plan['id']).workbook
-        saved = SavedProject.objects.create(pdf_plan_id=plan['id'], name='Test', content='')
+        saved, _ = SavedProject.objects.update_or_create(pdf_plan_id=plan['id'], defaults={'name': 'Test', 'content': ''})
         with (
             patch.object(monitor, 'is_terminal_debug_enabled', return_value=True),
             patch.object(monitor, 'print_live_event'),

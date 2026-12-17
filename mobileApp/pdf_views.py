@@ -283,12 +283,17 @@ def import_pdf(request):
         return error_response('El archivo no es un PDF válido o está dañado.')
     finally:
         upload.seek(0)
+    from .models import LivePlanState
+    from .project_views import persist_project
+
     plan = PdfPlan(name=upload.name, size=upload.size, imported_by=request.user,
-                   owner_username=request.user.get_username(), pages=pages)
+                   owner_username=request.user.get_username(), pages=pages, auto_save=True)
     try:
         with transaction.atomic():
             plan.source.save(upload.name, upload, save=False)
             plan.save()
+            LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
+            persist_project('pdf', plan, request.user, live=True)
     except Exception:
         if plan.source:
             plan.source.delete(save=False)

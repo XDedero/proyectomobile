@@ -202,7 +202,7 @@ class PieceCatalogTests(TestCase):
     def test_uploaded_receipt_retries_only_database_and_ignores_old_saves(self):
         from . import terminal_monitor as monitor
         plan=self.client.post(reverse('import_pdf'),{'file':pdf_upload()}).json()
-        saved=SavedProject.objects.create(pdf_plan_id=plan['id'],name='Proyecto',cloud_status='uploaded',cloud_receipt={'sql':'SELECT 1;'})
+        saved,_=SavedProject.objects.update_or_create(pdf_plan_id=plan['id'],defaults={'name':'Proyecto','cloud_status':'uploaded','cloud_receipt':{'sql':'SELECT 1;'}})
         monitor._REGISTRATION_RETRIES.clear()
         with patch.object(monitor,'is_monitor_enabled',return_value=True), patch.object(monitor,'enqueue_sync_task') as queue, patch.object(monitor,'run_supabase_sql_sync',return_value=True) as db, patch.object(monitor,'_upload_drive_content') as upload:
             monitor.retry_cloud_registrations(); queue.call_args.args[0]()

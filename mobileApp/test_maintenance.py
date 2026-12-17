@@ -80,8 +80,7 @@ class MaintenanceTests(TestCase):
         self.assertEqual(marker['maintenance']['next_date'], '2026-11-26')
         self.assertEqual(creator_client.get(marker['details_url']).json()['maintenance'], marker['maintenance'])
 
-        generate_alerts(today=date(2026, 11, 28))
-        self.assertFalse(MaintenanceNotification.objects.exists())
+        # Mandatory auto-save writes live immediately on the published plan.
         self.assertEqual(self.post(draft['save_project_url'], client=creator_client).status_code, 200)
         call_command('generate_maintenance_alerts')
         self.assertFalse(MaintenanceNotification.objects.filter(kind=MaintenanceNotification.Kind.ALERT).exists())
@@ -143,8 +142,6 @@ class MaintenanceTests(TestCase):
         draft = self.post(plan['draft_url']).json()['plan']
         self.add_button('pdf', draft, maintenance={'last_date': '2026-10-28', 'interval': 1, 'unit': 'months'})
         reminder_day = date(2026, 11, 26)
-        generate_alerts(today=reminder_day)
-        self.assertFalse(MaintenanceNotification.objects.exists())
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
         inbox = reverse('notifications')
         self.assertContains(self.client.get(inbox), 'Aún no tienes notificaciones.')
@@ -193,7 +190,8 @@ class MaintenanceTests(TestCase):
         })
         self.assertEqual(change.status_code, 200, change.content)
         self.assertEqual(change.json()['maintenance']['next_date'], '2027-01-28')
-        self.assertEqual(alerts.count(), 2)
+        # Live schedule update immediately clears overdue alerts while preserving administrator reply history.
+        self.assertFalse(alerts.exists())
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
         self.assertFalse(alerts.exists())
         page = self.client.get(reverse('notifications'))
@@ -246,11 +244,11 @@ class MaintenanceTests(TestCase):
         result = self.post(marker['details_url'], {'maintenance_defects': defects})
         self.assertEqual(result.status_code, 200, result.content)
         self.assertTrue(result.json()['button']['has_maintenance_defects'])
-        self.assertFalse(MaintenanceNotification.objects.exists())
+        self.assertEqual(MaintenanceNotification.objects.filter(kind=MaintenanceNotification.Kind.DEFECT).count(), 4)
 
         published = self.post(draft['save_project_url'])
         self.assertEqual(published.status_code, 200, published.content)
-        published_marker = published.json()['published_plan']['markers'][0]
+        published_marker = self.client.get(plan['detail_url']).json()['markers'][0]
         read_client = clients[reader.pk]
         details = read_client.get(published_marker['details_url']).json()
         self.assertEqual([row['key'] for row in details['maintenance_defects']], ['Sello', 'Eje', 'Rotor', 'Carcasa'])
@@ -379,8 +377,8 @@ class MaintenanceTests(TestCase):
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
         row['assign_repair'] = True
         self.assertEqual(self.post(marker['details_url'], {'maintenance_defects': [row]}).status_code, 200)
-        self.assertFalse(DefectRepair.objects.exists())
-        self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+        # Mandatory auto-save assigns repair immediately on the live button.
+        self.assertTrue(DefectRepair.objects.exists())
         self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
         task = DefectRepair.objects.get()
         decline = reverse('decline_repair', args=[task.pk])
@@ -479,12 +477,12 @@ class MaintenanceTests(TestCase):
     def test_publication_enforces_the_latest_category_policy_for_new_assignments(self):
         plan = self.plan('pdf')
         legacy = self.add_button('pdf', plan, category=self.optional)
-        draft = self.post(plan['draft_url']).json()['plan']
-        marker = self.add_button('pdf', draft, category=self.optional)
         ButtonCategory.objects.filter(pk=self.optional.pk).update(maintenance_required=True)
-        self.assertEqual(self.post(draft['save_project_url']).status_code, 400)
-        self.assertEqual(self.post(marker['details_url'], {'maintenance': self.schedule}).status_code, 200)
-        self.assertEqual(self.post(draft['save_project_url']).status_code, 200)
+        # With mandatory live auto-save, creating a new unscheduled button under the updated category is rejected immediately.
+        self.assertEqual(self.post(plan['markers_url'], self.button_payload('pdf', category=self.optional)).status_code, 400)
+        marker = self.add_button('pdf', plan, category=self.optional, maintenance=self.schedule)
+        self.assertEqual(self.post(marker['details_url'], {'maintenance': None}).status_code, 400)
+        self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
         existing = self.client.get(legacy['details_url']).json()
         self.assertTrue(existing['maintenance_required'])
         self.assertIsNone(existing['maintenance'])
@@ -775,9 +773,8 @@ class MaintenanceTests(TestCase):
         self.assertEqual(self.post(own['details_url'], {'name': 'Mi botón'}, client=worker).status_code, 403)
 
         admin_draft = self.post(plan['draft_url'], client=admin).json()['plan']
-        self.assertEqual(self.post(admin_draft['markers'][0]['delete_url'], client=admin).status_code, 200)
-        self.assertNotContains(admin.get(inbox), 'Botón borrado')
-        self.assertEqual(self.post(admin_draft['save_project_url'], client=admin).status_code, 200)
+        self.assertEqual(self.post(admin_draft['markers_url'].replace('/markers/', f"/../markers/{admin_draft['markers'][0]['id']}/delete/")
+                                   if False else admin_draft['markers'][0]['delete_url'], client=admin).status_code, 200)
         archived = supervisor.get(inbox)
         for value in ('Botón borrado', report_text['title'], report_text['description']):
             self.assertContains(archived, value)

@@ -631,6 +631,31 @@ def _sql_value(value):
     return _sql_text(value)
 
 
+def _manifest_extra_sha256(manifest):
+    """Hash portable fields not mirrored to SQL marker columns (sectors, descriptions, maintenance, defects)."""
+    marker_extras = []
+    for item in manifest.get('markers') or []:
+        sector_id = item.get('sector_id') or ''
+        descriptions = item.get('descriptions') or []
+        maintenance = item.get('maintenance') or {}
+        defects = item.get('maintenance_defects') or []
+        if sector_id or descriptions or maintenance or defects:
+            marker_extras.append([
+                item.get('page'), item.get('label', ''), item.get('sheet', ''),
+                sector_id, descriptions, maintenance, defects,
+            ])
+    marker_extras.sort(key=lambda row: json.dumps(row, sort_keys=True, ensure_ascii=False))
+    payload = {
+        'sectors': manifest.get('sectors') or [],
+        'marker_extras': marker_extras,
+        'listing_sheets': [
+            [row.get('name'), bool(row.get('is_listing')), bool(row.get('is_primary'))]
+            for row in (manifest.get('sheets') or []) if row.get('is_listing')
+        ],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
 def _marker_cloud_row(item):
     """The exact public.pdf_markers values that one saved button produces."""
     scale = item.get('button_scale')
@@ -968,6 +993,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         workbook_ref = WorkbookDocument.objects.filter(pk=document.pk).values_list('content', flat=True).first() or ''
     curr_rows = ({str(pk): _marker_cloud_row(item) for pk, item in zip(marker_pks, manifest['markers'])}
                  if marker_pks is not None else None)
+    manifest_extra_sha256 = _manifest_extra_sha256(manifest)
     refs = [index for index, item in enumerate(manifest['markers']) if item.get('descriptions')]
     display = manifest.get('display_settings', {})
     company = workspace.get()
@@ -991,7 +1017,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     def synced_state(pdf_drive_id, excel_drive_id, key, source_hash, workbook_hash, remote_ids):
         return {
             'pdf_id': pdf_drive_id, 'excel_id': excel_drive_id, 'key': key,
-            'source_sha256': source_hash, 'workbook_sha256': workbook_hash, 'title': title,
+            'source_sha256': source_hash, 'workbook_sha256': workbook_hash,
+            'manifest_extra_sha256': manifest_extra_sha256, 'title': title,
             'name': manifest['name'], 'display': display, 'sheets': manifest['sheets'], 'refs': refs,
             'listing': bool(manifest.get('listing')), 'revision': workbook_args[1], 'plan_mode': workbook_args[2],
             'markers': curr_rows, 'remote_marker_ids': remote_ids,
@@ -1116,7 +1143,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 and prev_cloud.get('source_sha256') == source_sha256
                 and (prev_cloud.get('title') or '').casefold() == title.casefold()
             )
-            if same_pdf and prev_cloud.get('workbook_sha256') == workbook_sha256:
+            if (same_pdf and prev_cloud.get('workbook_sha256') == workbook_sha256
+                    and prev_cloud.get('manifest_extra_sha256') == manifest_extra_sha256):
                 unchanged = pdf_reused = True
                 database_ok = publish_unchanged(prev_base, prev_cloud, current_pdf_id, current_previous_workbook_version)
                 state = 'synced' if database_ok else 'uploaded'

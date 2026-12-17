@@ -61,8 +61,8 @@ class ApplicationRolePermissionsTests(TestCase):
 
     def test_viewer_sees_shared_saved_drawings_but_not_other_unsaved_work(self):
         saved = self.import_plan(self.worker)
-        self.assertEqual(self.post(saved['save_project_url']).status_code, 200)
-        unsaved = self.import_plan(self.worker)
+        unsaved_obj = PdfPlan.objects.create(name='Borrador interno sin nube.pdf', size=100, imported_by=self.worker)
+        unsaved = {'detail_url': reverse('detail_pdf', args=[unsaved_obj.pk])}
         self.client.force_login(self.viewer)
         self.assertEqual(self.client.get(saved['detail_url']).status_code, 200)
         self.assertEqual(self.client.get(unsaved['detail_url']).status_code, 403)
@@ -126,15 +126,13 @@ class ApplicationRolePermissionsTests(TestCase):
 
     def test_history_contains_saved_drawings_created_by_current_user_only(self):
         own = self.import_plan(self.worker)
-        self.assertEqual(self.post(own['save_project_url']).status_code, 200)
-        self.import_plan(self.worker)  # Unsaved drawings never enter history.
+        second_own = self.import_plan(self.worker)  # Auto-saved immediately into the creator's library.
         foreign = self.import_plan(self.other)
-        self.assertEqual(self.post(foreign['save_project_url']).status_code, 200)
         self.client.force_login(self.worker)
         history = self.client.get(reverse('saved_projects'), {'mine': '1'}).json()
-        self.assertEqual([plan['plan_id'] for plan in history['plans']], [own['id']])
+        self.assertEqual({plan['plan_id'] for plan in history['plans']}, {own['id'], second_own['id']})
         self.assertEqual(history['cached'], [])
-        self.assertEqual(len(self.client.get(reverse('saved_projects')).json()['plans']), 2)
+        self.assertEqual(len(self.client.get(reverse('saved_projects')).json()['plans']), 3)
         self.client.force_login(self.admin)
         self.assertEqual(self.client.get(reverse('saved_projects'), {'mine': '1'}).json()['plans'], [])
         self.assertEqual(self.post(foreign['delete_url']).status_code, 200)

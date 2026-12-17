@@ -14,19 +14,12 @@ from .project_views import get_plan
 @require_POST
 @api_permissions(allow_add=True)
 def edit_plan_draft(request, kind, plan_id):
-    from .plan_drafts import working_copy
     original = get_plan(kind, plan_id)
     parent = original.draft_of if original.draft_of_id else original
-    if parent.auto_save:
-        return JsonResponse({'plan': pdf_data(parent)})
-    if json_body(request).get('discard') is True:
-        parent.drafts.filter(draft_user=request.user).delete()
-        original = parent
-    try:
-        plan = working_copy(original, request.user)
-    except PermissionError as exc:
-        return error_response(exc, 403)
-    return JsonResponse({'plan': pdf_data(plan)})
+    if not parent.auto_save:
+        parent.auto_save = True
+        parent.save(update_fields=['auto_save'])
+    return JsonResponse({'plan': pdf_data(parent)})
 
 
 @require_http_methods(['GET', 'POST'])

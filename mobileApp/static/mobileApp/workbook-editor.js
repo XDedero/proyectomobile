@@ -1192,13 +1192,8 @@
                     this.populateSheets();
                     this.sheetSelect.value = this.sheet;
                 }
-                const plan = window.projectWorkspace?.active?.plan;
-                const savedForPlan = this.metadata.id === plan?.workbook?.id || this.context === 'button-source';
-                this.setStatus(savedForPlan && !plan?.auto_save
-                    ? 'Cambios de Excel guardados. Usa «Guardar plano» para almacenarlos en la nube.'
-                    : 'Cambios de Excel guardados.', 'success');
+                this.setStatus('Cambios de Excel guardados.', 'success');
                 this.updateCanvasSize();
-                if(result.offline_pending) this.setStatus('Cambios guardados en este dispositivo. Pendientes de sincronizar con el servidor.', 'success');
                 this.updateSelectionInputs();
                 this.render();
                 this.notifySaved(result);
@@ -1267,26 +1262,29 @@
         markStale() {
             this.invalidateCache(this.metadata);
             this.staleRevision = true;
-            this.setStatus('Otro usuario guardó cambios en este Excel. Sus cambios siguen aquí. Copie los valores que necesite y use Recargar para abrir la versión actual.', 'error');
-            this.rowButton.disabled = true;
-            this.colButton.disabled = true;
-            this.formula.readOnly = true;
-            if (this.activeEdit) this.activeEdit.input.readOnly = true;
-            this.updatePending();
+            this.pending.clear();
+            this.formulaDirty = false;
+            this.activeEdit = null;
+            this.setStatus('Actualizando Excel con la última versión de la nube…');
+            this.reload(true).then(() => {
+                if (this.visible) this.setStatus('Excel actualizado automáticamente desde la nube.', 'success');
+            }).catch((error) => {
+                if (this.visible) this.setStatus(error.message, 'error');
+            });
         }
 
         refreshLive(plan) {
             if (!this.visible || this.busy || this.hasUnsavedChanges || this.activeEdit || this.formulaDirty || this.pieceEdit || this.context === 'piece-import') return;
             const books = [plan.workbook, plan.listing, ...(plan.markers || []).map(button => button.workbook)];
             const book = books.find(item => item?.id === this.metadata?.id);
-            if (book && book.revision !== this.metadata.revision) this.reload();
+            if (book && book.revision !== this.metadata.revision) this.reload(true);
         }
 
-        async reload() {
+        async reload(force = false) {
             if (this.busy || !this.metadata) return;
             this.commitAll();
             const epoch = this.epoch;
-            if (this.hasUnsavedChanges &&
+            if (!force && this.hasUnsavedChanges &&
                 !(await window.confirmAppAction('Recargar ficha', 'Al recargar se descartarán los cambios sin guardar.', 'Recargar ficha', { danger: true }))) return;
             if (epoch !== this.epoch || this.busy) return;
             const metadata = { ...this.metadata, context: this.context, preferred_sheet: this.sheet || this.metadata.preferred_sheet,

@@ -364,18 +364,12 @@ class PdfModuleTests(TestCase):
 
     def test_offline_excel_replay_checks_the_private_draft_and_version(self):
         plan = self.import_plan()
-        draft = self.client.post(plan['draft_url'], {}, content_type='application/json').json()['plan']
-        book = draft['workbook']
+        book = plan['workbook']
         payload = {
             'revision': book['revision'],
-            'edits': [{'sheet': 'Sin fichas', 'row': 1, 'col': 1, 'value': 'Cambio privado'}],
-            'offline_draft': {'kind': 'pdf', 'id': draft['id'], 'version': draft['draft_version']},
+            'edits': [{'sheet': 'Sin fichas', 'row': 1, 'col': 1, 'value': 'Cambio en vivo'}],
         }
-        reply = self.client.post(plan['workbook']['save_url'], payload, content_type='application/json')
-        self.assertEqual(reply.status_code, 409)
         reply = self.client.post(book['save_url'], payload, content_type='application/json')
         self.assertEqual(reply.status_code, 200, reply.content)
-        payload['revision'] = reply.json()['revision']
-        payload['offline_draft']['version'] = 'anterior'
-        reply = self.client.post(book['save_url'], payload, content_type='application/json')
-        self.assertEqual(reply.status_code, 409)
+        stale_reply = self.client.post(book['save_url'], payload, content_type='application/json')
+        self.assertEqual(stale_reply.status_code, 409)

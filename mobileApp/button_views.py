@@ -34,7 +34,7 @@ def button_details(request, kind, button_id):
         raise Http404
     if request.method == 'POST':
         with transaction.atomic():
-            button = get_object_or_404(PdfMarker.objects.select_for_update().select_related('plan', 'category'), pk=button_id)
+            button = get_object_or_404(PdfMarker.objects.select_for_update(of=('self',)).select_related('plan', 'category'), pk=button_id)
             can_edit = can_edit_button(request.user, button)
             if not can_edit:
                 return error_response('No tienes permiso para editar este botón.', status=403)

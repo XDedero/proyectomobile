@@ -75,9 +75,9 @@ class PlanActionTests(TestCase):
         self.assertEqual(self.client.get(plan['detail_url']).status_code, 404)
         self.grant('add_pdfplan')
         self.assertEqual(self.post(plan['save_project_url']).status_code, 404)
-        # A new import is a new working plan; it is listed only on Save.
+        # Every imported plan auto-saves into the shared library immediately.
         replacement = self.import_plan('pdf')
-        self.assertEqual(self.client.get(reverse('saved_projects')).json()['plans'], [])
+        self.assertEqual(len(self.client.get(reverse('saved_projects')).json()['plans']), 1)
         self.assertEqual(self.post(replacement['save_project_url']).status_code, 200)
         self.assertEqual(len(self.client.get(reverse('saved_projects')).json()['plans']), 1)
         self.client.force_login(self.admin)
@@ -105,11 +105,10 @@ class PlanActionTests(TestCase):
         other_device.force_login(self.reader)
         self.grant('add_pdfplan')
         plan = self.import_plan('pdf')
-        # Unsaved imports must not be treated as deleted by live checks.
+        # Existing plans are auto-saved immediately and deletion propagates across devices.
         response = other_device.get(reverse('saved_projects'), {'pdf': plan['id']})
         self.assertTrue(response.json()['availability']['pdf']['exists'])
-        self.assertEqual(response.json()['plans'], [])
-        self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
+        self.assertEqual(len(response.json()['plans']), 1)
         saved = other_device.get(reverse('saved_projects')).json()['plans'][0]
         self.assertEqual(other_device.get(plan['detail_url']).status_code, 200)
         with self.captureOnCommitCallbacks(execute=True):
