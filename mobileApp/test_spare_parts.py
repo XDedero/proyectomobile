@@ -458,3 +458,15 @@ class SparePartsInventoryTests(TestCase):
         push_payload = json.loads(push_mock.call_args.kwargs.get('data') or push_mock.call_args.args[1])
         self.assertEqual(push_payload['title'], 'Stock bajo: Contactor C1')
         self.assertIn('Contactor C1', push_payload['body'])
+
+    def test_spare_part_select_for_update_locks_only_self_for_postgres(self):
+        from pathlib import Path
+
+        app_dir = Path(__file__).resolve().parent
+        for filename in ('spare_parts.py', 'spare_part_views.py'):
+            source = (app_dir / filename).read_text(encoding='utf-8')
+            for line in source.splitlines():
+                if 'SparePart.objects.select_for_update' in line and 'select_related' in line:
+                    self.assertIn("of=('self',)", line, f'Falta of=(\'self\',) en {filename}: {line}')
+        qs = SparePart.objects.select_for_update(of=('self',)).select_related('category').order_by('pk')
+        self.assertEqual(qs.query.select_for_update_of, ('self',))

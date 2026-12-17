@@ -90,7 +90,7 @@ def manage_spare_part(request):
 
             created = action == 'create'
             part = SparePart(created_by=request.user) if created else get_object_or_404(
-                SparePart.objects.select_for_update().select_related('category'), pk=part_id,
+                SparePart.objects.select_for_update(of=('self',)).select_related('category'), pk=part_id,
             )
             previous_stock = None if created else part.stock
 
@@ -202,7 +202,7 @@ def adjust_spare_part_stock(request, part_id):
         note = _clean_text(data, 'note', 255, default='')
 
         with transaction.atomic():
-            part = get_object_or_404(SparePart.objects.select_for_update().select_related('category'), pk=part_id)
+            part = get_object_or_404(SparePart.objects.select_for_update(of=('self',)).select_related('category'), pk=part_id)
             if part.stock is None:
                 raise ValidationError(
                     'Este repuesto no obligatorio no lleva control de stock. '

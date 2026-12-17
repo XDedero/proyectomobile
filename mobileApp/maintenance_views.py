@@ -1,7 +1,7 @@
 from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
-from django.db import OperationalError, connection, transaction
+from django.db import IntegrityError, OperationalError, connection, transaction
 from django.db.models import Prefetch
 from django.http import HttpResponse, HttpResponseForbidden, Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -12,7 +12,7 @@ from django.views.decorators.http import require_GET, require_POST
 from .authorization import is_administrator
 from .company_brand import brand_context
 from .maintenance_alerts import ACTION_KINDS, account_name, current_buttons, generate_alerts, touch_inboxes
-from .maintenance_assignments import assigned_buttons, can_report, eligible_users, roles_for_button
+from .maintenance_assignments import assigned_buttons, can_report, eligible_users, repair_reviewers, roles_for_button
 from .maintenance_reports import (
     OPEN_STATUSES, button_users, cleanup_report, matches_cycle, published_button, reserve_report,
     review_report, upload_evidence,
@@ -72,20 +72,29 @@ def notifications(request):
     page = Paginator(items, 25).get_page(request.GET.get('page'))
     own_notices = ([item for item in page if item.kind in ACTION_KINDS and not item.button_deleted]
                    if can_report(request.user) else [])
-    own_keys = {item.maintenance_key for item in own_notices}
-    latest = LatestMaintenance.objects.in_bulk({item.maintenance_key for item in page if item.kind == 'confirmed'})
+    own_keys = {item.maintenance_key for item in own_notices if item.maintenance_key}
+    confirmed_keys = {item.maintenance_key for item in page if item.kind == 'confirmed' and item.maintenance_key}
+    latest = LatestMaintenance.objects.in_bulk(confirmed_keys) if confirmed_keys else {}
     for item in page:
         item.latest = latest.get(item.maintenance_key)
     pending = open_reports.filter(status=MaintenanceSubmission.Status.PENDING)
-    review_keys = set(pending.values_list('maintenance_key', flat=True)) if admin else set()
+    review_keys = {key for key in pending.values_list('maintenance_key', flat=True) if key} if admin else set()
     repair_keys = {
         item.repair.maintenance_key for item in page
-        if item.repair_id and item.repair.status == DefectRepair.Status.OPEN
+        if item.repair_id and item.repair.status == DefectRepair.Status.OPEN and item.repair.maintenance_key
     }
-    users = eligible_users() if own_keys or review_keys else []
+    inspect_repair_keys = {
+        item.repair.maintenance_key for item in page
+        if admin and item.repair_id and item.kind == MaintenanceNotification.Kind.INSPECT
+        and item.repair.status == DefectRepair.Status.REVIEW and item.repair.maintenance_key
+    }
+    users = (eligible_users(sync=bool(workspace.get()))
+             if (own_keys or review_keys or inspect_repair_keys) else [])
     buttons, authorized_keys = {}, set()
-    candidates = current_buttons(PdfMarker).filter(maintenance_key__in=own_keys | review_keys).select_related('plan', 'category')
-    if not own_keys and admin:
+    query_keys = own_keys | review_keys | inspect_repair_keys
+    candidates = (current_buttons(PdfMarker).filter(maintenance_key__in=query_keys).select_related('plan', 'category')
+                  if query_keys else current_buttons(PdfMarker).none())
+    if not own_keys and not inspect_repair_keys and admin:
         candidates = assigned_buttons(candidates, request.user)
     button_categories = {}
     for button in candidates:
@@ -101,7 +110,7 @@ def notifications(request):
             maintenance_key__in=extra_repair_keys, category__isnull=False,
         ).select_related('category'):
             button_categories[button.maintenance_key] = (str(button.category_id), button.category.name)
-    waiting = set(open_reports.filter(maintenance_key__in=own_keys).values_list('maintenance_key', flat=True))
+    waiting = set(open_reports.filter(maintenance_key__in=own_keys).values_list('maintenance_key', flat=True)) if own_keys else set()
     for item in own_notices:
         button, responsible, supervisors = buttons.get(item.maintenance_key, (None, [], []))
         cat_id, cat_name = button_categories.get(item.maintenance_key, ('', item.category_name))
@@ -116,6 +125,12 @@ def notifications(request):
             cat_id, cat_name = button_categories.get(item.repair.maintenance_key, ('', ''))
             item.button_category_id = cat_id
             item.button_category_name = cat_name
+        if item.repair_id and item.kind == MaintenanceNotification.Kind.INSPECT:
+            button = buttons.get(item.repair.maintenance_key, (None, [], []))[0]
+            item.can_review_repair = bool(
+                admin and item.repair.status == DefectRepair.Status.REVIEW
+                and request.user in repair_reviewers(item.repair, button=button, users=users)
+            )
     review_page = None
     if admin:
         pending = pending.filter(maintenance_key__in=authorized_keys).prefetch_related(
@@ -148,7 +163,7 @@ def reply_to_notification(request, notification_id):
                              pk=notification_id, kind=MaintenanceNotification.Kind.ALERT, recipient=request.user,
                              button_deleted=False)
     button = published_button(alert.maintenance_key)
-    if button is None or request.user not in button_users(button)[1]:
+    if button is None or request.user not in button_users(button, sync=True)[1]:
         return HttpResponseForbidden('Solo un supervisor asignado puede responder a esta mantención.')
     message = request.POST.get('message', '').strip()
     if not alert.responsible or not alert.responsible.is_active:
@@ -191,6 +206,8 @@ def submit_maintenance(request, notification_id):
         messages.error(request, ' '.join(exc.messages))
     except EvidenceUnavailable as exc:
         messages.error(request, str(exc))
+    except IntegrityError:
+        messages.error(request, 'Ya existe un reporte en revisión para esta mantención.')
     else:
         messages.success(request, 'Reporte enviado a los supervisores de este botón.')
     return redirect('notifications')
@@ -203,7 +220,7 @@ def maintenance_image(request, report_id, image_number):
         return HttpResponseForbidden('Solo los administradores pueden ver estas imágenes.')
     report = get_object_or_404(MaintenanceSubmission, pk=report_id, status=MaintenanceSubmission.Status.PENDING)
     button = published_button(report.maintenance_key)
-    if button is None or request.user not in button_users(button)[1]:
+    if button is None or request.user not in button_users(button, sync=True)[1]:
         raise Http404
     if not 1 <= image_number <= len(report.drive_images):
         raise Http404
@@ -231,6 +248,8 @@ def decide_maintenance(request, report_id):
         report = review_report(report, request.user, accept=decision == 'accept')
     except ValidationError as exc:
         messages.error(request, ' '.join(exc.messages))
+    except IntegrityError:
+        messages.error(request, 'No se pudo completar la revisión. Recarga el buzón e intenta nuevamente.')
     else:
         cleanup_report(report)
         messages.success(request, 'Mantención confirmada.' if decision == 'accept' else 'Reporte rechazado.')

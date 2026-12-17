@@ -258,7 +258,7 @@ def apply_maintenance_parts(items, *, actor, submission=None, repair=None, maint
     if not items:
         return []
     ids = sorted({part_id for part_id, _ in items})
-    locked_parts = list(SparePart.objects.select_for_update().select_related('category').filter(pk__in=ids).order_by('pk'))
+    locked_parts = list(SparePart.objects.select_for_update(of=('self',)).select_related('category').filter(pk__in=ids).order_by('pk'))
     part_map = {part.pk: part for part in locked_parts}
     _check_part_availability(part_map, items)
 
@@ -352,7 +352,7 @@ def restore_maintenance_parts(*, submission=None, repair=None, actor=None, note=
     part_ids = sorted({usage.spare_part_id for usage in usages if usage.stock_deducted and usage.spare_part_id})
     part_map = {}
     if part_ids:
-        locked = SparePart.objects.select_for_update().select_related('category').filter(pk__in=part_ids).order_by('pk')
+        locked = SparePart.objects.select_for_update(of=('self',)).select_related('category').filter(pk__in=part_ids).order_by('pk')
         part_map = {part.pk: part for part in locked}
 
     restored_parts = []

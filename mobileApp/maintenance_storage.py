@@ -1,4 +1,5 @@
 """Private, temporary Drive evidence for maintenance reviews."""
+from http.client import HTTPException
 from io import BytesIO
 import json
 import os
@@ -31,7 +32,8 @@ def prepared_images(uploads):
         raise ValidationError('Puedes adjuntar hasta 3 imágenes.')
     images = []
     for upload in uploads:
-        if not 0 < upload.size <= MAX_IMAGE_BYTES:
+        size = getattr(upload, 'size', None)
+        if not size or not 0 < size <= MAX_IMAGE_BYTES:
             raise ValidationError('Cada imagen debe pesar hasta 5 MB.')
         try:
             with Image.open(upload, formats=['JPEG', 'PNG', 'WEBP']) as source:
@@ -42,7 +44,8 @@ def prepared_images(uploads):
                 output = BytesIO()
                 image.convert('RGB').save(output, format='JPEG', quality=85)
                 images.append(output.getvalue())
-        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError) as exc:
+        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError,
+                EOFError, RuntimeError, AttributeError) as exc:
             raise ValidationError('Adjunta imágenes válidas en formato JPG, PNG o WebP.') from exc
     return images
 
@@ -86,7 +89,7 @@ def call(url, *, token=None, data=None, content_type=None, method='GET', gone_ok
         if gone_ok and exc.code == 404:
             return b''
         raise EvidenceUnavailable('Google Drive no pudo completar la operación de las imágenes.') from None
-    except (URLError, TimeoutError, OSError):
+    except (URLError, HTTPException, TimeoutError, OSError):
         raise EvidenceUnavailable('No se pudo acceder a Google Drive para las imágenes.') from None
 
 
@@ -102,7 +105,7 @@ class EvidenceDrive:
             self.token = result['access_token']
             if not isinstance(self.token, str) or not self.token:
                 raise ValueError
-        except (DatabaseError, KeyError, TypeError, ValueError, OSError) as exc:
+        except (DatabaseError, KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
             raise EvidenceUnavailable('El almacenamiento de imágenes de la empresa no está disponible.') from exc
 
     def reserve(self, count):

@@ -785,6 +785,230 @@ class MaintenanceTests(TestCase):
         self.assertNotContains(supervisor.get(inbox), 'Botón borrado')
         self.assertContains(admin.get(inbox), 'Botón borrado')
 
+    def test_maintenance_confirmation_reaches_primary_and_chosen_supervisor_max_two(self):
+        from http.client import HTTPException
+        from .models import SparePart
+
+        primary = get_user_model().objects.create_superuser('principal-mant', first_name='Carlos', last_name='Principal')
+        UserProfile.objects.create(user=primary, rut='44444444-4', role='administrator', is_primary_administrator=True)
+        plan = self.plan('pdf')
+        primary_client, admin_client, unrelated_client, worker_client = [Client() for _ in range(4)]
+        for client, user in zip(
+            (primary_client, admin_client, unrelated_client, worker_client),
+            (primary, self.admin, self.other_admin, self.creator),
+        ):
+            client.force_login(user)
+
+        options = admin_client.get(reverse('maintenance_assignment_options')).json()
+        self.assertEqual(options['primary_supervisor'], primary.username)
+        self.assertEqual(options['supervisors'], [primary.username])
+
+        # Choosing two non-primary administrators exceeds the 2-supervisor cap once primary is included.
+        invalid = {
+            **self.button_payload('pdf', self.schedule),
+            'maintenance_assignment': {
+                'responsibles': [self.creator.username],
+                'supervisors': [self.admin.username, self.other_admin.username],
+            },
+        }
+        self.assertEqual(self.post(plan['markers_url'], invalid, client=admin_client).status_code, 400)
+
+        # Assigning only the secondary supervisor automatically includes the primary administrator (max 2).
+        added = self.post(plan['markers_url'], {
+            **self.button_payload('pdf', self.schedule),
+            'maintenance_assignment': {
+                'responsibles': [self.creator.username],
+                'supervisors': [self.admin.username],
+            },
+        }, client=admin_client)
+        self.assertEqual(added.status_code, 201, added.content)
+        marker = added.json()['marker']
+        button = PdfMarker.objects.get(pk=marker['id'])
+        self.assertEqual(button.maintenance_supervisors, [primary.username, self.admin.username])
+
+        # Even if a legacy button saved only the secondary admin, primary still supervises alongside them.
+        button.maintenance_supervisors = [self.admin.username]
+        button.save(update_fields=['maintenance_supervisors'])
+
+        part = SparePart.objects.create(
+            name='Sello B-1', is_mandatory=True, stock=4, min_stock=1, alert_enabled=True, category=self.category,
+        )
+        self.today.return_value = date(2026, 11, 27)
+        generate_alerts()
+        notice = MaintenanceNotification.objects.get(recipient=self.creator, kind=MaintenanceNotification.Kind.ALERT)
+        inbox = reverse('notifications')
+        submit = reverse('submit_maintenance', args=[notice.pk])
+
+        # Drive HTTPException and IntegrityError are reported cleanly without HTTP 500.
+        with patch('mobileApp.maintenance_storage.urlopen', side_effect=HTTPException('timeout')):
+            failed = worker_client.post(submit, {
+                'title': 'Fallo temporal',
+                'images': [self.evidence()],
+                'used_parts': json.dumps([{'spare_part_id': part.pk, 'quantity': 1}]),
+            }, follow=True)
+            self.assertRedirects(failed, inbox)
+            self.assertFalse(MaintenanceSubmission.objects.exists())
+            part.refresh_from_db()
+            self.assertEqual(part.stock, 4)
+
+        with patch('mobileApp.maintenance_reports.MaintenanceSubmission.objects.create', side_effect=IntegrityError('race')):
+            raced = worker_client.post(submit, {'title': 'Carrera'}, follow=True)
+            self.assertRedirects(raced, inbox)
+            self.assertContains(raced, 'Ya hay un reporte de esta mantención en revisión.')
+
+        # Successful submission notifies BOTH primary and chosen supervisor, not unrelated 3rd admin.
+        with patch('mobileApp.maintenance_reports.EvidenceDrive') as storage:
+            drive = storage.return_value
+            drive.reserve.return_value = ['evid-1']
+            drive.download.return_value = b'jpeg-bytes'
+            self.assertRedirects(worker_client.post(submit, {
+                'title': 'Mantención bomba norte',
+                'description': 'Cambio de sello y prueba',
+                'images': [self.evidence()],
+                'used_parts': json.dumps([{'spare_part_id': part.pk, 'quantity': 1}]),
+            }), inbox)
+            report = MaintenanceSubmission.objects.get()
+            self.assertSetEqual(
+                set(MaintenanceNotification.objects.filter(review_report=report).values_list('recipient_id', flat=True)),
+                {primary.pk, self.admin.pk},
+            )
+            self.assertContains(primary_client.get(inbox), 'Mantención bomba norte')
+            self.assertContains(admin_client.get(inbox), 'Mantención bomba norte')
+            self.assertNotContains(unrelated_client.get(inbox), 'Mantención bomba norte')
+
+            image_url = reverse('maintenance_image', args=[report.pk, 1])
+            with patch('mobileApp.maintenance_views.EvidenceDrive', return_value=drive):
+                self.assertEqual(primary_client.get(image_url).status_code, 200)
+                self.assertEqual(admin_client.get(image_url).status_code, 200)
+                self.assertEqual(unrelated_client.get(image_url).status_code, 404)
+
+            decide_url = reverse('decide_maintenance', args=[report.pk])
+            self.assertEqual(unrelated_client.post(decide_url, {'decision': 'accept'}).status_code, 403)
+
+            # Seed an archived retry row so reject verifies update_or_create prevents IntegrityError 500.
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.RETRY,
+                maintenance_key=button.maintenance_key,
+                recipient=self.creator,
+                responsible=self.creator,
+                responsible_name='María Soto',
+                day=date(2026, 11, 20),
+                plan_name=plan['name'],
+                button_name='Bomba de agua',
+                button_deleted=True,
+            )
+            self.assertRedirects(admin_client.post(decide_url, {'decision': 'reject'}), inbox)
+            part.refresh_from_db()
+            self.assertEqual(part.stock, 4)
+            self.assertFalse(MaintenanceSubmission.objects.exists())
+            self.assertNotContains(primary_client.get(inbox), 'Mantención bomba norte')
+            self.assertNotContains(admin_client.get(inbox), 'Mantención bomba norte')
+
+        retry = MaintenanceNotification.objects.get(recipient=self.creator, kind=MaintenanceNotification.Kind.RETRY)
+        self.assertFalse(retry.button_deleted)
+        self.assertRedirects(worker_client.post(reverse('submit_maintenance', args=[retry.pk]), {
+            'title': 'Mantención bomba aprobable',
+            'used_parts': json.dumps([{'spare_part_id': part.pk, 'quantity': 2}]),
+        }), inbox)
+        pending = MaintenanceSubmission.objects.get()
+        decide_url = reverse('decide_maintenance', args=[pending.pk])
+        self.assertRedirects(primary_client.post(decide_url, {'decision': 'accept'}), inbox)
+        for supervisor_client in (admin_client, primary_client):
+            page = supervisor_client.get(inbox)
+            self.assertNotContains(page, 'Aceptar mantención')
+            self.assertContains(page, 'Mantención confirmada')
+            self.assertContains(page, 'Mantención bomba aprobable')
+        # Second supervisor clicking after decision gets a clean inbox message, not HTTP 500.
+        stale = admin_client.post(decide_url, {'decision': 'accept'}, follow=True)
+        self.assertRedirects(stale, inbox)
+        self.assertContains(stale, 'Esta mantención ya fue revisada o ya no está disponible.')
+        part.refresh_from_db()
+        self.assertEqual(part.stock, 2)
+
+    def test_repair_confirmation_reaches_primary_and_chosen_supervisor_max_two(self):
+        primary = get_user_model().objects.create_superuser('principal-arr', first_name='Carlos', last_name='Principal')
+        UserProfile.objects.create(user=primary, rut='55555555-5', role='administrator', is_primary_administrator=True)
+        primary_client, admin_client, unrelated_client, worker_client = [Client() for _ in range(4)]
+        for client, user in zip(
+            (primary_client, admin_client, unrelated_client, worker_client),
+            (primary, self.admin, self.other_admin, self.creator),
+        ):
+            client.force_login(user)
+
+        plan = self.plan('pdf')
+        added = self.post(plan['markers_url'], {
+            **self.button_payload('pdf', self.schedule),
+            'maintenance_assignment': {
+                'responsibles': [self.creator.username],
+                'supervisors': [primary.username, self.admin.username],
+            },
+        }, client=primary_client).json()['marker']
+        row = {
+            'key': 'Rodamiento', 'value': 'Ruido intenso', 'urgency': 6,
+            'recipient': str(self.creator.pk), 'assign_repair': True,
+        }
+        updated = self.post(added['details_url'], {'maintenance_defects': [row]}, client=primary_client)
+        self.assertEqual(updated.status_code, 200, updated.content)
+        task = DefectRepair.objects.get(pk=updated.json()['maintenance_defects'][0]['repair_id'])
+
+        drive = self.enterContext(patch('mobileApp.repair_evidence.EvidenceDrive')).return_value
+        drive.reserve.side_effect = lambda count: [uuid4().hex for _ in range(count)]
+        self.enterContext(patch('mobileApp.repair_views.EvidenceDrive', return_value=drive))
+        drive.download.return_value = b'repair-jpeg'
+
+        inbox = reverse('notifications')
+        submit = reverse('submit_repair', args=[task.pk])
+        review = reverse('review_repair', args=[task.pk])
+        self.assertRedirects(worker_client.post(submit, {
+            'attempt': '0',
+            'title': 'Cambio rodamiento',
+            'performed_on': '2026-11-26',
+            'description': 'Instalado nuevo rodamiento',
+            'images': self.evidence(),
+        }), inbox)
+        task.refresh_from_db()
+        inspect_recipients = set(
+            task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).values_list('recipient_id', flat=True)
+        )
+        self.assertSetEqual(inspect_recipients, {primary.pk, self.admin.pk})
+
+        photo_url = reverse('repair_image', args=[task.photos.first().pk])
+        for client in (primary_client, admin_client):
+            page = client.get(inbox)
+            self.assertContains(page, review)
+            self.assertContains(page, 'Revisar reporte')
+            self.assertEqual(client.get(photo_url).status_code, 200)
+        self.assertNotContains(unrelated_client.get(inbox), review)
+        self.assertEqual(unrelated_client.get(photo_url).status_code, 404)
+        self.assertEqual(unrelated_client.post(review, {'attempt': '1', 'repair_decision': 'accept'}).status_code, 404)
+
+        # Chosen supervisor (not primary assigner) rejects -> clears INSPECT cards for BOTH supervisors.
+        self.assertRedirects(admin_client.post(review, {
+            'attempt': '1', 'repair_decision': 'reject', 'repair_feedback': 'Ajustar holgura',
+        }), inbox)
+        self.assertFalse(task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).exists())
+        for client in (primary_client, admin_client):
+            self.assertNotContains(client.get(inbox), 'Revisar reporte')
+        worker_inbox = worker_client.get(inbox)
+        self.assertContains(worker_inbox, 'Ajustar holgura')
+        self.assertContains(worker_inbox, 'Ana Rojas')
+
+        # Resubmit and let primary administrator accept -> clears both inboxes and detaches defect.
+        self.assertRedirects(worker_client.post(submit, {
+            'attempt': '1', 'title': 'Rodamiento recalibrado', 'performed_on': '2026-11-26', 'description': 'Listo',
+        }), inbox)
+        self.assertSetEqual(
+            set(task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).values_list('recipient_id', flat=True)),
+            {primary.pk, self.admin.pk},
+        )
+        self.assertRedirects(primary_client.post(review, {'attempt': '2', 'repair_decision': 'accept'}), inbox)
+        task.refresh_from_db()
+        self.assertEqual(task.status, DefectRepair.Status.DONE)
+        self.assertFalse(task.notices.filter(kind=MaintenanceNotification.Kind.INSPECT).exists())
+        for client in (primary_client, admin_client):
+            self.assertNotContains(client.get(inbox), 'Revisar reporte')
+        self.assertContains(worker_client.get(inbox), 'confirmado por Carlos Principal')
+
 
 class OverdueNotificationMigrationTests(TransactionTestCase):
     def test_migration_consolidates_existing_alerts_and_preserves_replies_and_reminders(self):
