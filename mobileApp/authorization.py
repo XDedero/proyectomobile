@@ -211,6 +211,7 @@ def capabilities(user, plan=None):
                   can_delete_plan=delete, can_delete_pdf_plan=delete,
                   can_view=active, can_import=active if profile is not None else bool(create),
                   can_create=bool(create), can_administer=admin,
+                  can_manage_inventory=admin, can_view_inventory=active,
                   can_create_category=admin or bool(profile and profile.role == 'worker' and active),
                   can_history=bool(create), can_export=bool(create))
     if plan is not None:

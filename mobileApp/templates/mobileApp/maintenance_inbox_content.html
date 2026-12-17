@@ -16,6 +16,7 @@
             <p class="fw-semibold mb-1">{{ report.title }}</p>
             <p class="small mb-2"><strong>{{ report.responsible_name }}</strong> · {{ report.button_name }} · Plano {{ report.plan_name }} · {{ report.created_at|date:'d-m-Y' }}</p>
             {% if report.description %}<p style="white-space: pre-wrap">{{ report.description }}</p>{% endif %}
+            {% include 'mobileApp/spare_part_usage_list.html' with parts=report.active_parts %}
             {% if report.drive_images %}
               <div class="row row-cols-2 row-cols-sm-3 g-2 mb-3">
                 {% for image in report.drive_images %}
@@ -66,6 +67,14 @@
       {% elif item.kind == 'update' %}
         <p>{{ item.message }}</p>
         <a class="btn btn-primary btn-sm" href="{% url 'index' %}?actualizar=1">Actualizar</a>
+      {% elif item.kind == 'low_stock' %}
+        <div class="d-flex flex-wrap gap-2 mb-2">
+          <span class="badge text-bg-warning text-dark">Stock bajo</span>
+          {% if item.category_name %}<span class="badge text-bg-light border">{{ item.category_name }}</span>{% endif %}
+        </div>
+        {% if item.title %}<p class="fw-semibold mb-1">{{ item.title }}</p>{% endif %}
+        <p class="mb-2" style="white-space: pre-wrap">{{ item.message }}</p>
+        <a class="btn btn-outline-primary btn-sm" href="{% url 'index' %}?inventario=1" data-open-spare-inventory>Ver inventario de repuestos</a>
       {% elif item.repair_id %}
         {% include 'mobileApp/repair_notice.html' with task=item.repair %}
       {% elif item.kind == 'defect' %}
@@ -82,7 +91,8 @@
           {% if item.message %}<p class="mb-2">{{ item.message }}</p>{% endif %}
           {% if item.latest %}
             <p class="fw-semibold mb-1">{{ item.latest.title }} · {{ item.latest.performed_on|date:'d-m-Y' }}</p>
-            {% if item.latest.description %}<p class="mb-0" style="white-space: pre-wrap">{{ item.latest.description }}</p>{% endif %}
+            {% if item.latest.description %}<p class="mb-2" style="white-space: pre-wrap">{{ item.latest.description }}</p>{% endif %}
+            {% include 'mobileApp/spare_part_usage_list.html' with parts=item.latest.used_parts %}
           {% endif %}
         {% endif %}
       {% elif item.kind == 'reply' %}
@@ -107,6 +117,7 @@
                 <input type="file" id="images-{{ item.pk }}" class="form-control" name="images" multiple
                        accept="image/jpeg,image/png,image/webp" aria-describedby="image-help-{{ item.pk }}">
                 <p id="image-help-{{ item.pk }}" class="form-text mt-1">Hasta 3 imágenes JPG, PNG o WebP de 5 MB cada una.</p>
+                {% include 'mobileApp/spare_part_picker_field.html' with category_id=item.button_category_id category_name=item.button_category_name %}
                 <button type="submit" class="btn btn-primary btn-sm">Enviar a revisión</button>
               </form>
             </details>

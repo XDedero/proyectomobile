@@ -84,6 +84,7 @@
             }
             if (adminLink) adminLink.hidden = next.dataset.canReply !== 'true';
             showStatus();
+            document.dispatchEvent(new CustomEvent('inbox-content-updated'));
         } catch {
             if (current() && !content) showStatus('No se pudo cargar el buzón.', true);
         } finally {

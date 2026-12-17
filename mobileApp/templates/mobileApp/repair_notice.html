@@ -27,6 +27,7 @@
             <label class="d-block mb-3">Imágenes de la mantención (opcional, hasta 3)<input class="form-control" type="file" name="maintenance_images" accept="image/jpeg,image/png,image/webp" multiple></label>
           </fieldset>
         {% endif %}
+        {% include 'mobileApp/spare_part_picker_field.html' with category_id=item.button_category_id category_name=item.button_category_name %}
         <button type="submit" class="btn btn-primary">Enviar a revisión</button>
         <button type="button" class="btn btn-light" data-close-dialog>Cancelar</button>
       </form>
@@ -68,6 +69,7 @@
           <label class="d-block mt-2" data-feedback hidden>Motivo del rechazo de la mantención (opcional)<textarea class="form-control" name="maintenance_feedback" maxlength="2000"></textarea></label>
         </fieldset>
       {% endif %}
+      {% include 'mobileApp/spare_part_usage_list.html' with parts=task.active_parts %}
       <button type="submit" class="btn btn-primary">Confirmar revisión</button>
       <button type="button" class="btn btn-light" data-close-dialog>Cancelar</button>
     </form>

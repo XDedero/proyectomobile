@@ -90,7 +90,9 @@ def button_details(request, kind, button_id):
         with TemplateReader() as reader:
             rows = effective_descriptions(button, reader)
     latest = LatestMaintenance.objects.filter(pk=button.maintenance_key).values(
-        'title', 'description', 'performed_on').first() if button.maintenance_key else None
+        'title', 'description', 'performed_on', 'used_parts').first() if button.maintenance_key else None
+    if latest and not latest.get('used_parts'):
+        latest.pop('used_parts', None)
     if latest:
         schedule = {name: getattr(button, name) for name in (
             'last_maintenance', 'next_maintenance', 'maintenance_interval', 'maintenance_unit')}

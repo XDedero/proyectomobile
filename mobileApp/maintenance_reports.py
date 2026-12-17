@@ -13,6 +13,7 @@ from .maintenance_alerts import ACTION_KINDS, account_name, current_buttons, rec
 from .maintenance_assignments import eligible_users, roles_for_button
 from .maintenance_storage import EvidenceDrive, EvidenceUnavailable
 from .models import LatestMaintenance, MaintenanceNotification, MaintenanceSubmission, PdfMarker
+from .spare_parts import apply_maintenance_parts, confirm_maintenance_parts, restore_maintenance_parts
 
 
 OPEN_STATUSES = (MaintenanceSubmission.Status.UPLOADING, MaintenanceSubmission.Status.PENDING)
@@ -36,7 +37,7 @@ def button_users(button):
 
 
 @transaction.atomic
-def reserve_report(user, notice, title, description):
+def reserve_report(user, notice, title, description, used_parts=None):
     button = published_button(notice.maintenance_key, lock=True)
     if notice.button_deleted or notice.recipient_id != user.pk or notice.responsible_id != user.pk:
         raise PermissionDenied
@@ -49,16 +50,31 @@ def reserve_report(user, notice, title, description):
         raise ValidationError('La mantención necesita un supervisor. Pide a un administrador que lo asigne.')
     if MaintenanceSubmission.objects.filter(maintenance_key=notice.maintenance_key, status__in=OPEN_STATUSES).exists():
         raise ValidationError('Ya hay un reporte de esta mantención en revisión.')
-    return MaintenanceSubmission.objects.create(
+    report = MaintenanceSubmission.objects.create(
         maintenance_key=notice.maintenance_key, submitted_by=user,
         status=MaintenanceSubmission.Status.UPLOADING,
         title=title, description=description, last_maintenance=notice.last_maintenance,
         due_date=notice.due_date, plan_name=notice.plan_name, button_name=notice.button_name,
         responsible_name=notice.responsible_name,
     )
+    if used_parts:
+        apply_maintenance_parts(
+            used_parts,
+            actor=user,
+            submission=report,
+            maintenance_key=notice.maintenance_key,
+            note=f'Mantención: {notice.button_name} ({notice.plan_name})',
+        )
+    return report
 
 
-def mark_for_cleanup(report):
+@transaction.atomic
+def mark_for_cleanup(report, *, actor=None):
+    restore_maintenance_parts(
+        submission=report,
+        actor=actor,
+        note=f'Devolución de mantención: {report.button_name}'.strip(),
+    )
     MaintenanceNotification.objects.filter(review_report=report).delete()
     MaintenanceSubmission.objects.filter(pk=report.pk).update(
         status=MaintenanceSubmission.Status.CLEANUP, submitted_by=None,
@@ -133,18 +149,21 @@ def upload_evidence(report, images):
             if button:
                 responsible, supervisors = button_users(button)
                 touch_inboxes(sync_review_notices(report, supervisors) | {user.pk for user in responsible})
+    except ValidationError:
+        mark_for_cleanup(report)
+        raise
     except EvidenceUnavailable:
         mark_for_cleanup(report)
         cleanup_report(report, drive)
         raise
 
 
-def confirm_button_maintenance(button, performed_on, title, description, worker_id, worker_name, name, affected):
+def confirm_button_maintenance(button, performed_on, title, description, worker_id, worker_name, name, affected, used_parts=None):
     next_due = (next_date(performed_on, button.maintenance_interval, button.maintenance_unit)
                 if button.maintenance_interval else None)
     LatestMaintenance.objects.update_or_create(
         maintenance_key=button.maintenance_key,
-        defaults=dict(title=title, description=description, performed_on=performed_on),
+        defaults=dict(title=title, description=description, performed_on=performed_on, used_parts=used_parts or []),
     )
     if next_due:
         button.last_maintenance = performed_on
@@ -186,9 +205,10 @@ def review_report(report, reviewer, *, accept):
     if accept:
         if not same_cycle:
             raise ValidationError('La programación cambió. Rechaza este reporte para cerrar la revisión.')
+        confirmed_parts = confirm_maintenance_parts(submission=report)
         performed_on = timezone.localdate(report.created_at)
         confirm_button_maintenance(button, performed_on, report.title, report.description, report.submitted_by_id,
-                                   report.responsible_name, report.button_name, affected)
+                                   report.responsible_name, report.button_name, affected, used_parts=confirmed_parts)
     elif button.next_maintenance and report.submitted_by in responsible:
         active_notices(button).filter(recipient=report.submitted_by).delete()
         MaintenanceNotification.objects.create(
@@ -197,7 +217,7 @@ def review_report(report, reviewer, *, accept):
             last_maintenance=button.last_maintenance, due_date=button.next_maintenance, plan_name=button.plan.name,
             button_name=report.button_name, day=timezone.localdate(),
         )
-    mark_for_cleanup(report)
+    mark_for_cleanup(report, actor=reviewer)
     touch_inboxes(affected)
     transaction.on_commit(push_worker_wakeup.set)
     return report
@@ -284,10 +304,10 @@ def cleanup_reports():
     from .repair_evidence import cleanup_repair_evidence
     cleanup_repair_evidence()
     cutoff = timezone.now() - timedelta(hours=1)
-    MaintenanceSubmission.objects.filter(
+    for stale in MaintenanceSubmission.objects.filter(
         status=MaintenanceSubmission.Status.UPLOADING, created_at__lt=cutoff,
-    ).update(status=MaintenanceSubmission.Status.CLEANUP, title='', description='', submitted_by=None,
-             plan_name='', button_name='', responsible_name='')
+    ):
+        mark_for_cleanup(stale)
     queue = MaintenanceSubmission.objects.filter(status=MaintenanceSubmission.Status.CLEANUP).order_by('created_at')
     reports = list(queue[:20])
     if not reports:

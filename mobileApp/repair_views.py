@@ -5,7 +5,7 @@ from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -18,10 +18,12 @@ from .device_push import push_worker_wakeup, reset_push
 from .maintenance_alerts import touch_inboxes
 from .maintenance_reports import button_users, confirm_button_maintenance, published_button
 from .maintenance_storage import EvidenceDrive, EvidenceUnavailable, prepared_images
-from .models import (DefectRepair, LatestMaintenance, MaintenanceNotification, PdfMarker,
-                     PdfPlan, RepairEvidence, ResolvedDefect)
+from .models import (DefectRepair, LatestMaintenance, MaintenanceNotification, MaintenancePartUsage,
+                     PdfMarker, PdfPlan, RepairEvidence, ResolvedDefect)
 from .pwa import asset_version
 from .repair_evidence import release_evidence, stage_evidence
+from .spare_parts import (apply_maintenance_parts, confirm_maintenance_parts, parse_parts_payload,
+                          restore_maintenance_parts, validate_parts_availability)
 from .tenant_runtime import workspace
 
 
@@ -81,6 +83,8 @@ def submit_repair(request, repair_id):
             maintenance_title = text_field(request.POST, 'maintenance_title', 120)
             maintenance_description = text_field(request.POST, 'maintenance_description', 2000)
             images.extend((True, photo) for photo in prepared_images(request.FILES.getlist('maintenance_images')))
+        used_parts = parse_parts_payload(request.POST.get('used_parts'))
+        validate_parts_availability(used_parts)
         staged = stage_evidence(images)
         with transaction.atomic():
             task = get_object_or_404(tasks.select_for_update())
@@ -95,6 +99,14 @@ def submit_repair(request, repair_id):
             task.performed_on = performed_on
             task.status = DefectRepair.Status.REVIEW
             task.save()
+            if used_parts:
+                apply_maintenance_parts(
+                    used_parts,
+                    actor=request.user,
+                    repair=task,
+                    maintenance_key=task.maintenance_key,
+                    note=f'Arreglo {task.piece}: {task.button_name}',
+                )
             attached = RepairEvidence.objects.filter(pk__in=staged, repair=None).update(repair=task)
             if attached != len(staged):
                 raise ValidationError('Las imágenes caducaron. Vuelve a enviar el reporte.')
@@ -150,6 +162,9 @@ def review_repair(request, repair_id):
             current_attempt(request, task, DefectRepair.Status.REVIEW)
             fixed = decision(request.POST, 'repair_decision')
             task.repair_feedback = '' if fixed else text_field(request.POST, 'repair_feedback', 2000, False)
+            confirmed_parts = confirm_maintenance_parts(repair=task) if fixed else []
+            if not fixed:
+                restore_maintenance_parts(repair=task, actor=request.user, note=f'Arreglo rechazado: {task.piece}')
             if task.maintenance_result == 'pending':
                 maintained = decision(request.POST, 'maintenance_decision')
                 task.maintenance_feedback = '' if maintained else text_field(request.POST, 'maintenance_feedback', 2000, False)
@@ -164,7 +179,7 @@ def review_repair(request, repair_id):
                         affected.update(pk for pk in (task.assignee_id, task.assigned_by_id) if pk)
                         confirm_button_maintenance(button, task.performed_on, task.maintenance_title,
                                                    task.maintenance_description, task.assignee_id, task.assignee_name,
-                                                   task.button_name, affected)
+                                                   task.button_name, affected, used_parts=confirmed_parts)
                         touch_inboxes(affected)
                 task.maintenance_result = 'accepted' if maintained else 'rejected'
             task.status = DefectRepair.Status.DONE if fixed else DefectRepair.Status.OPEN
@@ -191,6 +206,7 @@ def decline_repair(request, repair_id):
     key = get_object_or_404(tasks.only('maintenance_key')).maintenance_key
     published_button(key, lock=True)
     task = get_object_or_404(tasks.select_for_update())
+    restore_maintenance_parts(repair=task, actor=request.user, note=f'Arreglo declinado: {task.piece}')
     detach_defect(task, resolved=False)
     release_evidence(task)
     if task.assigned_by_id:
@@ -223,7 +239,11 @@ def repair_image(request, photo_id):
 def repair_history(request):
     user_allowed(request.user)
     admin = is_administrator(request.user)
-    tasks = DefectRepair.objects.filter(status=DefectRepair.Status.DONE)
+    tasks = DefectRepair.objects.filter(status=DefectRepair.Status.DONE).prefetch_related(
+        Prefetch('part_usages',
+                 queryset=MaintenancePartUsage.objects.filter(status=MaintenancePartUsage.Status.APPLIED),
+                 to_attr='applied_parts'),
+    )
     if not admin:
         accessible = Q(assignee=request.user) | Q(plan_key__in=visible_plans(request.user, PdfPlan.objects.all()).values('cloud_key'))
         tasks = tasks.filter(accessible)
