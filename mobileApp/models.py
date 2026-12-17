@@ -54,13 +54,6 @@ class Company(models.Model):
                                    name='company_only_legacy_active'),
         ]
 
-    def clean_fields(self, exclude=None):
-        self.name = self.normalize_name(self.name)
-        self.code = self.normalize_name(self.code)
-        if self.name:
-            self.name_key = self.name.casefold()
-        super().clean_fields(exclude=exclude)
-
     def clean(self):
         from .accounts import normalize_rut
         super().clean()
@@ -140,13 +133,6 @@ class UserProfile(models.Model):
             models.CheckConstraint(condition=models.Q(is_primary_administrator=False) | models.Q(role='administrator'),
                                    name='primary_must_be_administrator'),
         ]
-
-    def clean_fields(self, exclude=None):
-        self.name = self.normalize_name(self.name)
-        self.code = self.normalize_name(self.code)
-        if self.name:
-            self.name_key = self.name.casefold()
-        super().clean_fields(exclude=exclude)
 
     def clean(self):
         from .accounts import normalize_rut
