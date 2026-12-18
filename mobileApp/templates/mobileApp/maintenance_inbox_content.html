@@ -21,7 +21,8 @@
               <div class="row row-cols-2 row-cols-sm-3 g-2 mb-3">
                 {% for image in report.drive_images %}
                   <div class="col">
-                    <a href="{% url 'maintenance_image' report.pk forloop.counter %}" target="_blank" rel="noopener" class="d-block">
+                    <a href="{% url 'maintenance_image' report.pk forloop.counter %}" class="d-block"
+                       data-evidence-preview data-evidence-title="Imagen {{ forloop.counter }} de {{ report.drive_images|length }} · {{ report.button_name }}">
                       <img class="img-thumbnail w-100" style="height: 9rem; object-fit: contain" loading="lazy"
                            src="{% url 'maintenance_image' report.pk forloop.counter %}" alt="Ver imagen {{ forloop.counter }} de la mantención">
                     </a>

@@ -75,12 +75,13 @@ def reserve_report(user, notice, title, description, used_parts=None):
 
 
 @transaction.atomic
-def mark_for_cleanup(report, *, actor=None):
-    restore_maintenance_parts(
-        submission=report,
-        actor=actor,
-        note=f'Devolución de mantención: {report.button_name or ""}'.strip(),
-    )
+def mark_for_cleanup(report, *, actor=None, restore_parts=True):
+    if restore_parts:
+        restore_maintenance_parts(
+            submission=report,
+            actor=actor,
+            note=f'Devolución de mantención: {report.button_name or ""}'.strip(),
+        )
     MaintenanceNotification.objects.filter(review_report=report).delete()
     MaintenanceSubmission.objects.filter(pk=report.pk).update(
         status=MaintenanceSubmission.Status.CLEANUP, submitted_by=None,
@@ -245,20 +246,23 @@ def review_report(report, reviewer, *, accept):
             from . import live_plans
 
             live_plans.changed(button.plan, reviewer)
-    elif button and button.next_maintenance and report.submitted_by in responsible:
-        active_notices(button).filter(recipient=report.submitted_by).delete()
-        retry_notice, _ = MaintenanceNotification.objects.update_or_create(
-            kind=MaintenanceNotification.Kind.RETRY, maintenance_key=button.maintenance_key,
-            recipient=report.submitted_by,
-            defaults=dict(
-                responsible=report.submitted_by, responsible_name=(report.responsible_name or '')[:301],
-                last_maintenance=button.last_maintenance, due_date=button.next_maintenance,
-                plan_name=(button.plan.name or '')[:255], button_name=(report.button_name or 'Botón')[:255],
-                day=timezone.localdate(), button_deleted=False,
-            ),
-        )
-        reset_push(MaintenanceNotification.objects.filter(pk=retry_notice.pk))
-    mark_for_cleanup(report, actor=reviewer)
+    else:
+        # Spare parts physically consumed in a submitted maintenance stay deducted even if rejected.
+        confirm_maintenance_parts(submission=report)
+        if button and button.next_maintenance and report.submitted_by in responsible:
+            active_notices(button).filter(recipient=report.submitted_by).delete()
+            retry_notice, _ = MaintenanceNotification.objects.update_or_create(
+                kind=MaintenanceNotification.Kind.RETRY, maintenance_key=button.maintenance_key,
+                recipient=report.submitted_by,
+                defaults=dict(
+                    responsible=report.submitted_by, responsible_name=(report.responsible_name or '')[:301],
+                    last_maintenance=button.last_maintenance, due_date=button.next_maintenance,
+                    plan_name=(button.plan.name or '')[:255], button_name=(report.button_name or 'Botón')[:255],
+                    day=timezone.localdate(), button_deleted=False,
+                ),
+            )
+            reset_push(MaintenanceNotification.objects.filter(pk=retry_notice.pk))
+    mark_for_cleanup(report, actor=reviewer, restore_parts=False)
     touch_inboxes(affected)
     transaction.on_commit(push_worker_wakeup.set)
     return report
@@ -322,7 +326,10 @@ def archive_deleted_button(button):
                     plan_name=button.plan.name, day=timezone.localdate(),
                 )
     if report:
-        mark_for_cleanup(report)
+        uploading = report.status == report.Status.UPLOADING
+        if not uploading:
+            confirm_maintenance_parts(submission=report)
+        mark_for_cleanup(report, restore_parts=uploading)
     values = {'button_deleted': True}
     if text:
         values.update(title=text.title, description=text.description)

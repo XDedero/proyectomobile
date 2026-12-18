@@ -235,22 +235,25 @@ class SparePartsInventoryTests(TestCase):
         self.assertContains(admin_inbox, 'Rodamiento Principal (R-100)')
         self.assertContains(admin_inbox, '×2')
 
-        # Reject returns deducted stock atomically
+        # Reject keeps physically consumed stock deducted (no reversal)
         pending = MaintenanceSubmission.objects.get()
         self.admin_client.post(reverse('decide_maintenance', args=[pending.pk]), {'decision': 'reject'})
         mandatory.refresh_from_db()
         optional_no_alert.refresh_from_db()
-        self.assertEqual(mandatory.stock, 5)
-        self.assertEqual(optional_no_alert.stock, 3)
-        self.assertTrue(SparePartMovement.objects.filter(
-            spare_part=mandatory, movement_type=SparePartMovement.MovementType.REVERSAL, delta=2,
+        self.assertEqual(mandatory.stock, 3)
+        self.assertEqual(optional_no_alert.stock, 1)
+        self.assertFalse(SparePartMovement.objects.filter(
+            spare_part=mandatory, movement_type=SparePartMovement.MovementType.REVERSAL,
         ).exists())
+        self.assertEqual(MaintenancePartUsage.objects.filter(
+            maintenance_key=button.maintenance_key, status=MaintenancePartUsage.Status.APPLIED,
+        ).count(), 3)
 
-        # Resubmit consuming 3 of mandatory -> drops to 2 (== min_stock=2) -> triggers low_stock alert for admins
+        # Resubmit consuming 1 more unit of mandatory -> drops to 2 (== min_stock=2) -> triggers low_stock alert for admins
         retry = MaintenanceNotification.objects.get(recipient=self.worker, kind=MaintenanceNotification.Kind.RETRY)
         self.worker_client.post(reverse('submit_maintenance', args=[retry.pk]), {
             'title': 'Mantención final',
-            'used_parts': json.dumps([{'spare_part_id': mandatory.pk, 'quantity': 3}]),
+            'used_parts': json.dumps([{'spare_part_id': mandatory.pk, 'quantity': 1}]),
         })
         mandatory.refresh_from_db()
         self.assertEqual(mandatory.stock, 2)
@@ -270,7 +273,7 @@ class SparePartsInventoryTests(TestCase):
         latest = LatestMaintenance.objects.get(pk=button.maintenance_key)
         self.assertEqual(len(latest.used_parts), 1)
         self.assertEqual(latest.used_parts[0]['name'], 'Rodamiento Principal')
-        self.assertEqual(latest.used_parts[0]['quantity'], 3)
+        self.assertEqual(latest.used_parts[0]['quantity'], 1)
 
         details = self.worker_client.get(marker['details_url']).json()
         self.assertEqual(details['latest_maintenance']['used_parts'][0]['name'], 'Rodamiento Principal')
@@ -283,7 +286,7 @@ class SparePartsInventoryTests(TestCase):
         self.assertEqual(latest.used_parts[0]['name'], 'Rodamiento Principal')
         self.assertEqual(MaintenancePartUsage.objects.filter(
             maintenance_key=button.maintenance_key, status=MaintenancePartUsage.Status.APPLIED,
-        ).count(), 1)
+        ).count(), 4)
 
     def test_low_stock_alert_deduplication_and_rearm_on_restock(self):
         res = self.create_part(name='Filtro aceite', is_mandatory=False, stock=5, min_stock=2, alert_enabled=True)
@@ -325,7 +328,7 @@ class SparePartsInventoryTests(TestCase):
         }).json()['marker']
         button = PdfMarker.objects.get(pk=marker['id'])
         part = SparePart.objects.create(
-            name='Relay térmico', is_mandatory=True, stock=4, min_stock=1, alert_enabled=True, category=self.motors,
+            name='Relay térmico', is_mandatory=True, stock=5, min_stock=1, alert_enabled=True, category=self.motors,
         )
 
         repair = DefectRepair.objects.create(
@@ -355,9 +358,9 @@ class SparePartsInventoryTests(TestCase):
             'used_parts': json.dumps([{'spare_part_id': part.pk, 'quantity': 2}]),
         })
         part.refresh_from_db()
-        self.assertEqual(part.stock, 2)
+        self.assertEqual(part.stock, 3)
 
-        # Admin rejects repair -> stock restores to 4
+        # Admin rejects repair -> stock stays deducted at 3 (no reversal)
         repair.refresh_from_db()
         self.admin_client.post(reverse('review_repair', args=[repair.pk]), {
             'attempt': str(repair.attempt),
@@ -365,9 +368,12 @@ class SparePartsInventoryTests(TestCase):
             'maintenance_decision': 'reject',
         })
         part.refresh_from_db()
-        self.assertEqual(part.stock, 4)
+        self.assertEqual(part.stock, 3)
+        self.assertFalse(SparePartMovement.objects.filter(
+            spare_part=part, movement_type=SparePartMovement.MovementType.REVERSAL,
+        ).exists())
 
-        # Worker resubmits and admin accepts -> confirms usage & populates LatestMaintenance and repair_history
+        # Worker resubmits using 2 more and admin accepts -> confirms usage & populates LatestMaintenance and repair_history
         repair.refresh_from_db()
         self.worker_client.post(reverse('submit_repair', args=[repair.pk]), {
             'attempt': str(repair.attempt),
@@ -377,7 +383,7 @@ class SparePartsInventoryTests(TestCase):
             'full_maintenance': 'on',
             'maintenance_title': 'Mantención completa OK',
             'maintenance_description': 'Pruebas Ok',
-            'used_parts': json.dumps([{'spare_part_id': part.pk, 'quantity': 3}]),
+            'used_parts': json.dumps([{'spare_part_id': part.pk, 'quantity': 2}]),
         })
         repair.refresh_from_db()
         self.admin_client.post(reverse('review_repair', args=[repair.pk]), {
@@ -391,7 +397,7 @@ class SparePartsInventoryTests(TestCase):
         self.assertEqual(LatestMaintenance.objects.get(pk=button.maintenance_key).used_parts[0]['name'], 'Relay térmico')
         history_html = self.admin_client.get(reverse('repair_history'))
         self.assertContains(history_html, 'Relay térmico')
-        self.assertContains(history_html, '×3')
+        self.assertContains(history_html, '×2')
 
         # Another repair submitted and declined returns stock before deletion
         repair2 = DefectRepair.objects.create(

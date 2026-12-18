@@ -49,7 +49,8 @@
         <legend class="h6">Arreglo · {{ task.title }}</legend>
         <p>{{ task.description|linebreaksbr }}</p>
         {% for photo in task.evidence %}{% if not photo.maintenance %}
-          <a href="{% url 'repair_image' photo.pk %}" target="_blank" rel="noopener">Ver imagen del arreglo</a>
+          <a class="d-inline-block mb-2" href="{% url 'repair_image' photo.pk %}"
+             data-evidence-preview data-evidence-title="Imagen del arreglo · {{ task.piece }}">Ver imagen del arreglo</a>
         {% endif %}{% endfor %}
         <label class="d-block">Decisión del arreglo
           <select class="form-select" name="repair_decision" required><option value="">Elegir</option><option value="accept">Aprobar arreglo</option><option value="reject">Rechazar arreglo</option></select>
@@ -61,7 +62,8 @@
           <legend class="h6">Mantención general · {{ task.maintenance_title }}</legend>
           <p>{{ task.maintenance_description|linebreaksbr }}</p>
           {% for photo in task.evidence %}{% if photo.maintenance %}
-            <a class="d-block" href="{% url 'repair_image' photo.pk %}" target="_blank" rel="noopener">Ver foto de mantención {{ forloop.counter }}</a>
+            <a class="d-block mb-2" href="{% url 'repair_image' photo.pk %}"
+               data-evidence-preview data-evidence-title="Foto de mantención {{ forloop.counter }} · {{ task.button_name }}">Ver foto de mantención {{ forloop.counter }}</a>
           {% endif %}{% endfor %}
           <label class="d-block">Decisión de la mantención
             <select class="form-select" name="maintenance_decision" required><option value="">Elegir</option><option value="accept">Aprobar mantención</option><option value="reject">Rechazar mantención</option></select>

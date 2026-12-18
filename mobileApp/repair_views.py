@@ -24,7 +24,7 @@ from .models import (DefectRepair, LatestMaintenance, MaintenanceNotification, M
 from .pwa import asset_version
 from .repair_evidence import release_evidence, stage_evidence
 from .spare_parts import (apply_maintenance_parts, confirm_maintenance_parts, parse_parts_payload,
-                          restore_maintenance_parts, validate_parts_availability)
+                          restore_maintenance_parts, usage_summary_rows, validate_parts_availability)
 from .tenant_runtime import workspace
 
 
@@ -195,9 +195,10 @@ def review_repair(request, repair_id):
             current_attempt(request, task, DefectRepair.Status.REVIEW)
             fixed = decision(request.POST, 'repair_decision')
             task.repair_feedback = '' if fixed else text_field(request.POST, 'repair_feedback', 2000, False)
-            confirmed_parts = confirm_maintenance_parts(repair=task) if fixed else []
-            if not fixed:
-                restore_maintenance_parts(repair=task, actor=request.user, note=f'Arreglo rechazado: {task.piece}')
+            confirm_maintenance_parts(repair=task)
+            confirmed_parts = usage_summary_rows(
+                task.part_usages.filter(status=MaintenancePartUsage.Status.APPLIED).order_by('pk')
+            )
             reviewer_ids = {reviewer.pk for reviewer in reviewers}
             if task.maintenance_result == 'pending':
                 maintained = decision(request.POST, 'maintenance_decision')

@@ -872,8 +872,12 @@ class MaintenanceTests(TestCase):
                 set(MaintenanceNotification.objects.filter(review_report=report).values_list('recipient_id', flat=True)),
                 {primary.pk, self.admin.pk},
             )
-            self.assertContains(primary_client.get(inbox), 'Mantención bomba norte')
-            self.assertContains(admin_client.get(inbox), 'Mantención bomba norte')
+            primary_inbox = primary_client.get(inbox)
+            admin_inbox = admin_client.get(inbox)
+            self.assertContains(primary_inbox, 'Mantención bomba norte')
+            self.assertContains(primary_inbox, 'data-evidence-preview')
+            self.assertContains(admin_inbox, 'Mantención bomba norte')
+            self.assertContains(admin_inbox, 'data-evidence-preview')
             self.assertNotContains(unrelated_client.get(inbox), 'Mantención bomba norte')
 
             image_url = reverse('maintenance_image', args=[report.pk, 1])
@@ -899,7 +903,7 @@ class MaintenanceTests(TestCase):
             )
             self.assertRedirects(admin_client.post(decide_url, {'decision': 'reject'}), inbox)
             part.refresh_from_db()
-            self.assertEqual(part.stock, 4)
+            self.assertEqual(part.stock, 3)
             self.assertFalse(MaintenanceSubmission.objects.exists())
             self.assertNotContains(primary_client.get(inbox), 'Mantención bomba norte')
             self.assertNotContains(admin_client.get(inbox), 'Mantención bomba norte')
@@ -923,7 +927,7 @@ class MaintenanceTests(TestCase):
         self.assertRedirects(stale, inbox)
         self.assertContains(stale, 'Esta mantención ya fue revisada o ya no está disponible.')
         part.refresh_from_db()
-        self.assertEqual(part.stock, 2)
+        self.assertEqual(part.stock, 1)
 
     def test_repair_confirmation_reaches_primary_and_chosen_supervisor_max_two(self):
         primary = get_user_model().objects.create_superuser('principal-arr', first_name='Carlos', last_name='Principal')
@@ -977,6 +981,7 @@ class MaintenanceTests(TestCase):
             page = client.get(inbox)
             self.assertContains(page, review)
             self.assertContains(page, 'Revisar reporte')
+            self.assertContains(page, 'data-evidence-preview')
             self.assertEqual(client.get(photo_url).status_code, 200)
         self.assertNotContains(unrelated_client.get(inbox), review)
         self.assertEqual(unrelated_client.get(photo_url).status_code, 404)

@@ -14,10 +14,83 @@
         ? document.documentElement.dataset.sessionUser || directUser || ''
         : String(appState.user?.id || '');
     const visible = () => !document.hidden && (!panel || panel.open);
+    const plainClick = event => !event.defaultPrevented && event.button === 0 &&
+        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
     let submitting = false;
     let pending = 0;
     let version = 0;
     let reading;
+    let lightboxOpener = null;
+
+    const lightbox = document.createElement('dialog');
+    lightbox.className = 'evidence-lightbox';
+    lightbox.dataset.evidenceLightbox = '';
+    lightbox.setAttribute('aria-labelledby', 'evidenceLightboxTitle');
+    lightbox.innerHTML = `
+      <div class="evidence-lightbox-bar">
+        <button type="button" class="btn btn-light btn-sm" data-evidence-close>← Volver</button>
+        <span id="evidenceLightboxTitle" class="evidence-lightbox-title" data-evidence-caption></span>
+        <button type="button" class="btn-close btn-close-white" data-evidence-close aria-label="Cerrar imagen" title="Cerrar imagen"></button>
+      </div>
+      <div class="evidence-lightbox-stage" data-evidence-stage>
+        <p class="evidence-lightbox-status" data-evidence-status role="status" hidden></p>
+        <img class="evidence-lightbox-img" data-evidence-img alt="">
+      </div>`;
+    inbox.append(lightbox);
+    const lightboxTitle = lightbox.querySelector('[data-evidence-caption]');
+    const lightboxStage = lightbox.querySelector('[data-evidence-stage]');
+    const lightboxStatus = lightbox.querySelector('[data-evidence-status]');
+    const lightboxImg = lightbox.querySelector('[data-evidence-img]');
+
+    function openEvidenceLightbox(link) {
+        lightboxOpener = link;
+        const label = link.dataset.evidenceTitle || link.querySelector('img')?.alt || 'Imagen adjunta';
+        lightboxTitle.textContent = label;
+        lightboxImg.alt = label;
+        lightboxImg.hidden = true;
+        lightboxImg.removeAttribute('src');
+        lightboxStatus.textContent = 'Cargando imagen…';
+        lightboxStatus.hidden = false;
+        lightboxImg.onload = () => {
+            if (!lightbox.open) return;
+            lightboxStatus.hidden = true;
+            lightboxImg.hidden = false;
+        };
+        lightboxImg.onerror = () => {
+            if (!lightbox.open) return;
+            lightboxImg.hidden = true;
+            lightboxStatus.textContent = 'No se pudo cargar la imagen.';
+            lightboxStatus.hidden = false;
+        };
+        if (!lightbox.open) lightbox.showModal();
+        lightboxImg.src = link.href;
+    }
+
+    lightbox.addEventListener('click', event => {
+        if (event.target.closest('[data-evidence-close]') || event.target === lightbox || event.target === lightboxStage) {
+            lightbox.close();
+        }
+    });
+    lightbox.addEventListener('cancel', event => {
+        event.stopPropagation();
+    });
+    lightbox.addEventListener('close', () => {
+        lightboxImg.onload = null;
+        lightboxImg.onerror = null;
+        lightboxImg.hidden = true;
+        lightboxImg.removeAttribute('src');
+        lightboxStatus.hidden = true;
+        lightboxStatus.textContent = '';
+        if (lightboxOpener?.isConnected) lightboxOpener.focus();
+        lightboxOpener = null;
+    });
+
+    inbox.addEventListener('click', event => {
+        const link = event.target.closest('a[data-evidence-preview]');
+        if (!link || !plainClick(event)) return;
+        event.preventDefault();
+        openEvidenceLightbox(link);
+    });
 
     function showError(message = '') {
         error.textContent = message;
@@ -38,7 +111,7 @@
     }
 
     function writing() {
-        return Boolean(body.querySelector('dialog[open], details[open]')) || Array.from(body.querySelectorAll(
+        return Boolean(inbox.querySelector('dialog[open], details[open]')) || Array.from(body.querySelectorAll(
             '[data-maintenance-submit] input:not([type="hidden"]), [data-maintenance-submit] textarea'
         )).some(field => field.value);
     }
@@ -155,6 +228,7 @@
     });
 
     function resetInbox() {
+        if (lightbox.open) lightbox.close();
         version += 1;
         reading?.abort();
         reading = null;
@@ -173,8 +247,6 @@
     }
 
     if (panel && opener) {
-        const plainClick = event => !event.defaultPrevented && event.button === 0 &&
-            !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
         const showPanel = () => {
             panel.showModal();
             prepareDevice();
