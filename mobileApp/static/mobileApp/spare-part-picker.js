@@ -23,6 +23,12 @@
         if (!hidden) return;
         const payload = [];
         for (const [id, entry] of state.selected.entries()) {
+            if (entry.qtyInput?.isConnected) {
+                const raw = parseInt(entry.qtyInput.value, 10);
+                if (Number.isFinite(raw) && raw >= 1) {
+                    entry.quantity = entry.part.stock !== null ? Math.min(raw, Math.max(1, entry.part.stock)) : raw;
+                }
+            }
             payload.push({ spare_part_id: Number(id), quantity: entry.quantity });
         }
         hidden.value = JSON.stringify(payload);
@@ -70,6 +76,13 @@
             if (part.stock !== null) qtyInput.max = String(Math.max(1, part.stock));
             qtyInput.value = String(quantity);
             qtyInput.setAttribute('aria-label', `Cantidad de ${part.name}`);
+            entry.qtyInput = qtyInput;
+            qtyInput.addEventListener('input', () => {
+                const raw = parseInt(qtyInput.value, 10);
+                if (!Number.isFinite(raw) || raw < 1) return;
+                entry.quantity = part.stock !== null ? Math.min(raw, Math.max(1, part.stock)) : raw;
+                syncHiddenInput(picker, state);
+            });
             qtyInput.addEventListener('change', () => {
                 let next = parseInt(qtyInput.value, 10);
                 if (!Number.isFinite(next) || next < 1) next = 1;

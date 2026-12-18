@@ -106,7 +106,7 @@
         const feedback = permissionDialog.querySelector('.plan-permission-status');
         const save = permissionDialog.querySelector('[data-permission-save]');
         list.replaceChildren(); feedback.textContent = 'Cargando usuarios…'; save.disabled = true;
-        permissionDialog.showModal();
+        if (!permissionDialog.open) permissionDialog.showModal();
         try {
             const data = await request(current.plan.permissions_url);
             if (active !== current || appState.user?.id !== user) { permissionDialog.close(); return; }
@@ -622,7 +622,8 @@
                 slowBannerShown = true;
                 showSlowCloudSync('Señal lenta: cargando plano de la nube…');
             }
-            const data = await response.json();
+            const data = await response.json().catch(() => null);
+            if (!data?.plan) return;
             if (active?.plan !== plan || editEpoch !== epoch || current.isBusy?.() || saving || deleting
                 || window.relOffline?.liveSending || window.planSectors?.editing) return;
             applyLivePlan(current, data.plan, data.revision);

@@ -476,3 +476,19 @@ class SparePartsInventoryTests(TestCase):
                     self.assertIn("of=('self',)", line, f'Falta of=(\'self\',) en {filename}: {line}')
         qs = SparePart.objects.select_for_update(of=('self',)).select_related('category').order_by('pk')
         self.assertEqual(qs.query.select_for_update_of, ('self',))
+
+    def test_malformed_id_and_stock_overflow_return_400_not_500(self):
+        from .spare_parts import MAX_PART_QUANTITY
+
+        manage_url = reverse('manage_spare_part')
+        for bad_id in ('abc', True, -1):
+            for action in ('update', 'delete'):
+                response = self.post_json(manage_url, {'action': action, 'id': bad_id, 'name': 'X'})
+                self.assertEqual(response.status_code, 400)
+
+        part = self.create_part(name='Perno overflow', stock=10, min_stock=1).json()['part']
+        overflow = self.post_json(
+            reverse('adjust_spare_part_stock', args=[part['id']]),
+            {'mode': 'restock', 'amount': MAX_PART_QUANTITY * 10},
+        )
+        self.assertEqual(overflow.status_code, 400)

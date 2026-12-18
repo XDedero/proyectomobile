@@ -3,6 +3,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.http import JsonResponse
+from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_http_methods, require_POST
 
 from .authorization import api_permissions, can_manage_plan_permissions, plan_owner_username
@@ -51,7 +52,7 @@ def plan_edit_permissions(request, kind, plan_id):
                 raise ValidationError('Solo puede autorizar trabajadores o administradores activos.')
             rank = {'': 0, PlanEditGrant.Level.SECTOR: 1, PlanEditGrant.Level.ADD: 2, PlanEditGrant.Level.FULL: 3}
             with transaction.atomic():
-                type(plan).objects.select_for_update().get(pk=plan.pk)
+                get_object_or_404(type(plan).objects.select_for_update(), pk=plan.pk)
                 grants = PlanEditGrant.objects.filter(cloud_key=plan.cloud_key)
                 previous = {user_id: (level, sector_id) for user_id, level, sector_id in grants.values_list('user_id', 'level', 'sector_id')}
                 if 'grants' not in data:

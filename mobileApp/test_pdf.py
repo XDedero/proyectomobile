@@ -373,3 +373,26 @@ class PdfModuleTests(TestCase):
         self.assertEqual(reply.status_code, 200, reply.content)
         stale_reply = self.client.post(book['save_url'], payload, content_type='application/json')
         self.assertEqual(stale_reply.status_code, 409)
+
+    def test_storage_errors_and_missing_live_backup_plan_do_not_return_500(self):
+        from unittest.mock import patch
+        from .live_plans import backup
+        from .models import LivePlanState
+
+        plan = self.import_plan()
+        with patch('mobileApp.project_service.open_plan_source', side_effect=OSError('drive read failure')):
+            unavailable = self.client.get(plan['source_url'])
+            self.assertEqual(unavailable.status_code, 503)
+
+        backup(999999)
+        state = LivePlanState.objects.get(pdf_plan_id=plan['id'])
+        with patch.object(PdfPlan.objects, 'select_for_update') as locked:
+            locked.return_value.filter.return_value.first.return_value = None
+            backup(state.pk)
+
+        from django.core.files.storage import FileSystemStorage
+
+        with patch.object(FileSystemStorage, 'delete', side_effect=OSError('storage delete failure')):
+            with self.captureOnCommitCallbacks(execute=True):
+                deleted = self.client.post(plan['delete_url'])
+                self.assertEqual(deleted.status_code, 200)

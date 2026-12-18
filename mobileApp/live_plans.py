@@ -144,7 +144,9 @@ def backup(state_id):
     state = LivePlanState.objects.filter(pk=state_id).first()
     if not state:
         return
-    plan = PdfPlan.objects.select_for_update().get(pk=state.pdf_plan_id)
+    plan = PdfPlan.objects.select_for_update().filter(pk=state.pdf_plan_id).first()
+    if not plan:
+        return
     state.refresh_from_db()
     if state.archived_revision == state.revision:
         return
@@ -221,7 +223,7 @@ def edit(request, view, args, kwargs):
     if not header:
         for related_plan in related:
             if not related_plan.draft_of_id and related_plan.auto_save:
-                type(related_plan).objects.select_for_update().only('pk').get(pk=related_plan.pk)
+                get_object_or_404(type(related_plan).objects.select_for_update().only('pk'), pk=related_plan.pk)
     response = view(request, *args, **kwargs)
     if response.status_code >= 300:
         transaction.set_rollback(True)
@@ -267,12 +269,12 @@ def changes(request, kind, plan_id):
     revision = revision_token(request.user, plan, state=state)
     if request.GET.get('since') == revision:
         return HttpResponse(status=204)
-    full_plan = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by').get(pk=plan.pk)
+    full_plan = get_object_or_404(PdfPlan.objects.select_related('workbook', 'listing', 'imported_by'), pk=plan.pk)
     if full_plan.cloud_origin:
         from .cloud_projects import CloudUnavailable, sync_mobile_workbook
         try:
             if sync_mobile_workbook(full_plan, request.user):
-                full_plan = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by').get(pk=plan.pk)
+                full_plan = get_object_or_404(PdfPlan.objects.select_related('workbook', 'listing', 'imported_by'), pk=plan.pk)
         except (CloudUnavailable, ValidationError):
             pass
     data = pdf_data(full_plan)
@@ -302,10 +304,10 @@ def toggle_auto_save(request, kind, plan_id):
         if not enabled:
             return error_response('El auto guardado es obligatorio en todos los planos y no puede desactivarse.', status=400)
         with transaction.atomic():
-            original = PdfPlan.objects.select_for_update().get(pk=original.pk)
+            original = get_object_or_404(PdfPlan.objects.select_for_update(), pk=original.pk)
             published_dirty = False
             if target_plan.draft_of_id == original.pk and target_plan.draft_user_id == request.user.pk:
-                working = PdfPlan.objects.select_for_update().get(pk=target_plan.pk)
+                working = get_object_or_404(PdfPlan.objects.select_for_update(), pk=target_plan.pk)
                 published_dirty = bool(working.draft_dirty)
                 if published_dirty:
                     original = publish_draft(working, request.user)

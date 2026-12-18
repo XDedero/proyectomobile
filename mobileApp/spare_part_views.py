@@ -17,6 +17,7 @@ from .spare_parts import (
     serialize_part,
     sync_low_stock_alerts,
 )
+from .workbook_service import positive_integer
 
 
 def _category_options():
@@ -79,8 +80,10 @@ def manage_spare_part(request):
             raise ValidationError('La acción indicada no es válida.')
         if not action:
             action = 'update' if part_id else 'create'
-        if action in ('update', 'delete') and not part_id:
-            raise ValidationError('Selecciona un repuesto válido.')
+        if action in ('update', 'delete'):
+            if not part_id:
+                raise ValidationError('Selecciona un repuesto válido.')
+            part_id = positive_integer(part_id, 'Repuesto')
 
         with transaction.atomic():
             if action == 'delete':
@@ -210,6 +213,8 @@ def adjust_spare_part_stock(request, part_id):
                 )
             previous = part.stock
             new_stock = (previous + amount) if mode == 'restock' else amount
+            if new_stock > MAX_PART_QUANTITY * 10:
+                raise ValidationError('El stock resultante supera el máximo permitido.')
             delta = new_stock - previous
             part.stock = new_stock
             part.updated_by = request.user

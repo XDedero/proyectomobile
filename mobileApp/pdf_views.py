@@ -2,6 +2,7 @@
 
 from io import BytesIO
 import json
+import logging
 import math
 from pathlib import Path
 from urllib.parse import urlencode
@@ -23,6 +24,9 @@ from .models import LatestMaintenance, PdfMarker, PdfPlan, WorkbookDocument, Sav
 from .views import validate_excel
 from .workbook_service import (document_sheets, edited_document, inspect_sheet_for_viewer,
                                positive_integer, read_cells, sheet_names_and_states)
+
+
+logger = logging.getLogger(__name__)
 
 
 def error_response(error, status=400):
@@ -283,6 +287,7 @@ def import_pdf(request):
         return error_response('El archivo no es un PDF válido o está dañado.')
     finally:
         upload.seek(0)
+    from .cloud_projects import CloudUnavailable
     from .models import LivePlanState
     from .project_views import persist_project
 
@@ -294,9 +299,19 @@ def import_pdf(request):
             plan.save()
             LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
             persist_project('pdf', plan, request.user, live=True)
+    except (CloudUnavailable, OSError):
+        if plan.source:
+            try:
+                plan.source.delete(save=False)
+            except Exception:
+                pass
+        return error_response('No se pudo almacenar el PDF en este momento. Intente nuevamente.', status=503)
     except Exception:
         if plan.source:
-            plan.source.delete(save=False)
+            try:
+                plan.source.delete(save=False)
+            except Exception:
+                pass
         raise
     return JsonResponse(pdf_data(plan), status=201)
 
@@ -323,6 +338,8 @@ def source_pdf(request, plan_id):
         source = open_plan_source('pdf', plan)
     except ValidationError as exc:
         return error_response(exc, status=404)
+    except OSError:
+        return error_response('No se pudo descargar el PDF en este momento. Intente nuevamente.', status=503)
     response = FileResponse(source, content_type='application/pdf', filename=plan.name)
     response['X-Content-Type-Options'] = 'nosniff'
     return response
@@ -414,8 +431,11 @@ def update_marker(request, marker_id):
         with transaction.atomic():
             plan = marker.plan
             if placing:
-                plan = PdfPlan.objects.select_for_update().get(pk=marker.plan_id)
-                marker.refresh_from_db(from_queryset=PdfMarker.objects.select_for_update())
+                plan = get_object_or_404(PdfPlan.objects.select_for_update(), pk=marker.plan_id)
+                marker = get_object_or_404(
+                    PdfMarker.objects.select_for_update(of=('self',)).select_related('plan', 'workbook'),
+                    pk=marker.pk,
+                )
             values = validated_marker(plan, data, partial=True)
             if placing:
                 sector_id = data.get('sector_id', marker.sector_id)
@@ -654,6 +674,15 @@ def update_pdf_plan(request, plan_id):
     return JsonResponse(pdf_data(plan))
 
 
+def _delete_stored_source(storage, name):
+    if not name:
+        return
+    try:
+        storage.delete(name)
+    except OSError:
+        logger.warning('No se pudo eliminar el archivo PDF %s del almacenamiento.', name)
+
+
 @require_POST
 @api_permissions()
 def delete_pdf_plan(request, plan_id):
@@ -665,5 +694,5 @@ def delete_pdf_plan(request, plan_id):
         from .maintenance_reports import archive_plan_buttons
         archive_plan_buttons(plan, plan.markers)
         plan.delete()
-        transaction.on_commit(lambda: storage.delete(name))
+        transaction.on_commit(lambda s=storage, n=name: _delete_stored_source(s, n))
     return JsonResponse({'deleted': True})

@@ -248,7 +248,7 @@
 
     if (panel && opener) {
         const showPanel = () => {
-            panel.showModal();
+            if (!panel.open) panel.showModal();
             prepareDevice();
             refreshInbox();
         };

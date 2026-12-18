@@ -271,7 +271,7 @@ def cloud_projects(request):
              'delete_url': reverse('delete_cloud_project', args=[project['id']])}
             for project in list_cloud_projects(force=force) if can_open_cloud(request.user, project)
         ]})
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
 
 
@@ -344,7 +344,7 @@ def open_cloud_project(request, pdf_id):
         response = JsonResponse({'plan': pdf_data(plan), 'warning': warning})
         response['Server-Timing'] = f'cloud-open;dur={(perf_counter() - started) * 1000:.1f}'
         return response
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
     except ValidationError as exc:
         return error_response(exc)
@@ -387,7 +387,7 @@ def delete_cloud_project(request, pdf_id):
         except CloudUnavailable:
             drive_command('--restore-project', '--drive-id', pdf_id, '--excel-id', excel_id)
             raise
-    except CloudUnavailable as exc:
+    except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
     with transaction.atomic():
         copies = list(PdfPlan.objects.filter(cloud_origin=pdf_id, draft_of__isnull=True))
@@ -681,6 +681,7 @@ def upload_project(request):
     if upload is None:
         return error_response('Seleccione un archivo de proyecto .planproj.')
     try:
+        from .cloud_projects import CloudUnavailable
         with transaction.atomic():
             kind, plan = import_project(upload, request.user)
             if not plan.auto_save:
@@ -688,6 +689,8 @@ def upload_project(request):
                 plan.save(update_fields=['auto_save'])
             LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
             persist_project(kind, plan, request.user, live=True)
+    except (CloudUnavailable, OSError):
+        return error_response('No se pudo almacenar el proyecto en este momento. Intente nuevamente.', status=503)
     except ValidationError as exc:
         return error_response(exc)
     return JsonResponse({'kind': kind, 'plan': pdf_data(plan)}, status=201)
@@ -747,6 +750,8 @@ def assign_plan_listing(request, kind, plan_id):
         return error_response(exc, status=403)
     except ValidationError as exc:
         return error_response(exc, status=409 if isinstance(exc, WorkbookConflict) else 400)
+    except OSError:
+        return unavailable_workbook()
     return JsonResponse(workspace_data(plan, request.user))
 
 
@@ -783,6 +788,8 @@ def plan_workbook(request, kind, plan_id):
         return JsonResponse(result)
     except ValidationError as exc:
         return error_response(exc, status=409 if isinstance(exc, WorkbookConflict) else 400)
+    except OSError:
+        return unavailable_workbook()
     except OSError:
         return unavailable_workbook()
 

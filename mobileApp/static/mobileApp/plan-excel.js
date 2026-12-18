@@ -463,7 +463,7 @@
                     anchor: () => {
                         const markerId = context.marker?.id;
                         const pin = markerId && document.querySelector(`#pdfViewport .pdf-plan-marker[data-pdf-marker-id="${markerId}"]`);
-                        return pin || document.getElementById('btnPdfAssignExcel');
+                        return pin || document.getElementById('btnPdfAssignDevice') || document.getElementById('btnPdfAssignListing');
                     },
                 }, () => request(context.marker.assign_url, values, file))
                 : request(context.marker.assign_url, values, file));

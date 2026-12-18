@@ -37,7 +37,7 @@
         $('pwaUpdateArea').hidden=!registration?.waiting&&!updateFromNotice;
         $('pwaUpdate').disabled=checkingUpdate||acceptingUpdate;
     }
-    function open(){panel.showModal();refresh();}
+    function open(){if(!panel.open)panel.showModal();refresh();}
     launch.onclick=open;panel.querySelector('.pwa-close').onclick=()=>panel.close();
     window.relPWA={open,message};
     if(updateFromNotice) open();
