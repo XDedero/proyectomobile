@@ -15,9 +15,9 @@ from django.views.decorators.http import require_http_methods, require_POST
 from .authorization import is_administrator
 from .cloud_projects import CloudUnavailable
 from .company_brand import brand_context
-from .device_push import public_key, push_worker_wakeup, validate_subscription
+from .device_push import format_summary_body, public_key, push_worker_wakeup, validate_subscription
 from .maintenance_alerts import account_name, touch_inboxes
-from .models import DevicePushSubscription, MaintenanceNotification
+from .models import DevicePushDelivery, DevicePushSubscription, MaintenanceNotification
 from .notification_recipients import recipient_catalog
 from .pwa import asset_version
 from .tenant_runtime import workspace, workspace_user
@@ -137,12 +137,48 @@ def push_subscription(request):
         with transaction.atomic():
             existing = subscriptions.select_for_update(no_key=True).first()
             if existing is None or any(getattr(existing, key) != value for key, value in data.items()):
-                MaintenanceNotification.objects.filter(recipient=request.user).exclude(
-                    push_state=MaintenanceNotification.PushState.SENT,
-                ).update(push_state=MaintenanceNotification.PushState.PENDING)
+                pending_summary = ''
+                summary_available_at = None
+                should_wake = False
+                if existing is None:
+                    had_other_subscription = DevicePushSubscription.objects.filter(
+                        recipient=request.user,
+                    ).exclude(session_key=session_key).exists()
+                    backlog = MaintenanceNotification.objects.filter(
+                        recipient=request.user,
+                    ).exclude(push_state=MaintenanceNotification.PushState.SENT)
+                    visible_kinds = list(
+                        backlog.filter(MaintenanceNotification.inbox_visibility())
+                        .order_by('-day', '-pk')
+                        .values_list('pk', 'kind')
+                    )
+                    if len(visible_kinds) >= 2:
+                        pending_summary = format_summary_body(kind for _, kind in visible_kinds)
+                        summary_available_at = timezone.now()
+                        should_wake = True
+                        if not had_other_subscription:
+                            backlog_pks = [pk for pk, _ in visible_kinds]
+                            for offset in range(0, len(backlog_pks), 500):
+                                chunk = backlog_pks[offset:offset + 500]
+                                DevicePushDelivery.objects.filter(notification_id__in=chunk).delete()
+                                MaintenanceNotification.objects.filter(pk__in=chunk).update(
+                                    push_state=MaintenanceNotification.PushState.SENT,
+                                )
+                    elif len(visible_kinds) == 1 and not had_other_subscription:
+                        MaintenanceNotification.objects.filter(pk=visible_kinds[0][0]).update(
+                            push_state=MaintenanceNotification.PushState.PENDING,
+                        )
+                        should_wake = True
                 subscriptions.delete()
-                DevicePushSubscription.objects.create(recipient=request.user, session_key=session_key, **data)
-                transaction.on_commit(push_worker_wakeup.set)
+                DevicePushSubscription.objects.create(
+                    recipient=request.user,
+                    session_key=session_key,
+                    pending_summary=pending_summary,
+                    summary_available_at=summary_available_at,
+                    **data,
+                )
+                if should_wake:
+                    transaction.on_commit(push_worker_wakeup.set)
     except IntegrityError:
         return JsonResponse({'error': 'Vuelve a activar las notificaciones en este dispositivo.'}, status=409)
     return HttpResponse(status=204)

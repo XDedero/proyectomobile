@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import re
+from collections import Counter
 from contextlib import nullcontext
 from datetime import timedelta
 from functools import lru_cache
@@ -29,10 +30,49 @@ logger = logging.getLogger(__name__)
 DELIVERY_LIFETIME = timedelta(days=1)
 RETRY_DELAY = timedelta(minutes=5)
 PUSH_BATCH_SIZE = 40
+PUSH_QUEUE_BATCH_SIZE = 200
+DIGEST_THRESHOLD = 3
 push_worker_wakeup = Event()
 P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 PUSH_HOSTS = ('fcm.googleapis.com', 'push.services.mozilla.com', 'push.apple.com',
               'notify.windows.com', 'wns.windows.com')
+SUMMARY_GROUPS = {
+    MaintenanceNotification.Kind.ALERT: ('mantención', 'mantenciones'),
+    MaintenanceNotification.Kind.REMINDER: ('mantención', 'mantenciones'),
+    MaintenanceNotification.Kind.RETRY: ('mantención', 'mantenciones'),
+    MaintenanceNotification.Kind.CONFIRMED: ('confirmación', 'confirmaciones'),
+    MaintenanceNotification.Kind.REVIEW: ('revisión', 'revisiones'),
+    MaintenanceNotification.Kind.DEFECT: ('desperfecto', 'desperfectos'),
+    MaintenanceNotification.Kind.REPAIR: ('arreglo', 'arreglos'),
+    MaintenanceNotification.Kind.INSPECT: ('validación', 'validaciones'),
+    MaintenanceNotification.Kind.LOW_STOCK: ('repuesto', 'repuestos'),
+    MaintenanceNotification.Kind.GENERAL: ('anuncio', 'anuncios'),
+    MaintenanceNotification.Kind.REPLY: ('mensaje', 'mensajes'),
+    MaintenanceNotification.Kind.UPDATE: ('actualización', 'actualizaciones'),
+}
+
+
+def format_summary_body(kinds):
+    counts = Counter()
+    total = 0
+    for kind in kinds:
+        total += 1
+        label = SUMMARY_GROUPS.get(kind, ('aviso', 'avisos'))
+        counts[label] += 1
+    if total == 0:
+        return ''
+    prefix = (
+        'Tienes 1 aviso pendiente en el buzón'
+        if total == 1
+        else f'Tienes {total} avisos pendientes en el buzón'
+    )
+    if not counts:
+        return f'{prefix}.'[:240]
+    ordered = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0][1]))
+    parts = [f'{count} {singular if count == 1 else plural}' for (singular, plural), count in ordered[:3]]
+    if len(ordered) > 3:
+        parts.append('otros')
+    return f"{prefix} ({', '.join(parts)})."[:240]
 
 
 @lru_cache(maxsize=1)
@@ -89,12 +129,14 @@ def _queue_pending_notifications():
     notices = MaintenanceNotification.objects.filter(push_state=MaintenanceNotification.PushState.PENDING)
     subscriptions = DevicePushSubscription.objects.filter(recipient_id=OuterRef('recipient_id'))
     notices = notices.filter(Exists(subscriptions), MaintenanceNotification.inbox_visibility())
-    batch = notices.order_by('day', 'pk').select_for_update(skip_locked=connection.features.has_select_for_update_skip_locked)
+    batch = notices.order_by('-day', '-pk').select_for_update(skip_locked=connection.features.has_select_for_update_skip_locked)
     by_recipient = {}
-    for notification_id, recipient_id in batch.values_list('pk', 'recipient_id')[:PUSH_BATCH_SIZE]:
+    queued_count = 0
+    for notification_id, recipient_id in batch.values_list('pk', 'recipient_id')[:PUSH_QUEUE_BATCH_SIZE]:
         by_recipient.setdefault(recipient_id, []).append(notification_id)
+        queued_count += 1
     if not by_recipient:
-        return
+        return False
     now = timezone.now()
     subscriptions = DevicePushSubscription.objects.filter(recipient_id__in=by_recipient).values_list('pk', 'recipient_id')
     deliveries = [
@@ -107,6 +149,7 @@ def _queue_pending_notifications():
     MaintenanceNotification.objects.filter(pk__in={delivery.notification_id for delivery in deliveries}).update(
         push_state=MaintenanceNotification.PushState.QUEUED,
     )
+    return queued_count == PUSH_QUEUE_BATCH_SIZE
 
 
 class _PushSession(HttpSession):
@@ -114,20 +157,8 @@ class _PushSession(HttpSession):
         return super().post(url, data=data, json=json, allow_redirects=False, **kwargs)
 
 
-def _send(delivery, ttl, schema):
-    item, subscription = delivery.notification, delivery.subscription
+def _send_payload(subscription, payload, topic, ttl):
     host = _endpoint_host(subscription.endpoint)
-    topic = sha256(f'{schema}:{item.pk}'.encode()).hexdigest()[:32]
-    body = item.button_name
-    if not item.button_deleted:
-        body = item.message or (f'{item.button_name} · Vence el {item.due_date:%d-%m-%Y}' if item.due_date else body)
-    payload = {
-        'title': 'Botón borrado' if item.button_deleted else item.title or item.get_kind_display(),
-        'body': body[:240],
-        'tag': topic,
-    }
-    if item.kind == MaintenanceNotification.Kind.UPDATE:
-        payload['type'] = 'app-update'
     headers = {'Topic': topic, 'Urgency': 'normal'}
     if host.endswith(('.notify.windows.com', '.wns.windows.com')):
         headers.update({'X-WNS-Type': 'wns/raw', 'Content-Type': 'application/octet-stream'})
@@ -141,6 +172,39 @@ def _send(delivery, ttl, schema):
         )
 
 
+def _send(delivery, ttl, schema):
+    item, subscription = delivery.notification, delivery.subscription
+    topic = sha256(f'{schema}:{item.pk}'.encode()).hexdigest()[:32]
+    body = item.button_name
+    if not item.button_deleted:
+        body = item.message or (f'{item.button_name} · Vence el {item.due_date:%d-%m-%Y}' if item.due_date else body)
+    payload = {
+        'title': 'Botón borrado' if item.button_deleted else item.title or item.get_kind_display(),
+        'body': body[:240],
+        'tag': topic,
+    }
+    if item.kind == MaintenanceNotification.Kind.UPDATE:
+        payload['type'] = 'app-update'
+    _send_payload(subscription, payload, topic, ttl)
+
+
+def _send_digest(subscription, notices, ttl, schema):
+    topic = sha256(f'{schema}:digest:{subscription.recipient_id}'.encode()).hexdigest()[:32]
+    count = len(notices)
+    payload = {
+        'title': f'Tienes {count} avisos en el buzón',
+        'body': format_summary_body(item.kind for item in notices),
+        'tag': topic,
+    }
+    _send_payload(subscription, payload, topic, ttl)
+
+
+def _send_summary(subscription, title, body, ttl, schema):
+    topic = sha256(f'{schema}:activation:{subscription.pk}'.encode()).hexdigest()[:32]
+    payload = {'title': title[:120], 'body': body[:240], 'tag': topic}
+    _send_payload(subscription, payload, topic, ttl)
+
+
 def _active_session_keys(keys, schema):
     from .tenant_runtime import using_schema
 
@@ -150,47 +214,196 @@ def _active_session_keys(keys, schema):
                    .values_list('session_key', flat=True))
 
 
-def deliver_push_notifications(*, schema=None):
-    DevicePushDelivery.objects.filter(expires_at__lte=timezone.now()).delete()
-    _queue_pending_notifications()
-    pending = DevicePushDelivery.objects.filter(available_at__lte=timezone.now()).order_by('available_at', 'pk')
-    batch = list(pending.select_related('notification', 'subscription')[:PUSH_BATCH_SIZE])
-    if not batch:
+def _mark_notices_sent_if_delivered(notice_ids):
+    if not notice_ids:
         return
-    active = _active_session_keys({row.subscription.session_key for row in batch}, schema)
-    for delivery in batch:
-        if not pending.filter(pk=delivery.pk).update(available_at=timezone.now() + RETRY_DELAY):
+    ids = sorted(set(notice_ids))
+    still_pending = set()
+    for offset in range(0, len(ids), 500):
+        chunk = ids[offset:offset + 500]
+        still_pending.update(
+            DevicePushDelivery.objects.filter(notification_id__in=chunk).values_list('notification_id', flat=True),
+        )
+    done_ids = [nid for nid in ids if nid not in still_pending]
+    for offset in range(0, len(done_ids), 500):
+        MaintenanceNotification.objects.filter(pk__in=done_ids[offset:offset + 500]).update(
+            push_state=MaintenanceNotification.PushState.SENT,
+        )
+
+
+def _deliver_activation_summaries(*, schema=None):
+    now = timezone.now()
+    ready = list(
+        DevicePushSubscription.objects.filter(pending_summary__gt='', summary_available_at__lte=now)
+        .order_by('summary_available_at', 'pk')[:PUSH_BATCH_SIZE]
+    )
+    if not ready:
+        return False
+    active = _active_session_keys({sub.session_key for sub in ready}, schema)
+    ttl = int(DELIVERY_LIFETIME.total_seconds())
+    for subscription in ready:
+        current_now = timezone.now()
+        claimed = DevicePushSubscription.objects.filter(
+            pk=subscription.pk, pending_summary=subscription.pending_summary, summary_available_at__lte=current_now,
+        ).update(summary_available_at=current_now + RETRY_DELAY)
+        if not claimed:
             continue
-        subscription = delivery.subscription
         if subscription.session_key not in active:
             subscription.delete()
             continue
-        ttl = int((delivery.expires_at - timezone.now()).total_seconds())
-        if ttl <= 0:
-            delivery.delete()
-            continue
         try:
-            _send(delivery, ttl, schema)
+            _send_summary(subscription, 'Notificaciones activadas', subscription.pending_summary, ttl, schema)
         except WebPushException as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status in (404, 410):
                 subscription.delete()
                 continue
-            logger.warning('Web Push provider rejected delivery %s (HTTP %s).', delivery.pk, status)
+            logger.warning('Web Push provider rejected activation summary %s (HTTP %s).', subscription.pk, status)
             if status in (408, 429) or status is None or status >= 500:
                 continue
         except RequestException:
-            logger.warning('Web Push provider unavailable for delivery %s.', delivery.pk)
+            logger.warning('Web Push provider unavailable for activation summary %s.', subscription.pk)
             continue
         except ValueError:
-            logger.warning('Invalid Web Push data for delivery %s.', delivery.pk)
+            logger.warning('Invalid Web Push data for activation summary %s.', subscription.pk)
+        DevicePushSubscription.objects.filter(
+            pk=subscription.pk, pending_summary=subscription.pending_summary,
+        ).update(pending_summary='', summary_available_at=None)
+    return len(ready) == PUSH_BATCH_SIZE
+
+
+def _deliver_single(delivery, pending, ttl, schema):
+    try:
+        _send(delivery, ttl, schema)
+    except WebPushException as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status in (404, 410):
+            delivery.subscription.delete()
+            return
+        logger.warning('Web Push provider rejected delivery %s (HTTP %s).', delivery.pk, status)
+        if status in (408, 429) or status is None or status >= 500:
+            return
+    except RequestException:
+        logger.warning('Web Push provider unavailable for delivery %s.', delivery.pk)
+        return
+    except ValueError:
+        logger.warning('Invalid Web Push data for delivery %s.', delivery.pk)
+    else:
+        with transaction.atomic():
+            if delivery.delete()[0]:
+                _mark_notices_sent_if_delivered([delivery.notification_id])
+        return
+    delivery.delete()
+
+
+def deliver_push_notifications(*, schema=None):
+    DevicePushDelivery.objects.filter(expires_at__lte=timezone.now()).delete()
+    more_summaries = _deliver_activation_summaries(schema=schema)
+    more_to_queue = _queue_pending_notifications()
+    now = timezone.now()
+    ready_sub_ids = list(
+        DevicePushDelivery.objects.filter(available_at__lte=now)
+        .order_by('subscription_id')
+        .values_list('subscription_id', flat=True)
+        .distinct()[:PUSH_BATCH_SIZE]
+    )
+    if not ready_sub_ids:
+        if more_summaries or more_to_queue:
+            push_worker_wakeup.set()
+        return
+    pending = DevicePushDelivery.objects.filter(subscription_id__in=ready_sub_ids, available_at__lte=now)
+    rows = list(pending.select_related('notification', 'subscription').order_by(
+        'subscription_id', '-notification__day', '-notification__pk',
+    ))
+    if not rows:
+        if more_summaries or more_to_queue:
+            push_worker_wakeup.set()
+        return
+    grouped = {}
+    for delivery in rows:
+        grouped.setdefault(delivery.subscription_id, []).append(delivery)
+    active = _active_session_keys({delivery.subscription.session_key for delivery in rows}, schema)
+    for group in grouped.values():
+        subscription = group[0].subscription
+        if subscription.session_key not in active:
+            subscription.delete()
+            continue
+        live_group = []
+        expired_ids = []
+        check_now = timezone.now()
+        for delivery in group:
+            if delivery.expires_at <= check_now:
+                expired_ids.append(delivery.pk)
+            else:
+                live_group.append(delivery)
+        if expired_ids:
+            DevicePushDelivery.objects.filter(pk__in=expired_ids).delete()
+        if not live_group:
+            continue
+        if len(live_group) <= DIGEST_THRESHOLD:
+            for delivery in live_group:
+                if not DevicePushDelivery.objects.filter(pk=delivery.pk, available_at__lte=timezone.now()).update(
+                    available_at=timezone.now() + RETRY_DELAY,
+                ):
+                    continue
+                ttl = int((delivery.expires_at - timezone.now()).total_seconds())
+                if ttl <= 0:
+                    delivery.delete()
+                    continue
+                _deliver_single(delivery, pending, ttl, schema)
+            continue
+        # Atomically claim the whole group so concurrent workers cannot double-send a digest.
+        delivery_ids = [delivery.pk for delivery in live_group]
+        with transaction.atomic():
+            claim_now = timezone.now()
+            claimed_ids = list(
+                DevicePushDelivery.objects.filter(pk__in=delivery_ids, available_at__lte=claim_now)
+                .select_for_update(skip_locked=connection.features.has_select_for_update_skip_locked)
+                .values_list('pk', flat=True)
+            )
+            if claimed_ids:
+                for offset in range(0, len(claimed_ids), 500):
+                    DevicePushDelivery.objects.filter(pk__in=claimed_ids[offset:offset + 500]).update(
+                        available_at=claim_now + RETRY_DELAY,
+                    )
+        claimed_set = set(claimed_ids)
+        claimed_group = [delivery for delivery in live_group if delivery.pk in claimed_set]
+        if not claimed_group:
+            continue
+        if len(claimed_group) <= DIGEST_THRESHOLD:
+            for delivery in claimed_group:
+                ttl = int((delivery.expires_at - timezone.now()).total_seconds())
+                if ttl <= 0:
+                    delivery.delete()
+                    continue
+                _deliver_single(delivery, pending, ttl, schema)
+            continue
+        ttl = min(int((delivery.expires_at - timezone.now()).total_seconds()) for delivery in claimed_group)
+        if ttl <= 0:
+            DevicePushDelivery.objects.filter(pk__in=claimed_ids).delete()
+            continue
+        try:
+            _send_digest(subscription, [delivery.notification for delivery in claimed_group], ttl, schema)
+        except WebPushException as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in (404, 410):
+                subscription.delete()
+                continue
+            logger.warning('Web Push provider rejected digest for subscription %s (HTTP %s).', subscription.pk, status)
+            if status in (408, 429) or status is None or status >= 500:
+                continue
+        except RequestException:
+            logger.warning('Web Push provider unavailable for digest on subscription %s.', subscription.pk)
+            continue
+        except ValueError:
+            logger.warning('Invalid Web Push data for digest on subscription %s.', subscription.pk)
         else:
             with transaction.atomic():
-                notice = MaintenanceNotification.objects.select_for_update().filter(pk=delivery.notification_id).first()
-                if notice is not None and delivery.delete()[0]:
-                    notice.push_state = MaintenanceNotification.PushState.SENT
-                    notice.save(update_fields=['push_state'])
+                for offset in range(0, len(claimed_ids), 500):
+                    DevicePushDelivery.objects.filter(pk__in=claimed_ids[offset:offset + 500]).delete()
+                _mark_notices_sent_if_delivered([delivery.notification_id for delivery in claimed_group])
             continue
-        delivery.delete()
-    if len(batch) == PUSH_BATCH_SIZE:
+        for offset in range(0, len(claimed_ids), 500):
+            DevicePushDelivery.objects.filter(pk__in=claimed_ids[offset:offset + 500]).delete()
+    if len(ready_sub_ids) == PUSH_BATCH_SIZE or more_summaries or more_to_queue:
         push_worker_wakeup.set()

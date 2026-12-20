@@ -436,6 +436,8 @@ class DevicePushSubscription(models.Model):
     endpoint = models.URLField(max_length=2048, unique=True)
     public_key = models.CharField(max_length=100)
     auth_secret = models.CharField(max_length=40)
+    pending_summary = models.CharField(max_length=240, blank=True, default='')
+    summary_available_at = models.DateTimeField(null=True, blank=True)
 
 
 class DevicePushDelivery(models.Model):

@@ -173,22 +173,234 @@ class DeviceNotificationTests(TestCase):
             self.assertEqual(self.enable(self.worker_client).status_code, 204)
         wake.assert_called_once_with()
 
-        with patch('mobileApp.device_push._send') as send:
+        with patch('mobileApp.device_push._send_summary') as send_summary, \
+                patch('mobileApp.device_push._send') as send:
             deliver_push_notifications()
-            self.assertEqual([call.args[0].notification_id for call in send.call_args_list], [old_notice.pk, pending_notice.pk])
-        self.assertEqual(MaintenanceNotification.objects.filter(push_state=MaintenanceNotification.PushState.SENT).count(), 2)
+            send.assert_not_called()
+            send_summary.assert_called_once()
+            self.assertEqual(send_summary.call_args.args[1], 'Notificaciones activadas')
+            self.assertIn('Tienes 2 avisos pendientes en el buzón', send_summary.call_args.args[2])
+            self.assertIn('2 anuncios', send_summary.call_args.args[2])
+        self.assertEqual(MaintenanceNotification.objects.filter(
+            recipient=self.worker, push_state=MaintenanceNotification.PushState.SENT,
+        ).count(), 2)
+        self.assertFalse(DevicePushDelivery.objects.exists())
 
         self.assertEqual(self.worker_client.delete(self.subscription, HTTP_X_CSRFTOKEN=token).status_code, 204)
         self.announce(recipients=[self.worker.pk])
         latest = MaintenanceNotification.objects.filter(recipient=self.worker).first()
         self.assertEqual(self.enable(self.worker_client, suffix='re-enabled-device').status_code, 204)
         self.assertEqual(self.enable(self.worker_client, suffix='re-enabled-device').status_code, 204)
-        with patch('mobileApp.device_push._send') as send:
+        with patch('mobileApp.device_push._send') as send, \
+                patch('mobileApp.device_push._send_summary') as send_summary:
             deliver_push_notifications()
             deliver_push_notifications()
+            send_summary.assert_not_called()
             self.assertEqual([call.args[0].notification_id for call in send.call_args_list], [latest.pk])
         self.assertEqual(MaintenanceNotification.objects.get(recipient=self.viewer).push_state,
                          MaintenanceNotification.PushState.PENDING)
+
+    def test_first_activation_summarizes_large_backlog_and_skips_hidden_notices(self):
+        today = timezone.localdate()
+        for idx in range(8):
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.ALERT, recipient=self.worker, responsible=self.worker,
+                maintenance_key=uuid4(), day=today - timedelta(days=idx), plan_name='Planta', button_name=f'B{idx}',
+            )
+        for idx in range(3):
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.GENERAL, recipient=self.worker,
+                day=today - timedelta(days=idx), title=f'Anuncio {idx}', message='Msg',
+            )
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.LOW_STOCK, recipient=self.worker,
+            day=today, title='Stock bajo', message='Pernos',
+        )
+        hidden = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.ALERT, recipient=self.worker, responsible=self.admin,
+            maintenance_key=uuid4(), day=today, plan_name='Planta', button_name='Oculto',
+        )
+
+        self.assertEqual(self.enable(self.worker_client).status_code, 204)
+        self.assertFalse(DevicePushDelivery.objects.exists())
+        hidden.refresh_from_db()
+        self.assertEqual(hidden.push_state, MaintenanceNotification.PushState.PENDING)
+        self.assertEqual(MaintenanceNotification.objects.filter(
+            recipient=self.worker, push_state=MaintenanceNotification.PushState.SENT,
+        ).count(), 12)
+        with patch('mobileApp.device_push._send_payload') as send_payload, \
+                patch('mobileApp.device_push._send') as send:
+            deliver_push_notifications()
+            send.assert_not_called()
+            send_payload.assert_called_once()
+            payload = send_payload.call_args.args[1]
+            self.assertEqual(payload['title'], 'Notificaciones activadas')
+            self.assertIn('Tienes 12 avisos pendientes en el buzón', payload['body'])
+            self.assertIn('8 mantenciones', payload['body'])
+            self.assertIn('3 anuncios', payload['body'])
+            self.assertIn('1 repuesto', payload['body'])
+
+        sub = DevicePushSubscription.objects.get(recipient=self.worker)
+        self.assertEqual(sub.pending_summary, '')
+        self.assertIsNone(sub.summary_available_at)
+        self.announce(recipients=[self.worker.pk])
+        new_notice = MaintenanceNotification.objects.filter(recipient=self.worker, title='Corte eléctrico').get()
+        with patch('mobileApp.device_push._send') as send, \
+                patch('mobileApp.device_push._send_digest') as send_digest:
+            deliver_push_notifications()
+            send_digest.assert_not_called()
+            self.assertEqual([c.args[0].notification_id for c in send.call_args_list], [new_notice.pk])
+
+    def test_activation_with_empty_backlog_sends_nothing_and_does_not_wake(self):
+        with patch('mobileApp.notification_views.push_worker_wakeup.set') as wake, \
+                self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.enable(self.worker_client).status_code, 204)
+        wake.assert_not_called()
+        sub = DevicePushSubscription.objects.get(recipient=self.worker)
+        self.assertEqual(sub.pending_summary, '')
+        self.assertIsNone(sub.summary_available_at)
+        with patch('mobileApp.device_push._send_payload') as send_payload:
+            deliver_push_notifications()
+            send_payload.assert_not_called()
+
+    def test_activation_summary_retries_on_429_clears_on_201_and_cleans_logged_out_device(self):
+        self.announce(recipients=[self.worker.pk])
+        self.announce(recipients=[self.worker.pk])
+        self.assertEqual(self.enable(self.worker_client).status_code, 204)
+        sub = DevicePushSubscription.objects.get(recipient=self.worker)
+        retry_resp = Response()
+        retry_resp.status_code = 429
+        retry_resp._content = b''
+        with patch('mobileApp.device_push._PushSession.post', return_value=retry_resp) as post:
+            deliver_push_notifications()
+            self.assertEqual(post.call_count, 1)
+            sub.refresh_from_db()
+            self.assertTrue(sub.pending_summary)
+            self.assertGreater(sub.summary_available_at, timezone.now())
+            deliver_push_notifications()
+            self.assertEqual(post.call_count, 1)
+
+        ok_resp = Response()
+        ok_resp.status_code = 201
+        ok_resp._content = b''
+        DevicePushSubscription.objects.filter(pk=sub.pk).update(summary_available_at=timezone.now())
+        with patch('mobileApp.device_push._PushSession.post', return_value=ok_resp) as post:
+            deliver_push_notifications()
+            self.assertEqual(post.call_count, 1)
+        sub.refresh_from_db()
+        self.assertEqual(sub.pending_summary, '')
+        self.assertIsNone(sub.summary_available_at)
+
+        self.worker_client.delete(self.subscription, HTTP_X_CSRFTOKEN=self.worker_client.cookies['csrftoken'].value)
+        self.announce(recipients=[self.worker.pk])
+        self.announce(recipients=[self.worker.pk])
+        self.assertEqual(self.enable(self.worker_client, suffix='logout-dev').status_code, 204)
+        self.worker_client.logout()
+        with patch('mobileApp.device_push._PushSession.post') as post:
+            deliver_push_notifications()
+            post.assert_not_called()
+        self.assertFalse(DevicePushSubscription.objects.filter(recipient=self.worker).exists())
+
+    def test_second_device_preserves_first_queue_and_key_rotation_does_not_reset_backlog(self):
+        self.assertEqual(self.enable(self.worker_client, suffix='device-1').status_code, 204)
+        self.announce(recipients=[self.worker.pk])
+        self.announce(recipients=[self.worker.pk])
+        _queue_pending_notifications()
+        sub1 = DevicePushSubscription.objects.get(recipient=self.worker)
+        self.assertEqual(DevicePushDelivery.objects.filter(subscription=sub1).count(), 2)
+
+        # Key/endpoint rotation on the same active session must not wipe queue or emit summary.
+        self.assertEqual(self.enable(self.worker_client, suffix='device-1-rotated').status_code, 204)
+        sub1_rotated = DevicePushSubscription.objects.get(recipient=self.worker)
+        self.assertEqual(sub1_rotated.pending_summary, '')
+        self.assertEqual(MaintenanceNotification.objects.filter(
+            recipient=self.worker, push_state=MaintenanceNotification.PushState.QUEUED,
+        ).count(), 2)
+
+        # A second device enabling while device 1 is active keeps device 1's queued rows intact.
+        second_client = Client(enforce_csrf_checks=True)
+        second_client.force_login(self.worker)
+        second_client.get(self.inbox)
+        self.assertEqual(self.enable(second_client, suffix='device-2').status_code, 204)
+        sub2 = DevicePushSubscription.objects.get(recipient=self.worker, endpoint__endswith='device-2')
+        self.assertIn('Tienes 2 avisos pendientes en el buzón', sub2.pending_summary)
+        self.assertEqual(MaintenanceNotification.objects.filter(
+            recipient=self.worker, push_state=MaintenanceNotification.PushState.QUEUED,
+        ).count(), 2)
+
+    def test_digest_groups_over_threshold_and_handles_over_40_same_day_alerts(self):
+        self.assertEqual(self.enable(self.worker_client).status_code, 204)
+        today = timezone.localdate()
+        for idx in range(45):
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.ALERT, recipient=self.worker, responsible=self.worker,
+                maintenance_key=uuid4(), day=today, plan_name='Sala', button_name=f'Equipo {idx}',
+            )
+        retry_resp = Response()
+        retry_resp.status_code = 429
+        retry_resp._content = b''
+        with patch('mobileApp.device_push._PushSession.post', return_value=retry_resp) as post:
+            deliver_push_notifications()
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(DevicePushDelivery.objects.count(), 45)
+            deliver_push_notifications()
+            self.assertEqual(post.call_count, 1)
+
+        DevicePushDelivery.objects.update(available_at=timezone.now())
+        with patch('mobileApp.device_push._send_payload') as send_payload, \
+                patch('mobileApp.device_push._send') as send:
+            deliver_push_notifications()
+            send.assert_not_called()
+            send_payload.assert_called_once()
+            payload = send_payload.call_args.args[1]
+            self.assertEqual(payload['title'], 'Tienes 45 avisos en el buzón')
+            self.assertIn('45 mantenciones', payload['body'])
+        self.assertFalse(DevicePushDelivery.objects.exists())
+        self.assertEqual(MaintenanceNotification.objects.filter(
+            recipient=self.worker, push_state=MaintenanceNotification.PushState.SENT,
+        ).count(), 45)
+
+    def test_individual_delivery_orders_newest_first_and_respects_threshold(self):
+        self.assertEqual(self.enable(self.worker_client).status_code, 204)
+        today = timezone.localdate()
+        oldest = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.GENERAL, recipient=self.worker,
+            day=today - timedelta(days=5), title='Viejo', message='1',
+        )
+        middle = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.GENERAL, recipient=self.worker,
+            day=today - timedelta(days=1), title='Medio', message='2',
+        )
+        newest = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.GENERAL, recipient=self.worker,
+            day=today, title='Nuevo', message='3',
+        )
+        with patch('mobileApp.device_push._send') as send, \
+                patch('mobileApp.device_push._send_digest') as send_digest:
+            deliver_push_notifications()
+            send_digest.assert_not_called()
+            self.assertEqual([c.args[0].notification_id for c in send.call_args_list], [newest.pk, middle.pk, oldest.pk])
+
+        # Exactly 4 simultaneous notices must collapse into 1 digest.
+        for idx in range(4):
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.GENERAL, recipient=self.worker,
+                day=today, title=f'Ráfaga {idx}', message='Msg',
+            )
+        with patch('mobileApp.device_push._send') as send, \
+                patch('mobileApp.device_push._send_digest') as send_digest:
+            deliver_push_notifications()
+            send.assert_not_called()
+            send_digest.assert_called_once()
+            self.assertEqual(len(send_digest.call_args.args[1]), 4)
+
+    def test_device_push_select_for_update_avoids_nullable_joins(self):
+        from pathlib import Path
+
+        source = (Path(__file__).resolve().parent / 'device_push.py').read_text(encoding='utf-8')
+        for line in source.splitlines():
+            if 'select_for_update' in line and 'select_related' in line:
+                self.fail(f'Unexpected select_for_update + select_related on same query: {line}')
 
     def test_web_push_encryption_transient_retry_and_logged_out_device(self):
         self.assertEqual(self.enable(self.worker_client, host='fcm.googleapis.com.example.org').status_code, 400)
