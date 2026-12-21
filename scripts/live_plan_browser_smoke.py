@@ -132,9 +132,78 @@ def check(url, directory):
             owner.evaluate(post, [second_btn['delete_url'], {}])
             worker.wait_for_function('projectWorkspace.active?.plan.markers.length === 1')
 
+            # 5. Row replacement (cloud refresh old_pk -> new_pk) MUST NOT close worker's open plan or exit fullscreen.
+            worker.locator('#btnPdfFullscreen').click()
+            worker.wait_for_function('projectWorkspace.full === true')
+            old_plan = worker.evaluate('projectWorkspace.active.plan')
+            new_id = old_plan['id'] + 9000
+            replaced_plan = {
+                **old_plan,
+                'id': new_id,
+                'original_plan_id': new_id,
+                'detail_url': f'/api/pdf/plans/{new_id}/',
+                'published_detail_url': f'/api/pdf/plans/{new_id}/',
+                'live_changes_url': f'/api/projects/pdf/{new_id}/changes/',
+                'markers': [
+                    *old_plan['markers'],
+                    {**old_plan['markers'][0], 'id': 990001, 'label': 'Agregado tras reemplazo', 'x': 0.72, 'y': 0.32},
+                ],
+            }
+            seen_changes_query = []
+            def route_changes(route):
+                url_str = route.request.url
+                seen_changes_query.append(url_str)
+                if f'/api/projects/pdf/{old_plan["id"]}/changes/' in url_str:
+                    route.fulfill(status=404, content_type='application/json', body='{}')
+                elif f'/api/projects/pdf/{new_id}/changes/' in url_str:
+                    route.fulfill(status=204, body='')
+                else:
+                    route.continue_()
+
+            def route_status(route):
+                if 'status=1' in route.request.url and f'pdf={old_plan["id"]}' in route.request.url and 'pdf_key=' in route.request.url:
+                    route.fulfill(status=200, content_type='application/json', body=__import__('json').dumps({
+                        'plans': [], 'cached': [],
+                        'availability': {'pdf': {
+                            'id': old_plan['id'], 'exists': True, 'replaced_by': new_id,
+                            'detail_url': f'/api/pdf/plans/{new_id}/',
+                        }},
+                    }))
+                else:
+                    route.continue_()
+
+            def route_detail(route):
+                route.fulfill(status=200, content_type='application/json', body=__import__('json').dumps(replaced_plan))
+
+            worker.route('**/api/projects/pdf/*/changes/*', route_changes)
+            worker.route('**/api/projects/?*', route_status)
+            worker.route(f'**/api/pdf/plans/{new_id}/', route_detail)
+            worker.wait_for_function(
+                f"projectWorkspace.active?.plan.id === {new_id} && projectWorkspace.full === true"
+                " && !document.getElementById('pdfPlanSection').hidden"
+                " && projectWorkspace.active.plan.markers.some(m => m.label === 'Agregado tras reemplazo')",
+                timeout=10000,
+            )
+            assert any('cloud_key=' in q for q in seen_changes_query), seen_changes_query
+            worker.unroute('**/api/projects/pdf/*/changes/*', route_changes)
+            worker.unroute('**/api/projects/?*', route_status)
+            worker.unroute(f'**/api/pdf/plans/{new_id}/', route_detail)
+
+            # Restore real plan pointer for genuine deletion check.
+            worker.evaluate("""async url => {
+                const fresh = await (await fetch(url)).json();
+                Object.assign(projectWorkspace.active.plan, fresh);
+                projectWorkspace.active.refresh();
+            }""", old_plan['published_detail_url'])
+            worker.locator('#btnExitPlanFullscreen').click()
             owner.locator('#btnExitPlanFullscreen').click()
+
+            # Genuine deletion closes worker's open plan cleanly.
+            owner.evaluate(post, [plan['delete_url'], {}])
+            worker.wait_for_function("document.getElementById('pdfPlanSection').hidden && !projectWorkspace.active", timeout=10000)
+
             assert not errors, errors
-            print('PASS: mandatory auto-save, real-time sync, zero stale modals/pending pileup, and reconnect cloud sync')
+            print('PASS: mandatory auto-save, real-time sync, cloud replacement recovery, genuine delete, and reconnect cloud sync')
         finally:
             browser.close()
 

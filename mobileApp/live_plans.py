@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, Timer
 from time import monotonic
 import logging
+import re
 import sys
 
 from django.conf import settings
@@ -251,6 +252,28 @@ def revision_token(user, plan, state=None):
     return f'{rev}.{int(bool(plan.auto_save))}.{level or ""}.{allowed_sector}'
 
 
+_CLOUD_ORIGIN_RE = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+
+
+def find_plan_or_replacement(plan_id, *, cloud_key='', cloud_origin='', queryset=None):
+    """Resolve a live plan by primary key, falling back to its cloud identity after a row refresh."""
+    qs = queryset if queryset is not None else PdfPlan.objects.all()
+    plan = qs.filter(pk=plan_id, draft_of__isnull=True).first()
+    if plan is not None:
+        return plan, False
+    key = (cloud_key or '').strip() if isinstance(cloud_key, str) else ''
+    if key and len(key) <= 80:
+        plan = qs.filter(cloud_key=key, draft_of__isnull=True).order_by('-id').first()
+        if plan is not None:
+            return plan, True
+    origin = (cloud_origin or '').strip() if isinstance(cloud_origin, str) else ''
+    if origin and _CLOUD_ORIGIN_RE.match(origin):
+        plan = qs.filter(cloud_origin=origin, draft_of__isnull=True).order_by('-id').first()
+        if plan is not None:
+            return plan, True
+    return None, False
+
+
 @require_GET
 @never_cache
 def changes(request, kind, plan_id):
@@ -260,28 +283,53 @@ def changes(request, kind, plan_id):
     if not request.user.is_authenticated or kind != 'pdf':
         return HttpResponse(status=403)
     base_fields = ('id', 'auto_save', 'sectors', 'cloud_key', 'draft_of_id', 'imported_by_id', 'owner_username', 'cloud_origin')
-    plan = get_object_or_404(PdfPlan.objects.only(*base_fields), pk=plan_id, draft_of__isnull=True)
+    plan, replaced = find_plan_or_replacement(
+        plan_id,
+        cloud_key=request.GET.get('cloud_key', ''),
+        cloud_origin=request.GET.get('cloud_origin', ''),
+        queryset=PdfPlan.objects.only(*base_fields),
+    )
+    if plan is None:
+        return HttpResponse(status=404)
     if not can_access_plan(request.user, plan):
         return HttpResponse(status=403)
     state = LivePlanState.objects.filter(**target(plan)).values('pk', 'revision', 'archived_revision').first()
     if state and state['revision'] != state['archived_revision']:
         transaction.on_commit(lambda pk=state['pk']: queue_backup(pk))
     revision = revision_token(request.user, plan, state=state)
-    if request.GET.get('since') == revision:
+    if not replaced and request.GET.get('since') == revision:
         return HttpResponse(status=204)
-    full_plan = get_object_or_404(PdfPlan.objects.select_related('workbook', 'listing', 'imported_by'), pk=plan.pk)
+    full_qs = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by')
+    full_plan, refetched_replaced = find_plan_or_replacement(
+        plan.pk, cloud_key=plan.cloud_key, cloud_origin=plan.cloud_origin, queryset=full_qs,
+    )
+    if full_plan is None:
+        return HttpResponse(status=404)
+    replaced = replaced or refetched_replaced
+    if not can_access_plan(request.user, full_plan):
+        return HttpResponse(status=403)
     if full_plan.cloud_origin:
         from .cloud_projects import CloudUnavailable, sync_mobile_workbook
         try:
             if sync_mobile_workbook(full_plan, request.user):
-                full_plan = get_object_or_404(PdfPlan.objects.select_related('workbook', 'listing', 'imported_by'), pk=plan.pk)
+                reloaded, reloaded_replaced = find_plan_or_replacement(
+                    full_plan.pk, cloud_key=full_plan.cloud_key, cloud_origin=full_plan.cloud_origin, queryset=full_qs,
+                )
+                if reloaded is not None:
+                    full_plan = reloaded
+                    replaced = replaced or reloaded_replaced
         except (CloudUnavailable, ValidationError):
             pass
+    if replaced:
+        revision = revision_token(request.user, full_plan)
     data = pdf_data(full_plan)
     data['permissions'] = capabilities(request.user, full_plan)
     for button in data.get('markers', []):
         button['can_edit'] = data['permissions']['can_change_plan']
-    return JsonResponse({'revision': revision, 'plan': data})
+    payload = {'revision': revision, 'plan': data}
+    if replaced:
+        payload['replaced_plan_id'] = plan_id
+    return JsonResponse(payload)
 
 
 @require_POST

@@ -456,11 +456,19 @@
             }
         }
     };
-    async function refreshLive(plan) {
+    async function refreshLive(plan, meta = {}) {
         const context = current;
         if (!context || context.editing || context.saving || !dialog.classList.contains('show')) return;
         const buttons = plan.markers || [];
-        const updated = buttons.find(item => item.id === context.button.id);
+        let updated = buttons.find(item => item.id === context.button.id);
+        if (!updated && meta.replaced) {
+            const matches = buttons.filter(item =>
+                item.page === context.button.page
+                && Math.abs(item.x - context.button.x) < 1e-4
+                && Math.abs(item.y - context.button.y) < 1e-4
+                && (item.sheet_name || '') === (context.button.sheet_name || ''));
+            if (matches.length === 1) updated = matches[0];
+        }
         if (!updated) { modal.hide(); return; }
         Object.assign(context.button, updated);
         render(context);

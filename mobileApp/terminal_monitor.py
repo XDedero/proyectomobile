@@ -1114,7 +1114,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 synced['remote_marker_ids'] = ids
             elif script is not None and with_ids:
                 synced['remote_marker_ids'] = {}
-            PdfPlan.objects.filter(pk=plan_pk, saved_project__saved_at=saved_at).update(
+            PdfPlan.objects.filter(pk=plan_pk, cloud_workbook_version=current_previous_workbook_version).update(
                 cloud_base_state={**prev_base, **base_state, 'synced_cloud': synced})
             return True
 
@@ -1339,7 +1339,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 if checksums:
                     updated_base['drive_checksums'] = checksums
                 updated_base['synced_cloud'] = synced
-                local.filter(cloud_workbook_version=wb_version, saved_project__saved_at=saved_at).update(
+                local.filter(cloud_workbook_version=wb_version).update(
                     cloud_base_state=updated_base)
         except CloudUnavailable as exc:
             error = str(exc)
@@ -1414,7 +1414,6 @@ def retry_cloud_registrations(project_ids=None):
                     PdfPlan.objects.filter(
                         pk=receipt['pdf_pk'],
                         cloud_workbook_version=receipt.get('workbook_version', ''),
-                        saved_project__saved_at=stamp,
                     ).update(cloud_base_state=updated_base)
         def resume_in_order(callback=resume, pk=saved.pk):
             with publication_lock(pk):

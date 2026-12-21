@@ -295,8 +295,10 @@
     }
     async function awaitAutoSaveCloud(jobId, plan, targetRevision, startedAt, doneLabel) {
         const kind = plan.kind;
-        const originalId = plan.original_plan_id || plan.id;
-        const statusUrl = `/api/projects/?status=1&${encodeURIComponent(kind)}=${encodeURIComponent(originalId)}`;
+        let originalId = plan.original_plan_id || plan.id;
+        const params = new URLSearchParams({ status: '1' });
+        appendPlanIdentity(params, plan);
+        const statusUrl = `/api/projects/?${params}`;
         const deadline = Date.now() + 120_000;
         const pollDelays = [150, 150, 200, 250, 400];
         let uploadedSince = 0, pollIndex = 0;
@@ -307,6 +309,8 @@
             try {
                 const data = await request(statusUrl);
                 if (autoSaveJobId !== jobId) return;
+                const replacedBy = data.availability?.pdf?.replaced_by;
+                if (replacedBy) originalId = replacedBy;
                 const saved = (data.plans || []).find(item => item.kind === kind && item.plan_id === originalId);
                 if (!saved) {
                     if ((!targetRevision && performance.now() - startedAt > 1200) || (performance.now() - startedAt > 3000)) {
@@ -568,10 +572,60 @@
     function swapPlan(kind, plan) {
         window.pdfWorkflow?.swapPlan?.(plan);
     }
+    function appendPlanIdentity(params, plan) {
+        if (!plan) return;
+        params.set('pdf', plan.original_plan_id || plan.id);
+        if (plan.cloud_key) params.set('pdf_key', plan.cloud_key);
+        if (plan.cloud_origin) params.set('pdf_origin', plan.cloud_origin);
+    }
+    function buildChangesUrl(plan, known) {
+        const baseUrl = plan.live_changes_url || (`/api/projects/${plan.kind}/${plan.id}/changes/`);
+        const params = new URLSearchParams({ since: known });
+        if (plan.cloud_key) params.set('cloud_key', plan.cloud_key);
+        if (plan.cloud_origin) params.set('cloud_origin', plan.cloud_origin);
+        return `${baseUrl}?${params}`;
+    }
+    function canApplyReplacement(current, plan) {
+        return active === current && active.plan === plan && !current.isBusy?.() && !saving && !deleting
+            && !window.relOffline?.liveSending && !window.planSectors?.editing;
+    }
+    async function refreshReplacedPlan(current, plan, state) {
+        if (!state?.detail_url) return false;
+        try {
+            const replacement = await request(state.detail_url);
+            if (!replacement?.id || !canApplyReplacement(current, plan)) return false;
+            applyLivePlan(current, replacement);
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+    async function confirmPlanDeleted(current, plan) {
+        try {
+            const params = new URLSearchParams({ status: '1' });
+            appendPlanIdentity(params, plan);
+            const data = await request(`/api/projects/?${params}`);
+            const state = data.availability?.pdf;
+            if (!state) return 'keep';
+            if (state.replaced_by && state.detail_url) {
+                await refreshReplacedPlan(current, plan, state);
+                return 'replaced';
+            }
+            if (state.exists === true || state.forbidden) return 'keep';
+            return 'deleted';
+        } catch (_) {
+            return 'keep';
+        }
+    }
     function applyLivePlan(current, dataPlan, revision = null) {
         if (!current || !dataPlan) return;
         const plan = current.plan;
-        const existing = new Map((plan.markers || []).map(button => [button.id, button]));
+        const previousId = plan.id;
+        const previousWorkbookId = plan.workbook?.id;
+        const previousListingId = plan.listing?.id;
+        const previousMarkers = (plan.markers || []).slice();
+        const replaced = Boolean(dataPlan.id && previousId && dataPlan.id !== previousId);
+        const existing = new Map(previousMarkers.map(button => [button.id, button]));
         dataPlan.auto_save = true;
         dataPlan._fromOfflineCache = false;
         dataPlan.markers = (dataPlan.markers || []).map(button => Object.assign(existing.get(button.id) || {}, button));
@@ -580,8 +634,8 @@
         else if (dataPlan.live_revision) plan._liveRevision = dataPlan.live_revision;
         current.refresh?.();
         update();
-        window.workbookEditor?.refreshLive?.(plan);
-        window.buttonDetails?.refreshLive?.(plan);
+        window.workbookEditor?.refreshLive?.(plan, { replaced, previousWorkbookId, previousListingId, previousMarkers });
+        window.buttonDetails?.refreshLive?.(plan, { replaced, previousMarkers });
         window.planVersions?.remember?.(plan);
         clearTimeout(plan._keepTimer);
         plan._keepTimer = setTimeout(() => {
@@ -592,6 +646,7 @@
         if (checkingChanges) return;
         checkingChanges = true;
         let slowBannerShown = false;
+        let retrySoon = false;
         try {
             const current = active;
             const plan = current?.plan;
@@ -600,12 +655,16 @@
                 || window.relOffline?.liveSending || window.planSectors?.editing
                 || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) return;
             const epoch = editEpoch;
-            const baseUrl = plan.live_changes_url || (`/api/projects/${plan.kind}/${plan.id}/changes/`);
             const known = plan._liveRevision ?? plan.live_revision ?? '';
-            const response = await fetch(`${baseUrl}?since=${encodeURIComponent(known)}`, {
+            const response = await fetch(buildChangesUrl(plan, known), {
                 cache: 'no-store', credentials: 'same-origin',
             });
             if (response.status === 404) {
+                const outcome = await confirmPlanDeleted(current, plan);
+                if (outcome === 'replaced' || outcome === 'keep') {
+                    retrySoon = outcome === 'replaced';
+                    return;
+                }
                 if (active === current && active.plan === plan && !isBusy()) {
                     window.pdfWorkflow.removeDeleted(plan.id);
                     window.planExcel?.reset();
@@ -625,7 +684,10 @@
             const data = await response.json().catch(() => null);
             if (!data?.plan) return;
             if (active?.plan !== plan || editEpoch !== epoch || current.isBusy?.() || saving || deleting
-                || window.relOffline?.liveSending || window.planSectors?.editing) return;
+                || window.relOffline?.liveSending || window.planSectors?.editing) {
+                if (data.replaced_plan_id) retrySoon = true;
+                return;
+            }
             applyLivePlan(current, data.plan, data.revision);
         } catch (_) {
             // Keep the current view while reconnecting.
@@ -633,7 +695,7 @@
         } finally {
             checkingChanges = false;
             if (slowBannerShown) hideSlowCloudSync('Plano actualizado desde la nube.');
-            scheduleReceiveChanges();
+            scheduleReceiveChanges(retrySoon ? 250 : undefined);
         }
     }
     async function syncFromCloud({ reason = 'sync', checkDrive = true } = {}) {
@@ -1053,7 +1115,7 @@
         const parameters = new URLSearchParams();
         if (ownHistory) parameters.set('mine', '1');
         if (statusOnly) parameters.set('status', '1');
-        if (window.pdfWorkflow?.currentPlan) parameters.set('pdf', window.pdfWorkflow.currentPlan.original_plan_id || window.pdfWorkflow.currentPlan.id);
+        if (window.pdfWorkflow?.currentPlan) appendPlanIdentity(parameters, window.pdfWorkflow.currentPlan);
         const container = byId('savedPlansContainer');
         if (!quiet) {
             byId('savedPlansFeedback').textContent = '';
@@ -1064,7 +1126,15 @@
         try {
             const data = await request(`/api/projects/?${parameters}`);
             if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
-            const missing = Object.entries(data.availability || {}).filter(([, state]) => state.exists === false);
+            const pdfState = data.availability?.pdf;
+            if (pdfState?.replaced_by && pdfState.detail_url && active?.kind === 'pdf'
+                && (active.plan.original_plan_id || active.plan.id) === pdfState.id) {
+                const current = active;
+                if (canApplyReplacement(current, current.plan)) {
+                    await refreshReplacedPlan(current, current.plan, pdfState);
+                }
+            }
+            const missing = Object.entries(data.availability || {}).filter(([, state]) => state.exists === false && !state.forbidden && !state.replaced_by);
             if (missing.length && !isBusy()) {
                 for (const [kind, state] of missing) {
                     if (kind !== 'pdf') continue;

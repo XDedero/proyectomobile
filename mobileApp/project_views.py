@@ -181,22 +181,46 @@ def saved_projects(request):
             Q(pdf_plan__owner_username=username) |
             Q(pdf_plan__imported_by=request.user, pdf_plan__owner_username='', pdf_plan__cloud_origin=''))
     availability = {}
+    target_pdf_id = None
     try:
         value = request.GET.get('pdf')
         if value is not None:
             if not value.isascii() or not value.isdecimal() or len(value) > 19:
                 raise ValidationError('Plano debe ser un entero válido mayor que cero.')
             plan_id = positive_integer(int(value), 'Plano', maximum=2**63 - 1)
-            availability['pdf'] = {'id': plan_id, 'exists': PdfPlan.objects.filter(pk=plan_id).exists()}
+            from .live_plans import find_plan_or_replacement
+            found, replaced = find_plan_or_replacement(
+                plan_id,
+                cloud_key=request.GET.get('pdf_key', ''),
+                cloud_origin=request.GET.get('pdf_origin', ''),
+                queryset=PdfPlan.objects.only(
+                    'id', 'cloud_key', 'cloud_origin', 'draft_of_id', 'imported_by_id', 'owner_username',
+                ),
+            )
+            if found is None:
+                availability['pdf'] = {'id': plan_id, 'exists': False}
+                target_pdf_id = plan_id
+            elif replaced and not can_access_plan(request.user, found):
+                availability['pdf'] = {'id': plan_id, 'exists': False, 'forbidden': True}
+                target_pdf_id = plan_id
+            elif replaced:
+                availability['pdf'] = {
+                    'id': plan_id, 'exists': True, 'replaced_by': found.pk,
+                    'detail_url': reverse('detail_pdf', args=[found.pk]),
+                }
+                target_pdf_id = found.pk
+            else:
+                availability['pdf'] = {'id': plan_id, 'exists': True}
+                target_pdf_id = plan_id
     except ValidationError as exc:
         return error_response(exc)
     if status_only:
-        if 'pdf' in availability:
-            projects = projects.filter(pdf_plan_id=availability['pdf']['id'])
+        if target_pdf_id is not None:
+            projects = projects.filter(pdf_plan_id=target_pdf_id)
         else:
             projects = projects.none()
     from .live_plans import resume_backups
-    resume_backups([state['id'] for state in availability.values()] if status_only else None)
+    resume_backups([target_pdf_id] if (status_only and target_pdf_id is not None) else None)
     retry_cloud_registrations(projects.values('pk') if status_only else None)
     from .authorization import prefetch_plan_edit_keys
     prefetch_plan_edit_keys(request.user)
@@ -879,8 +903,13 @@ def refresh_project(request, kind, plan_id):
         warning = ''
         restored = False
         if plan.cloud_origin:
+            from django.db.models import F
             saved = SavedProject.objects.filter(pdf_plan_id=plan.pk).values('cloud_status').first()
-            if saved and saved['cloud_status'] in ('pending', 'uploaded', 'partial'):
+            pending_upload = (
+                bool(saved and saved['cloud_status'] in ('pending', 'uploaded', 'partial'))
+                or LivePlanState.objects.filter(pdf_plan=plan, revision__gt=F('archived_revision')).exists()
+            )
+            if pending_upload:
                 return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             if plan.cloud_workbook_version:
                 remote = cloud_project_reference(plan.cloud_origin)

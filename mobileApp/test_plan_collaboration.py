@@ -484,3 +484,160 @@ class PlanCollaborationTests(TestCase):
         # Deleting the granted sector clears the sector grant immediately.
         self.assertEqual(self.post(original['sectors_url'], {'action': 'delete', 'id': sector_b['id'], 'previous': sector_b}).status_code, 200)
         self.assertFalse(self.other_http.get(original['detail_url']).json()['permissions']['can_assign'])
+
+    def test_replaced_cloud_plan_resolves_seamlessly_for_live_viewers_and_deleted_plan_returns_404(self):
+        from .cloud_projects import manifest_metadata, open_cloud_project
+        from .project_service import export_project
+        from zipfile import ZipFile
+
+        plan = self.original('pdf', saved=True)
+        old = PdfPlan.objects.get(pk=plan['id'])
+        old.cloud_origin = 'live-cloud-pdf'
+        old.cloud_workbook_version = 'live-cloud-excel:old'
+        old.save(update_fields=['cloud_origin', 'cloud_workbook_version'])
+        self.post(plan['permissions_url'], {'grants': [{'user_id': self.other.pk, 'level': 'full'}]})
+        added = self.post(plan['markers_url'], {'page': 1, 'x': .25, 'y': .25, 'label': 'Botón previo'})
+        self.assertEqual(added.status_code, 201)
+
+        old_obj = PdfPlan.objects.get(pk=plan['id'])
+        bundle = export_project('pdf', old_obj)
+        with ZipFile(BytesIO(bundle)) as archive:
+            manifest = json.loads(archive.read('manifest.json'))
+            source = archive.read('plan/source.pdf')
+            workbook = archive.read('workbooks/w1.xlsx')
+        manifest['markers'].append({
+            'page': 1, 'x': .65, 'y': .55, 'label': 'Botón nuevo en la nube', 'sheet': '',
+            'has_area': False, 'area_radius_x': None, 'area_radius_y': None,
+            'area_color': 'rgba(59, 130, 246, 0.25)', 'area_shape': 'ellipse',
+            'button_color': '#2563eb', 'show_description': False, 'piece_source': False,
+            'button_scale': 1.0, 'category_id': None, 'category_name': '',
+        })
+        project = {
+            'id': 'live-cloud-pdf', 'name': 'Plano vivo.pdf', 'projectKey': old_obj.cloud_key,
+            'pdfVersion': '2026-12-20T12:00:00Z', 'excelId': 'live-cloud-excel',
+            'excelName': 'Plano vivo.xlsx', 'date': '2026-12-20T12:00:01Z',
+            'pdfRevision': '2', 'excelRevision': '3',
+        }
+        old_pk = old_obj.pk
+        old_key = old_obj.cloud_key
+        old_changes_url = reverse('live_plan_changes', args=['pdf', old_pk])
+        before = self.other_http.get(old_changes_url, {
+            'cloud_key': old_key, 'cloud_origin': old_obj.cloud_origin,
+        }).json()
+
+        with patch('mobileApp.cloud_projects.read_cloud_snapshot',
+                   return_value=(project, source, workbook, manifest_metadata(manifest), manifest, '')):
+            with self.captureOnCommitCallbacks(execute=True):
+                new_plan, _ = open_cloud_project('live-cloud-pdf', self.owner, replace_plan=old_obj)
+
+        self.assertNotEqual(new_plan.pk, old_pk)
+        self.assertFalse(PdfPlan.objects.filter(pk=old_pk).exists())
+        self.assertEqual(new_plan.cloud_key, old_key)
+
+        # Polling the old plan id with cloud_key must return 200 with the replacement plan, never 404.
+        by_key = self.other_http.get(old_changes_url, {
+            'since': before['revision'], 'cloud_key': old_key,
+        })
+        self.assertEqual(by_key.status_code, 200)
+        payload = by_key.json()
+        self.assertEqual(payload['replaced_plan_id'], old_pk)
+        self.assertEqual(payload['plan']['id'], new_plan.pk)
+        self.assertIn('Botón nuevo en la nube', [m['label'] for m in payload['plan']['markers']])
+
+        # Falling back by cloud_origin also resolves seamlessly when cloud_key changed.
+        by_origin = self.other_http.get(old_changes_url, {
+            'since': before['revision'], 'cloud_key': 'stale-key', 'cloud_origin': 'live-cloud-pdf',
+        })
+        self.assertEqual(by_origin.status_code, 200)
+        self.assertEqual(by_origin.json()['plan']['id'], new_plan.pk)
+
+        # saved_projects availability reports replaced_by instead of exists=False.
+        status_resp = self.other_http.get(reverse('saved_projects'), {
+            'status': '1', 'pdf': old_pk, 'pdf_key': old_key, 'pdf_origin': 'live-cloud-pdf',
+        }).json()
+        self.assertTrue(status_resp['availability']['pdf']['exists'])
+        self.assertEqual(status_resp['availability']['pdf']['replaced_by'], new_plan.pk)
+        self.assertEqual(status_resp['plans'][0]['plan_id'], new_plan.pk)
+
+        # Legacy availability check without cloud_key preserves exact pk semantics.
+        legacy_resp = self.other_http.get(reverse('saved_projects'), {'status': '1', 'pdf': old_pk}).json()
+        self.assertFalse(legacy_resp['availability']['pdf']['exists'])
+
+        # Genuine deletion returns 404 on changes and exists=False on saved_projects.
+        self.assertEqual(self.post(reverse('delete_pdf_plan', args=[new_plan.pk])).status_code, 200)
+        self.assertEqual(self.other_http.get(old_changes_url, {
+            'cloud_key': old_key, 'cloud_origin': 'live-cloud-pdf',
+        }).status_code, 404)
+        deleted_status = self.other_http.get(reverse('saved_projects'), {
+            'status': '1', 'pdf': old_pk, 'pdf_key': old_key, 'pdf_origin': 'live-cloud-pdf',
+        }).json()
+        self.assertFalse(deleted_status['availability']['pdf']['exists'])
+
+    def test_refresh_project_skips_replace_when_live_edit_is_unarchived(self):
+        plan = self.original('pdf', saved=True)
+        obj = PdfPlan.objects.get(pk=plan['id'])
+        obj.cloud_origin = 'live-guard-pdf'
+        obj.cloud_workbook_version = 'live-guard-excel:1'
+        obj.save(update_fields=['cloud_origin', 'cloud_workbook_version'])
+        SavedProject.objects.filter(pdf_plan=obj).update(cloud_status='synced')
+        LivePlanState.objects.update_or_create(pdf_plan=obj, defaults={'revision': 5, 'archived_revision': 4})
+
+        with patch('mobileApp.cloud_projects.open_cloud_project') as mock_restore:
+            resp = self.post(plan['refresh_url'])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['plan']['id'], obj.pk)
+        mock_restore.assert_not_called()
+
+    def test_publish_and_retry_keep_drive_checksums_even_after_concurrent_save(self):
+        from datetime import timedelta
+        from . import terminal_monitor as monitor
+
+        plan = self.original('pdf', saved=False)
+        obj = PdfPlan.objects.get(pk=plan['id'])
+        pdf_sha = 'A' * 64
+        xls_sha = 'B' * 64
+        saved_at = SavedProject.objects.get(pdf_plan=obj).saved_at
+
+        def bump_saved_at(*args, **kwargs):
+            SavedProject.objects.filter(pdf_plan=obj).update(saved_at=saved_at + timedelta(seconds=2))
+            return True
+
+        with (
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task') as queue,
+            patch.object(monitor, '_sync_pdf_plan_worker', return_value={
+                'drive_file_id': 'concurrent-pdf', 'modified_time': '2026-12-20T12:00:00Z',
+                'drive_version': '2', 'sha256_checksum': pdf_sha, 'action': 'created',
+            }),
+            patch.object(monitor, '_sync_workbook_worker', return_value={
+                'drive_file_id': 'concurrent-xlsx', 'modified_time': '2026-12-20T12:00:01Z',
+                'drive_version': '3', 'sha256_checksum': xls_sha, 'action': 'created',
+            }),
+            patch.object(monitor, 'run_supabase_sql_sync', side_effect=bump_saved_at),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', obj, None, saved_at, live=True)
+            queue.call_args.args[0]()
+
+        obj.refresh_from_db()
+        expected = [obj.cloud_key, 'concurrent-pdf', pdf_sha.lower(), 'concurrent-xlsx', xls_sha.lower()]
+        self.assertEqual((obj.cloud_base_state or {}).get('drive_checksums'), expected)
+
+        # retry_cloud_registrations also updates drive_checksums when saved_at advanced.
+        saved = SavedProject.objects.get(pdf_plan=obj)
+        new_checksums = [obj.cloud_key, 'concurrent-pdf', pdf_sha.lower(), 'concurrent-xlsx', 'c' * 64]
+        saved.cloud_status = 'uploaded'
+        saved.cloud_receipt = {
+            'sql': 'SELECT 1;', 'pdf_pk': obj.pk,
+            'workbook_version': obj.cloud_workbook_version,
+            'drive_checksums': new_checksums, 'base_state': {'buttons': {}},
+        }
+        saved.save(update_fields=['cloud_status', 'cloud_receipt'])
+        SavedProject.objects.filter(pk=saved.pk).update(saved_at=saved_at + timedelta(seconds=5))
+        with patch.object(monitor, 'is_monitor_enabled', return_value=True), \
+                patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()), \
+                patch.object(monitor, 'run_supabase_sql_sync', return_value=True):
+            monitor.retry_cloud_registrations([saved.pk])
+        obj.refresh_from_db()
+        self.assertEqual((obj.cloud_base_state or {}).get('drive_checksums'), new_checksums)

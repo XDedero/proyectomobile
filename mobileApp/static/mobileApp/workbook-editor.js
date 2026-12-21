@@ -1273,11 +1273,33 @@
             });
         }
 
-        refreshLive(plan) {
+        refreshLive(plan, meta = {}) {
             if (!this.visible || this.busy || this.hasUnsavedChanges || this.activeEdit || this.formulaDirty || this.pieceEdit || this.context === 'piece-import') return;
             const books = [plan.workbook, plan.listing, ...(plan.markers || []).map(button => button.workbook)];
-            const book = books.find(item => item?.id === this.metadata?.id);
-            if (book && book.revision !== this.metadata.revision) this.reload(true);
+            let book = books.find(item => item?.id === this.metadata?.id);
+            let replacedBook = false;
+            if (!book && meta.replaced) {
+                if (this.context === 'listing' || (meta.previousListingId && this.metadata?.id === meta.previousListingId)) {
+                    book = plan.listing;
+                } else if (meta.previousWorkbookId && this.metadata?.id === meta.previousWorkbookId) {
+                    book = plan.workbook;
+                } else {
+                    const prevMarker = (meta.previousMarkers || []).find(button => button.workbook?.id === this.metadata?.id);
+                    const match = prevMarker && (plan.markers || []).find(button =>
+                        button.page === prevMarker.page
+                        && Math.abs(button.x - prevMarker.x) < 1e-4
+                        && Math.abs(button.y - prevMarker.y) < 1e-4
+                        && (button.sheet_name || '') === (prevMarker.sheet_name || ''));
+                    book = match?.workbook || null;
+                }
+                replacedBook = Boolean(book && book.id !== this.metadata?.id);
+            }
+            if (book && (replacedBook || book.revision !== this.metadata.revision)) {
+                if (replacedBook) {
+                    this.metadata = { ...this.metadata, ...book, preferred_sheet: this.sheet || this.metadata.preferred_sheet };
+                }
+                this.reload(true);
+            }
         }
 
         async reload(force = false) {
