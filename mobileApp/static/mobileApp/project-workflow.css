@@ -146,7 +146,7 @@
 .app-confirm p { margin: 0; color: var(--company-muted, #475569); overflow-wrap: anywhere; }
 .app-confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin-top: 1.1rem; }
 .app-confirm-actions .btn { min-height: 44px; }
-.plan-display-dock { position: relative; z-index: 8; display: flex; flex-wrap: wrap; gap: .5rem .65rem; align-items: center; justify-content: flex-start; padding: .5rem 0; }
+.plan-display-dock { position: relative; z-index: 8; display: flex; flex-wrap: wrap; gap: .5rem .65rem; align-items: center; justify-content: center; padding: .5rem 0; }
 .plan-display-dock[hidden] { display: none; }
 .plan-opacity-control { margin: 0; flex: 1 1 165px; min-width: 140px; max-width: 240px; padding: .35rem .65rem; border: 1px solid var(--company-border, #dbe2ea); border-radius: 10px; background: var(--company-surface, #fffffff2); color: var(--company-ink, #17324d); font-size: .8rem; line-height: 1.2; }
 .plan-opacity-control input { display: block; width: 100%; margin-top: .25rem; }
