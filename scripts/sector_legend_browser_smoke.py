@@ -103,8 +103,52 @@ def check(url, directory):
                 expect(frames).to_have_count(0)
                 expect(labels).to_have_count(0)
 
+                # Many sectors with long names must stay inside the legend box and scroll vertically.
+                page.evaluate('''() => {
+                    const p = projectWorkspace.active.plan;
+                    const names = [
+                        'TOLVA CARGA CAMIONES', 'KBM', 'COMPLEJO EMBARQUE CARGA NORTE',
+                        'COMPLEJO EMBARQUE CARGA SUR', 'CORREA TRANSPORTADORA PRINCIPAL',
+                        'ESTACION DE BOMBEO AUXILIAR', 'PATIO DE ACOPIO SECUNDARIO',
+                        'SALA ELECTRICA GENERAL', 'TALLER DE MANTENCION PESADA',
+                    ];
+                    p.sectors = names.map((name, i) => ({
+                        id: crypto.randomUUID(), name, color: i % 2 ? '#3b82f6' : '#22c55e',
+                        shape: 'rectangle', page: 1, x: 150 + (i % 3) * 180, y: 150 + Math.floor(i / 3) * 140,
+                        width: 110, height: 70, rotation: 0,
+                    }));
+                    planSectors.render(projectWorkspace.active);
+                }''')
+                expect(legend.locator('li')).to_have_count(9)
+                overflow_check = page.evaluate('''() => {
+                    const box = document.querySelector('.plan-sector-legend');
+                    const list = box.querySelector('.plan-sector-legend-list');
+                    const br = box.getBoundingClientRect();
+                    const lr = list.getBoundingClientRect();
+                    const before = list.scrollTop;
+                    list.scrollTop = list.scrollHeight;
+                    const after = list.scrollTop;
+                    const last = list.querySelector('li:last-child .sector-legend-item').getBoundingClientRect();
+                    const style = getComputedStyle(list);
+                    return {
+                        overflowY: style.overflowY,
+                        scrollable: list.scrollHeight > list.clientHeight,
+                        scrolled: after > before,
+                        listInsideBox: lr.top >= br.top - 0.5 && lr.bottom <= br.bottom + 0.5
+                            && lr.left >= br.left - 0.5 && lr.right <= br.right + 0.5,
+                        lastVisibleAfterScroll: last.bottom <= br.bottom + 1 && last.right <= br.right + 1,
+                    };
+                }''')
+                assert overflow_check == {
+                    'overflowY': 'auto',
+                    'scrollable': True,
+                    'scrolled': True,
+                    'listInsideBox': True,
+                    'lastVisibleAfterScroll': True,
+                }, overflow_check
+
                 assert not errors, errors
-                print(f'PASS: legend minimize/maximize, selection zoom, single label and outside click (mobile={mobile})', flush=True)
+                print(f'PASS: legend minimize/maximize, selection zoom, single label, outside click, and scroll containment (mobile={mobile})', flush=True)
                 context.close()
         finally:
             browser.close()
