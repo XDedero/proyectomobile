@@ -31,6 +31,10 @@ def plan_sectors(request, kind, plan_id):
                 sector = data.get('sector')
                 cleaned = clean_sectors([sector], pages=len(plan.pages))[0]
                 previous = next((row for row in rows if row['id'] == cleaned['id']), None)
+                if (cleaned['shape'] == 'polygon' and len(cleaned['points']) != 8
+                        and not (previous and previous.get('shape') == 'polygon'
+                                 and previous.get('points') == cleaned['points'])):
+                    raise ValidationError('Marque ocho puntos distintos en el orden del contorno, sin cruzar los lados.')
                 if previous and not can_edit:
                     return error_response('Necesitas edición total para modificar un sector existente.', 403)
                 if previous != data.get('previous'):

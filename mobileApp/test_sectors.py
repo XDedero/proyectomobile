@@ -200,7 +200,7 @@ class SectorTests(TestCase):
         self.assertEqual(PdfMarker.objects.get(pk=linked.json()['marker']['id']).sheet_name, button.sheet_name)
 
     def test_explicit_assignment_respects_geometry_and_survives_saving(self):
-        vertices = [[-.5, -.5], [.5, -.5], [.5, 0], [0, 0], [0, .5], [-.5, .5]]
+        vertices = [[-.5, -.5], [.5, -.5], [.5, -.1], [.25, -.1], [.25, 0], [0, 0], [0, .5], [-.5, .5]]
         original = self.import_plan('pdf')
         plan = self.post(original['draft_url']).json()['plan']
         workspace = PdfPlan.objects.get(pk=plan['id'])
@@ -245,12 +245,30 @@ class SectorTests(TestCase):
         self.assertEqual(self.post(plan['sectors_url'], {'action': 'delete', 'id': child['id'], 'previous': child}).status_code, 200)
         self.assertTrue(PdfMarker.objects.filter(plan=workspace, sector_id='').exists())
 
-    def test_polygon_requires_six_simple_vertices(self):
+    def test_polygon_requires_eight_simple_vertices_and_keeps_legacy_six(self):
         polygon = dict(self.sector(), shape='polygon',
-                       points=[[-.5, -.5], [.5, -.5], [.5, 0], [0, 0], [0, .5], [-.5, .5]])
-        self.assertEqual(clean_sectors([polygon]), [polygon])
+                       points=[[-.5, -.5], [.5, -.5], [.5, -.1], [.25, -.1], [.25, 0], [0, 0], [0, .5], [-.5, .5]])
+        self.assertEqual(clean_sectors([polygon], allow_legacy_polygons=False), [polygon])
         points = polygon['points']
-        for invalid in (points[:5], points[:-1] + points[:1],
-                        [points[i] for i in (0, 2, 1, 4, 3, 5)], [[i / 10, 0] for i in range(6)]):
+        for invalid in (points[:6], points[:7], points[:-1] + points[:1],
+                        [points[i] for i in (0, 2, 1, 4, 3, 6, 5, 7)], [[i / 10, 0] for i in range(8)]):
             with self.assertRaises(ValidationError):
-                clean_sectors([dict(polygon, points=invalid)])
+                clean_sectors([dict(polygon, points=invalid)], allow_legacy_polygons=False)
+
+        # New polygon creation via API rejects 6-point polygons and accepts 8-point polygons.
+        legacy = dict(self.sector(), shape='polygon',
+                      points=[[-.5, -.5], [.5, -.5], [.5, 0], [0, 0], [0, .5], [-.5, .5]])
+        self.assertEqual(clean_sectors([legacy]), [legacy])
+        plan = self.import_plan('pdf')
+        self.assertEqual(self.post(plan['sectors_url'], {'action': 'save', 'sector': legacy}).status_code, 400)
+        created = self.post(plan['sectors_url'], {'action': 'save', 'sector': polygon})
+        self.assertEqual(created.status_code, 200, created.content)
+
+        # An existing saved 6-point polygon remains readable and editable (name/color/position).
+        obj = PdfPlan.objects.get(pk=plan['id'])
+        obj.sectors = [legacy]
+        obj.save(update_fields=['sectors'])
+        renamed = dict(legacy, name='Legado 6 puntos')
+        self.assertEqual(self.post(plan['sectors_url'], {
+            'action': 'save', 'sector': renamed, 'previous': legacy,
+        }).status_code, 200)

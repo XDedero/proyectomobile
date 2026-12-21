@@ -69,17 +69,17 @@ def check(url, directory):
                     page.locator('#sectorName').fill('Sector interior')
                     page.locator('#sectorShape').select_option('polygon')
                     page.locator('#btnStartSectorDrawing').click()
-                    expect(page.locator('#sectorDrawingHint')).to_contain_text('0 de 6 puntos')
-                    for point in [(-.5, -.5), (.5, -.5), (.5, 0), (0, 0), (0, .5), (-.5, .5)]:
+                    expect(page.locator('#sectorDrawingHint')).to_contain_text('0 de 8 puntos')
+                    for point in [(-.5, -.5), (.5, -.5), (.5, -.1), (.25, -.1), (.25, 0), (0, 0), (0, .5), (-.5, .5)]:
                         tap(*point)
-                    expect(page.locator('#sectorDrawingHint')).to_contain_text('6 de 6 puntos')
+                    expect(page.locator('#sectorDrawingHint')).to_contain_text('8 de 8 puntos')
                     page.locator('#btnSectorUndoPoint').click()
-                    expect(page.locator('#sectorDrawingHint')).to_contain_text('5 de 6 puntos')
+                    expect(page.locator('#sectorDrawingHint')).to_contain_text('7 de 8 puntos')
                     tap(-.5, .5)
                     with page.expect_response('**/sectors/') as saved:
                         page.locator('#btnSectorSave').click()
                     polygon = next(sector for sector in saved.value.json()['sectors'] if sector['shape'] == 'polygon')
-                    assert len(polygon['points']) == 6
+                    assert len(polygon['points']) == 8
                     expect(layer.locator(f'[data-sector-id="{polygon["id"]}"] polygon')).to_be_attached()
                     page.locator('#fullscreenPage').select_option('1')
                     page.wait_for_function('projectWorkspace.active.viewer.pageNumber === 1')

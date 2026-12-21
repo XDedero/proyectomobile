@@ -55,15 +55,15 @@ test('side and corner resizing anchor the opposite edge even on rotated shapes',
     const crossed=resize(original,'e',{x:-1000,y:-1000});
     assert.ok(crossed.width>=1 && crossed.height>=1);
 });
-test('six-point concave sectors follow their contour, including after rotation',()=>{
-    const points=[[-.5,-.5],[.5,-.5],[.5,0],[0,0],[0,.5],[-.5,.5]];
+test('eight-point concave sectors follow their contour, including after rotation',()=>{
+    const points=[[-.5,-.5],[.5,-.5],[.5,-.1],[.25,-.1],[.25,0],[0,0],[0,.5],[-.5,.5]];
     const polygon={...sector,shape:'polygon',points,rotation:37};
     const at=(u,v,page=1)=>{
         const [x,y]=transform(polygon,[u,v]);
         return button(x,y,5,page);
     };
     assert.equal(simplePolygon(points),true);
-    assert.equal(simplePolygon([0,2,1,4,3,5].map(index=>points[index])),false);
+    assert.equal(simplePolygon([0,2,1,4,3,6,5,7].map(index=>points[index])),false);
     assert.equal(containsPoint(polygon,at(-.25,.25)),true);
     assert.equal(containsPoint(polygon,at(.25,.25)),false);
     assert.equal(containsPoint(polygon,at(-.25,.25,2)),false);
