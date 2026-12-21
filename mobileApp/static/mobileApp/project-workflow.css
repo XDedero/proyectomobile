@@ -146,11 +146,11 @@
 .app-confirm p { margin: 0; color: var(--company-muted, #475569); overflow-wrap: anywhere; }
 .app-confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin-top: 1.1rem; }
 .app-confirm-actions .btn { min-height: 44px; }
-.plan-display-dock { position: relative; z-index: 8; display: flex; flex-wrap: wrap; gap: .4rem; justify-content: flex-end; padding: .4rem 0; }
+.plan-display-dock { position: relative; z-index: 8; display: flex; flex-wrap: wrap; gap: .5rem .65rem; align-items: center; justify-content: flex-start; padding: .5rem 0; }
 .plan-display-dock[hidden] { display: none; }
-.plan-opacity-control { margin: 0; width: 220px; max-width: 100%; padding: .5rem .65rem; border-radius: 10px; background: var(--company-surface, #fffffff2); color: var(--company-ink, #17324d); font-size: .85rem; }
-.plan-opacity-control input { display: block; width: 100%; margin-top: .35rem; }
-.plan-fullscreen .plan-display-dock { position: absolute; right: .5rem; top: 65px; max-width: min(240px, 65vw); }
+.plan-opacity-control { margin: 0; flex: 1 1 165px; min-width: 140px; max-width: 240px; padding: .35rem .65rem; border: 1px solid var(--company-border, #dbe2ea); border-radius: 10px; background: var(--company-surface, #fffffff2); color: var(--company-ink, #17324d); font-size: .8rem; line-height: 1.2; }
+.plan-opacity-control input { display: block; width: 100%; margin-top: .25rem; }
+.plan-fullscreen .plan-display-dock { position: absolute; right: .5rem; top: 65px; max-width: min(440px, calc(100vw - 1rem)); justify-content: flex-end; padding: 0; }
 :is(.pdf-plan-marker, .plan-sectors-layer) { opacity: var(--plan-annotation-opacity, 1); }
 .plan-pin-pending { opacity: 1; pointer-events: none; }
 .pdf-marker-coverage-area {
@@ -174,7 +174,7 @@
     .pdf-plan-marker:hover { opacity: 1; transform: translate(-50%, -50%) scale(1.3); z-index: 20; }
     .pdf-plan-marker:hover::after { display: block; }
 }
-@media(max-width:600px) { .plan-fullscreen .plan-display-dock { top: 65px; max-width: 55vw; } }
+@media(max-width:600px) { .plan-fullscreen .plan-display-dock { top: 65px; max-width: calc(100vw - 1rem); } }
 @keyframes planBtnSpin { to { transform: rotate(360deg); } }
 :is(#btnPdfAddMarker, #fullscreenAddMarker).is-loading-button { position: relative; opacity: .88; cursor: progress; }
 :is(#btnPdfAddMarker, #fullscreenAddMarker).is-loading-button::after {
