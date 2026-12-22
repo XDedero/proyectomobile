@@ -139,6 +139,39 @@ def check(url, directory):
                 expect(admin.locator('#sectorPolygonTools')).to_be_visible()
                 expect(admin.locator('[data-sector-vertex]')).to_have_count(8)
 
+                # Dock can be minimized/expanded and dragged cleanly without leaving the viewport.
+                dock_box = admin.locator('.sector-editor-dock')
+                dock_toggle = admin.locator('#btnSectorDockToggle')
+                dock_header = admin.locator('.sector-editor-dock-header')
+                expect(admin.locator('#sectorEditorDockBody')).to_be_visible()
+                dock_toggle.click()
+                expect(admin.locator('#sectorEditorDockBody')).to_be_hidden()
+                expect(dock_toggle).to_have_text('+')
+                expect(dock_toggle).to_have_attribute('aria-expanded', 'false')
+                dock_box_before = dock_box.bounding_box()
+                hdr = dock_header.bounding_box()
+                drag_start_x, drag_start_y = hdr['x'] + 12, hdr['y'] + hdr['height'] / 2
+                admin.mouse.move(drag_start_x, drag_start_y)
+                admin.mouse.down()
+                admin.mouse.move(max(20, drag_start_x - 80), 40, steps=6)
+                admin.mouse.up()
+                dock_box_after = dock_box.bounding_box()
+                assert dock_box_after['y'] < dock_box_before['y'] - 50, (dock_box_before, dock_box_after)
+                assert dock_box_after['x'] >= 0 and dock_box_after['y'] >= 0, dock_box_after
+                dock_toggle.click()
+                expect(admin.locator('#sectorEditorDockBody')).to_be_visible()
+                expect(dock_toggle).to_have_text('−')
+                # Re-expand clamps inside viewport bounds.
+                expanded_box = dock_box.bounding_box()
+                assert expanded_box['x'] + expanded_box['width'] <= width + 1, (expanded_box, width)
+                assert expanded_box['y'] + expanded_box['height'] <= height + 1, (expanded_box, height)
+                # Park dock near bottom while dragging vertex 2 so it never covers the polygon.
+                hdr = dock_header.bounding_box()
+                admin.mouse.move(hdr['x'] + 12, hdr['y'] + hdr['height'] / 2)
+                admin.mouse.down()
+                admin.mouse.move(24, height - 10, steps=4)
+                admin.mouse.up()
+
                 world_of = '''() => {
                     const layer = document.querySelector('.plan-sectors-layer');
                     return [...layer.querySelectorAll('[data-sector-vertex]')].map(el => {

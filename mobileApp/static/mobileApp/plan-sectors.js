@@ -37,8 +37,16 @@
     }
     const dock=document.createElement('section');dock.className='sector-editor-dock';dock.hidden=true;
     dock.setAttribute('aria-label','Editar sector sobre el plano');
-    dock.innerHTML=`<div class="d-flex flex-wrap align-items-center gap-2"><strong id="sectorEditingName" class="text-break me-auto"></strong>
-      <button id="btnSectorSave" type="button" class="btn btn-success btn-sm">Guardar sector</button><button id="btnSectorCancel" type="button" class="btn btn-outline-secondary btn-sm">Cancelar</button></div>
+    dock.innerHTML=`<div class="sector-editor-dock-header" data-dock-drag title="Arrastra para mover el panel">
+      <i class="bi bi-grip-vertical sector-editor-dock-grip" aria-hidden="true"></i>
+      <strong id="sectorEditingName" class="text-break me-auto"></strong>
+      <div class="sector-editor-dock-actions">
+        <button id="btnSectorSave" type="button" class="btn btn-success btn-sm">Guardar sector</button>
+        <button id="btnSectorCancel" type="button" class="btn btn-outline-secondary btn-sm">Cancelar</button>
+        <button id="btnSectorDockToggle" type="button" class="sector-editor-dock-toggle" aria-expanded="true" aria-controls="sectorEditorDockBody" aria-label="Minimizar panel" title="Minimizar panel">−</button>
+      </div>
+    </div>
+    <div id="sectorEditorDockBody" class="sector-editor-dock-body">
       <div id="sectorFigureTools" class="d-flex flex-wrap align-items-center gap-2 mt-2">
         <label id="sectorEditShapeField" class="small d-flex align-items-center gap-2">Forma <select id="sectorEditShape" class="form-select form-select-sm">
           <option value="circle">Círculo / óvalo</option><option value="square">Cuadrado</option><option value="rectangle">Rectángulo</option><option value="triangle">Triángulo</option>
@@ -57,8 +65,70 @@
         <button type="button" id="btnSectorUndo" class="btn btn-outline-secondary btn-sm">Deshacer trazo</button>
         <label class="small">Pincel <input type="range" id="sectorBrushWidth" min="4" max="120" value="30" aria-label="Grosor del pincel"></label>
       </div>
-      <label class="small d-flex align-items-center gap-2">Color del sector <input type="color" id="sectorEditColor" class="form-control form-control-color"></label>`;
+      <label class="small d-flex align-items-center gap-2">Color del sector <input type="color" id="sectorEditColor" class="form-control form-control-color"></label>
+    </div>`;
     document.body.append(dock);
+    const dockHeader=dock.querySelector('.sector-editor-dock-header');
+    const dockBody=byId('sectorEditorDockBody');
+    const dockToggle=byId('btnSectorDockToggle');
+    let dockCollapsed=false,dockDrag=null,dockPosition=null;
+    function applyDockPosition(left,top) {
+        const rect=dock.getBoundingClientRect();
+        const pad=8;
+        const maxLeft=Math.max(pad,window.innerWidth-rect.width-pad);
+        const maxTop=Math.max(pad,window.innerHeight-rect.height-pad);
+        const clampedLeft=Math.round(Math.max(pad,Math.min(maxLeft,left)));
+        const clampedTop=Math.round(Math.max(pad,Math.min(maxTop,top)));
+        dockPosition={left:clampedLeft,top:clampedTop};
+        dock.classList.add('is-dragged');
+        dock.style.left=`${clampedLeft}px`;
+        dock.style.top=`${clampedTop}px`;
+        dock.style.right='auto';
+        dock.style.bottom='auto';
+    }
+    function clampDockPosition() {
+        if(dock.hidden||!dockPosition) return;
+        applyDockPosition(dockPosition.left,dockPosition.top);
+    }
+    function syncDockCollapsed() {
+        dock.classList.toggle('is-collapsed',dockCollapsed);
+        dockBody.hidden=dockCollapsed;
+        dockToggle.setAttribute('aria-expanded',String(!dockCollapsed));
+        dockToggle.setAttribute('aria-label',dockCollapsed?'Maximizar panel':'Minimizar panel');
+        dockToggle.title=dockCollapsed?'Mostrar opciones del sector':'Minimizar panel';
+        dockToggle.textContent=dockCollapsed?'+':'−';
+        clampDockPosition();
+    }
+    syncDockCollapsed();
+    dockToggle.addEventListener('click',()=>{
+        dockCollapsed=!dockCollapsed;
+        syncDockCollapsed();
+    });
+    dockHeader.addEventListener('pointerdown',event=>{
+        if(event.button!==0||!event.isPrimary||event.target.closest('button,input,select,label,a')) return;
+        const rect=dock.getBoundingClientRect();
+        event.preventDefault();
+        event.stopPropagation();
+        dockDrag={id:event.pointerId,offsetX:event.clientX-rect.left,offsetY:event.clientY-rect.top};
+        dock.classList.add('is-dragging');
+        dockHeader.setPointerCapture(event.pointerId);
+    });
+    dockHeader.addEventListener('pointermove',event=>{
+        if(!dockDrag||event.pointerId!==dockDrag.id) return;
+        event.preventDefault();
+        event.stopPropagation();
+        applyDockPosition(event.clientX-dockDrag.offsetX,event.clientY-dockDrag.offsetY);
+    });
+    const endDockDrag=event=>{
+        if(!dockDrag||event.pointerId!==dockDrag.id) return;
+        dockDrag=null;
+        dock.classList.remove('is-dragging');
+        if(dockHeader.hasPointerCapture(event.pointerId)) dockHeader.releasePointerCapture(event.pointerId);
+    };
+    dockHeader.addEventListener('pointerup',endDockDrag);
+    dockHeader.addEventListener('pointercancel',endDockDrag);
+    dockHeader.addEventListener('lostpointercapture',endDockDrag);
+    window.addEventListener('resize',clampDockPosition);
     const legend=document.createElement('section');
     legend.className='plan-sector-legend';legend.hidden=true;
     legend.setAttribute('aria-label','Leyenda de sectores');
@@ -427,12 +497,17 @@
         polygonMode=draft.shape==='polygon'&&draft.points?.length?(polygonTransform?'transform':'vertices'):'vertices';
         editing={context:current,previous,draft,vertices};paint=!transform&&draft.shape==='brush';
         byId('sectorKeepRatio').checked=false;
-        current.viewport.classList.add('sector-editing');dock.hidden=false;syncFields();draw(true);
+        dockCollapsed=false;syncDockCollapsed();
+        current.viewport.classList.add('sector-editing');dock.hidden=false;syncFields();clampDockPosition();draw(true);
         window.projectWorkspace.update();
     }
     function stopEditing() {
         const pointer=gesture?.id;
-        selecting=false;gesture=null;vertexTap=null;editing=null;paint=false;polygonMode='vertices';dock.hidden=true;
+        if(dockDrag) {
+            if(dockHeader.hasPointerCapture(dockDrag.id)) dockHeader.releasePointerCapture(dockDrag.id);
+            dockDrag=null;dock.classList.remove('is-dragging');
+        }
+        selecting=false;gesture=null;vertexTap=null;editing=null;paint=false;polygonMode='vertices';dockCollapsed=false;syncDockCollapsed();dock.hidden=true;
         if(pointer!==undefined&&current?.viewport.hasPointerCapture(pointer)) current.viewport.releasePointerCapture(pointer);
         if(current) current.viewport.classList.remove('sector-editing');
         for(const id of ['fullscreenCreateSector','btnPdfCreateSector','fullscreenSectors','btnPdfSectors']) {
