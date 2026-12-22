@@ -164,3 +164,62 @@ test('project-workflow polls every 4s when saved plans modal is open and uses co
     assert.ok(wfSrc.includes('notifyCatalogChanged'));
     assert.ok(wfSrc.includes('cloud_delete_url'));
 });
+
+test('upsertFileToProjectFolder never overwrites another plan by filename when associationKey differs', async () => {
+    const { GoogleDriveService: drive } = require('../google-drive');
+    const oldList = drive.listFilesInFolder;
+    const oldFetch = drive._fetchWithAuth;
+    const calls = [];
+    try {
+        drive.listFilesInFolder = async () => [
+            { id: 'other-plan-file', name: 'MOTORES VTI.pdf', appProperties: { associationKey: 'project_other' } },
+        ];
+        drive._fetchWithAuth = async (url, options) => {
+            calls.push({ url, method: options.method });
+            return { ok: true, json: async () => ({ id: 'created-file', name: 'MOTORES VTI.pdf' }) };
+        };
+        await drive.upsertFileToProjectFolder({
+            fileName: 'MOTORES VTI.pdf',
+            content: Buffer.from('%PDF-1.4'),
+            associationKey: 'project_mine',
+        });
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].method, 'POST');
+
+        calls.length = 0;
+        drive.listFilesInFolder = async () => [
+            { id: 'legacy-untagged', name: 'MOTORES VTI.pdf', appProperties: {} },
+        ];
+        await drive.upsertFileToProjectFolder({
+            fileName: 'MOTORES VTI.pdf',
+            content: Buffer.from('%PDF-1.4'),
+            associationKey: 'project_mine',
+        });
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].method, 'PATCH');
+    } finally {
+        drive.listFilesInFolder = oldList;
+        drive._fetchWithAuth = oldFetch;
+    }
+});
+
+test('libraryRows keeps unsynced error plans without cloud_origin visible and receiveChanges guards 404 closure', () => {
+    const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
+    const fnSrc = extractFunction(wfSrc, 'function libraryRows(');
+    const ctx = {
+        cloudRows: [{ id: 'drv-1', title: 'Cloud A', cloud_key: 'project_cloud_a', date: '2026-12-22T10:00:00Z' }],
+        localRows: [
+            { kind: 'pdf', plan_id: 1, name: 'Pending Err', cloud_key: 'project_err', cloud_origin: '', cloud_status: 'error', date: '2026-12-22T11:00:00Z' },
+            { kind: 'pdf', plan_id: 2, name: 'Deleted Cloud', cloud_key: 'project_del', cloud_origin: 'drv-del', cloud_status: 'synced', date: '2026-12-22T09:00:00Z' },
+        ],
+        ownHistory: false,
+        cloudLoaded: true,
+        byId: (id) => ({ value: id === 'savedCloudOrder' ? 'newest' : '' }),
+        Intl, Date, Set, Number,
+    };
+    vm.runInNewContext(fnSrc, ctx);
+    const rows = ctx.libraryRows();
+    assert.ok(rows.some(r => r.name === 'Pending Err'));
+    assert.ok(!rows.some(r => r.name === 'Deleted Cloud'));
+    assert.match(wfSrc, /if \(response\.status === 404\)\s*\{\s*if \(\['pending', 'error'\]\.includes\(plan\.cloud_status\)\s*\|\| window\.relOffline\?\.liveSending \|\| plan\._fromOfflineCache\)/);
+});

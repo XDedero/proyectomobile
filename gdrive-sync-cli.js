@@ -364,7 +364,10 @@ async function main() {
 
     if (args['delete-project']) {
         const project = (await cloudProjects()).find(item => item.id === args['drive-id']);
-        if (!project || project.excelId !== args['excel-id']) throw new Error('El proyecto cambió o ya no está en Drive.');
+        if (!project || project.excelId !== args['excel-id']
+                || (args['project-key'] && project.projectKey !== args['project-key'])) {
+            throw new Error('El proyecto cambió o ya no está en Drive.');
+        }
         await deleteProjectFiles([project.id, project.excelId]);
         console.log(JSON.stringify({ ok: true }));
         return;

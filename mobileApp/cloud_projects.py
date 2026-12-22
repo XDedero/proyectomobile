@@ -536,18 +536,32 @@ def has_unsynced_local_changes(plan):
     )
 
 
+def _plan_has_protected_local_data(plan):
+    if has_unsynced_local_changes(plan):
+        return True
+    if plan.drafts.filter(draft_dirty=True).exists():
+        return True
+    if not plan.cloud_origin and not SavedProject.objects.filter(pdf_plan=plan, cloud_status='synced').exists():
+        return True
+    return False
+
+
 def _merge_duplicate_local_plans(canonical, user, pdf_id, project_key=''):
     if canonical is None:
         return
     scope = Q(cloud_origin=pdf_id)
     if project_key:
         scope |= Q(cloud_key=project_key)
-    extras = PdfPlan.objects.filter(scope, draft_of__isnull=True).exclude(pk=canonical.pk).exclude(drafts__draft_dirty=True)
-    for extra in extras:
-        if has_unsynced_local_changes(extra):
-            continue
-        should_adopt_key = bool(project_key and canonical.cloud_key != project_key and extra.cloud_key == project_key)
-        _replace_cached_plan(extra, canonical, preserve_key=should_adopt_key)
+    extra_ids = list(
+        PdfPlan.objects.filter(scope, draft_of__isnull=True).exclude(pk=canonical.pk).values_list('pk', flat=True)
+    )
+    for extra_id in extra_ids:
+        with transaction.atomic():
+            extra = PdfPlan.objects.select_for_update().filter(pk=extra_id, draft_of__isnull=True).first()
+            if not extra or _plan_has_protected_local_data(extra):
+                continue
+            should_adopt_key = bool(project_key and canonical.cloud_key != project_key and extra.cloud_key == project_key)
+            _replace_cached_plan(extra, canonical, preserve_key=should_adopt_key)
 
 
 def _read_embedded_sheets(wb_bytes, project_key, valid_sheets):
@@ -586,6 +600,8 @@ def sync_mobile_workbook(plan, user=None):
         return False
     base = plan.cloud_base_state
     if not isinstance(base, dict) or not isinstance(base.get('mobile_workbook'), dict):
+        return False
+    if has_unsynced_local_changes(plan) or plan.drafts.filter(draft_dirty=True).exists():
         return False
     mobile_info = dict(base['mobile_workbook'])
     expected_sha = str(mobile_info.get('sha256') or '').lower()
@@ -643,6 +659,8 @@ def sync_mobile_workbook(plan, user=None):
     with transaction.atomic():
         locked = PdfPlan.objects.select_for_update().filter(pk=plan.pk, draft_of__isnull=True).first()
         if not locked:
+            return False
+        if has_unsynced_local_changes(locked) or locked.drafts.filter(draft_dirty=True).exists():
             return False
         current_base = locked.cloud_base_state if isinstance(locked.cloud_base_state, dict) else {}
         if current_base.get('mobile_workbook') != mobile_info:
@@ -752,7 +770,10 @@ def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=Fals
         ), None)
         if previous:
             if replace_plan and previous.pk != replace_plan.pk:
-                _replace_cached_plan(replace_plan, previous)
+                if not _replace_cached_plan(replace_plan, previous):
+                    live = PdfPlan.objects.filter(pk=replace_plan.pk, draft_of__isnull=True).first()
+                    if live:
+                        return live, ''
             if merge_duplicates:
                 _merge_duplicate_local_plans(previous, user, pdf_id, reference.get('projectKey') or '')
             return previous, ''
@@ -768,7 +789,10 @@ def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=Fals
     previous = PdfPlan.objects.filter(cloud_snapshot=identity).first()
     if replace_plan and previous and previous.pk != replace_plan.pk:
         # Reuse an already validated download, preserving role assignments.
-        _replace_cached_plan(replace_plan, previous)
+        if not _replace_cached_plan(replace_plan, previous):
+            live = PdfPlan.objects.filter(pk=replace_plan.pk, draft_of__isnull=True).first()
+            if live:
+                return live, ''
     if previous:
         fields = {}
         if not previous.auto_save:
@@ -836,6 +860,10 @@ def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=Fals
         plan.source_content = source
     try:
         with transaction.atomic():
+            if replace_plan is not None:
+                locked_replace = PdfPlan.objects.select_for_update().filter(pk=replace_plan.pk, draft_of__isnull=True).first()
+                if locked_replace is not None and _plan_has_protected_local_data(locked_replace):
+                    return locked_replace, ''
             import_shared_project(plan, source, markers,
                                   {'w1': {'name': excel_name, 'content': content, 'sheets': sheets}}, manifest, user,
                                   restore_maintenance=True)
@@ -850,7 +878,12 @@ def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=Fals
             if replace_plan and replace_plan.pk != plan.pk:
                 # Cloud copies are regenerated on demand; only local installs keep a zipped snapshot.
                 bundle = b'' if getattr(settings, 'PLANOS_CLOUD_MODE', False) else export_project('pdf', plan, source=source)
-                _replace_cached_plan(replace_plan, plan, content=bundle)
+                if not _replace_cached_plan(replace_plan, plan, content=bundle):
+                    live = PdfPlan.objects.filter(pk=replace_plan.pk, draft_of__isnull=True).first()
+                    if live:
+                        plan.source.delete(save=False) if plan.source else None
+                        plan.delete()
+                        return live, ''
             if merge_duplicates:
                 _merge_duplicate_local_plans(plan, user, pdf_id, project_key)
             if not replace_plan and project_key and len(project_key) <= 80 and plan.cloud_key != project_key:
@@ -864,7 +897,10 @@ def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=Fals
             previous = PdfPlan.objects.filter(cloud_snapshot=identity).first()
             if previous:
                 if replace_plan and previous.pk != replace_plan.pk:
-                    _replace_cached_plan(replace_plan, previous)
+                    if not _replace_cached_plan(replace_plan, previous):
+                        live = PdfPlan.objects.filter(pk=replace_plan.pk, draft_of__isnull=True).first()
+                        if live:
+                            return live, ''
                 if merge_duplicates:
                     _merge_duplicate_local_plans(previous, user, pdf_id, project_key)
                 return previous, warning
@@ -874,19 +910,30 @@ def open_cloud_project(pdf_id, user, replace_plan=None, *, merge_duplicates=Fals
 
 @transaction.atomic
 def _replace_cached_plan(old, new, *, content=None, preserve_key=True):
-    from .models import PlanRole
+    from .models import PlanEditGrant, PlanRole
     from .project_views import clear_plan_files
-    if old.pk == new.pk or not PdfPlan.objects.filter(pk=old.pk).exists():
-        return
-    for role in PlanRole.objects.filter(pdf_plans=old):
+    locked_old = PdfPlan.objects.select_for_update().filter(pk=old.pk, draft_of__isnull=True).first()
+    if locked_old is None or locked_old.pk == new.pk:
+        return False
+    if _plan_has_protected_local_data(locked_old):
+        return False
+    for role in PlanRole.objects.filter(pdf_plans=locked_old):
         role.pdf_plans.add(new)
-    saved = SavedProject.objects.filter(pdf_plan=old).first()
+    saved = SavedProject.objects.filter(pdf_plan=locked_old).first()
     if saved:
         SavedProject.objects.update_or_create(pdf_plan=new, defaults={
             'name': new.name, 'content': content if content is not None else export_project('pdf', new), 'saved_by': saved.saved_by,
             'cloud_status': 'synced', 'cloud_error': ''})
-    original_key = old.cloud_key
-    clear_plan_files('pdf', old)
+    original_key = locked_old.cloud_key
+    if not preserve_key and original_key and new.cloud_key and original_key != new.cloud_key:
+        for grant in PlanEditGrant.objects.filter(cloud_key=original_key):
+            PlanEditGrant.objects.get_or_create(
+                cloud_key=new.cloud_key,
+                user_id=grant.user_id,
+                defaults={'level': grant.level, 'sector_id': grant.sector_id},
+            )
+    clear_plan_files('pdf', locked_old)
     if preserve_key and original_key and new.cloud_key != original_key:
         PdfPlan.objects.filter(pk=new.pk).update(cloud_key=original_key)
         new.cloud_key = original_key
+    return True

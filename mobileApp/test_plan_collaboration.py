@@ -498,6 +498,10 @@ class PlanCollaborationTests(TestCase):
         self.post(plan['permissions_url'], {'grants': [{'user_id': self.other.pk, 'level': 'full'}]})
         added = self.post(plan['markers_url'], {'page': 1, 'x': .25, 'y': .25, 'label': 'Botón previo'})
         self.assertEqual(added.status_code, 201)
+        from django.db.models import F
+        from .models import LivePlanState, SavedProject
+        LivePlanState.objects.filter(pdf_plan=old).update(archived_revision=F('revision'))
+        SavedProject.objects.filter(pdf_plan=old).update(cloud_status='synced')
 
         old_obj = PdfPlan.objects.get(pk=plan['id'])
         bundle = export_project('pdf', old_obj)

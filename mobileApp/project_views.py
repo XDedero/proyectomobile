@@ -289,14 +289,19 @@ def _delete_unreferenced_plan_source(storage, name):
 
 
 def clear_plan_files(kind, plan):
+    from .models import PdfMarker
     files = [(plan.source.storage, plan.source.name)] if plan.source else []
     workbook_ids = {plan.workbook_id, plan.listing_id} - {None}
     plan._keep_cloud = True
     with transaction.atomic():
         plan.delete()
-        for workbook_id in workbook_ids:
-            WorkbookDocument.objects.filter(pk=workbook_id, pdf_workspaces__isnull=True, pdf_listings__isnull=True,
-                markers__isnull=True, saved_motor__isnull=True).delete()
+        if workbook_ids:
+            WorkbookDocument.objects.filter(
+                pk__in=workbook_ids, pdf_workspaces__isnull=True, pdf_listings__isnull=True,
+                markers__isnull=True, saved_motor__isnull=True,
+            ).exclude(
+                pk__in=PdfMarker.objects.filter(source_workbook_id__isnull=False).values('source_workbook_id'),
+            ).delete()
         for storage, name in files:
             transaction.on_commit(lambda storage=storage, name=name: _delete_unreferenced_plan_source(storage, name))
 
@@ -426,6 +431,8 @@ def permanently_delete_plan_records(plans, *, keep_cloud=False):
             pdf_listings__isnull=True,
             markers__isnull=True,
             saved_motor__isnull=True,
+        ).exclude(
+            pk__in=PdfMarker.objects.filter(source_workbook_id__isnull=False).values('source_workbook_id'),
         )
         workbook_refs = [ref for ref in orphan_books.values_list('content', flat=True) if isinstance(ref, str) and ref]
         orphan_books.delete()
@@ -440,10 +447,23 @@ def permanently_delete_plan_records(plans, *, keep_cloud=False):
 @require_POST
 @api_permissions()
 def clear_local_project(request, kind, plan_id):
+    from django.db.models import F
+    from .models import LivePlanState
     plan = get_plan(kind, plan_id)
     if not can_clear_local(kind, plan, request.user):
         return error_response('No tiene permiso para limpiar esta copia.', status=403)
-    clear_plan_files(kind, plan)
+    with transaction.atomic():
+        locked = get_object_or_404(PdfPlan.objects.select_for_update(), pk=plan.pk)
+        has_pending = (
+            SavedProject.objects.filter(
+                pdf_plan=locked, cloud_status__in=('pending', 'uploaded', 'partial', 'error'),
+            ).exists()
+            or LivePlanState.objects.filter(pdf_plan=locked, revision__gt=F('archived_revision')).exists()
+            or locked.drafts.filter(draft_dirty=True).exists()
+        )
+        if has_pending:
+            return error_response('Este plano tiene cambios pendientes de sincronizar y no se puede limpiar.', status=409)
+        clear_plan_files(kind, locked)
     return JsonResponse({'deleted': True})
 
 
@@ -714,7 +734,8 @@ _CLEANUP_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix='storag
 
 def _cleanup_replaced_content(reference_name):
     from django.core.files.storage import default_storage
-    if not reference_name or any(
+    from .terminal_monitor import is_content_ref_pinned
+    if not reference_name or is_content_ref_pinned(reference_name) or any(
         model.objects.filter(content=reference_name).exists()
         for model in (WorkbookDocument, SavedProject)
     ):

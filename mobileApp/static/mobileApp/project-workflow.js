@@ -682,6 +682,10 @@
                 cache: 'no-store', credentials: 'same-origin',
             });
             if (response.status === 404) {
+                if (['pending', 'error'].includes(plan.cloud_status)
+                        || window.relOffline?.liveSending || plan._fromOfflineCache) {
+                    return;
+                }
                 const outcome = await confirmPlanDeleted(current, plan);
                 if (outcome === 'replaced' || outcome === 'keep') {
                     retrySoon = outcome === 'replaced';
@@ -1363,7 +1367,9 @@
             if (a.cloud_key || a.cloud_origin || b.cloud_key || b.cloud_origin) return false;
             return a.plan_id != null && b.plan_id != null && a.plan_id === b.plan_id;
         };
-        const uploadingStatus = (item) => ['pending', 'uploaded', 'partial'].includes(item?.cloud_status);
+        const uploadingStatus = (item) =>
+            ['pending', 'uploaded', 'partial'].includes(item?.cloud_status)
+            || (item?.cloud_status === 'error' && !item?.cloud_origin);
         for (const copy of localRows) {
             const match = entries.find(({ cloud, copies }) =>
                 copies.some(local => sameLocal(local, copy)) ||

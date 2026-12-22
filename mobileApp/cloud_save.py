@@ -333,24 +333,26 @@ def merge_only_additions(plan, user, content=None, *, prefetched_target=None, pr
             if item['source_output'] == button.sheet_name:
                 item['source_output'] = item['sheet_name']
             restored.append(item)
+        from django.db import transaction
         # Keep imported source files alive while recreating their marker rows.
-        plan.markers.filter(pk__in=additions).update(source_workbook=None)
-        plan.markers.all().delete()
-        content = write_sheet_origins(content, {row['name']: row['origin_uuid'] for row in specs if row['origin_uuid']})
-        document.plan_mode = remote.workbook.plan_mode
-        document.save(update_fields=['plan_mode'])
-        store(document, content, user)
-        document.plan_sheets.all().delete()
-        PlanWorkbookSheet.objects.bulk_create([PlanWorkbookSheet(workbook=document, created_by=user, **spec) for spec in specs])
-        PdfMarker.objects.bulk_create([PdfMarker(plan=plan, workbook=document, **item) for item in restored])
-        plan.name, plan.owner_username = remote.name, remote.owner_username
-        plan.display_settings = remote.display_settings
-        plan.sectors = remote.sectors
-        plan.cloud_workbook_version = remote.cloud_workbook_version
-        plan.workbook = document
-        plan.save(update_fields=['name', 'owner_username', 'cloud_workbook_version', 'display_settings', 'sectors'])
-        organize_project_sheets(plan, user)
-        plan.workbook = WorkbookDocument.objects.get(pk=plan.workbook_id)
+        with transaction.atomic():
+            plan.markers.filter(pk__in=additions).update(source_workbook=None)
+            plan.markers.all().delete()
+            content = write_sheet_origins(content, {row['name']: row['origin_uuid'] for row in specs if row['origin_uuid']})
+            document.plan_mode = remote.workbook.plan_mode
+            document.save(update_fields=['plan_mode'])
+            store(document, content, user)
+            document.plan_sheets.all().delete()
+            PlanWorkbookSheet.objects.bulk_create([PlanWorkbookSheet(workbook=document, created_by=user, **spec) for spec in specs])
+            PdfMarker.objects.bulk_create([PdfMarker(plan=plan, workbook=document, **item) for item in restored])
+            plan.name, plan.owner_username = remote.name, remote.owner_username
+            plan.display_settings = remote.display_settings
+            plan.sectors = remote.sectors
+            plan.cloud_workbook_version = remote.cloud_workbook_version
+            plan.workbook = document
+            plan.save(update_fields=['name', 'owner_username', 'cloud_workbook_version', 'display_settings', 'sectors'])
+            organize_project_sheets(plan, user)
+            plan.workbook = WorkbookDocument.objects.get(pk=plan.workbook_id)
         return True
     finally:
         if remote.pk not in existing:

@@ -5,6 +5,7 @@ Tablas Excel/CSV, y sincronización con Supabase Cloud y Google Drive).
 """
 
 import hashlib
+from collections import Counter
 import json
 import math
 import os
@@ -39,6 +40,43 @@ from .models import (
 )
 
 
+_REGISTRATION_LOCK = threading.Lock()
+_PINNED_CONTENT_REFS = Counter()
+
+
+def is_content_ref_pinned(name):
+    if not isinstance(name, str) or not name:
+        return False
+    with _REGISTRATION_LOCK:
+        return _PINNED_CONTENT_REFS.get(name, 0) > 0
+
+
+def _pin_content_refs(refs):
+    if not refs:
+        return
+    with _REGISTRATION_LOCK:
+        for ref in refs:
+            if isinstance(ref, str) and ref:
+                _PINNED_CONTENT_REFS[ref] += 1
+
+
+def _unpin_content_refs(refs):
+    released = []
+    if not refs:
+        return released
+    with _REGISTRATION_LOCK:
+        for ref in refs:
+            if not isinstance(ref, str) or not ref:
+                continue
+            remaining = _PINNED_CONTENT_REFS.get(ref, 0) - 1
+            if remaining <= 0:
+                _PINNED_CONTENT_REFS.pop(ref, None)
+                released.append(ref)
+            else:
+                _PINNED_CONTENT_REFS[ref] = remaining
+    return released
+
+
 @receiver(post_delete, sender=WorkbookDocument)
 @receiver(post_delete, sender=SavedProject)
 def delete_private_content(sender, instance, using, **kwargs):
@@ -49,7 +87,9 @@ def delete_private_content(sender, instance, using, **kwargs):
 
     def remove():
         # Fixtures or copied records can share a reference. Also respect a
-        # transaction rollback and readers of other still-live records.
+        # transaction rollback, in-flight cloud uploads, and still-live records.
+        if is_content_ref_pinned(name):
+            return
         if any(model.objects.using(using).filter(content=name).exists()
                for model in (WorkbookDocument, SavedProject)):
             return
@@ -112,6 +152,9 @@ def enqueue_sync_task(fn):
             close_old_connections()
 
     _SYNC_EXECUTOR.submit(runner)
+
+
+_ORIGINAL_ENQUEUE_SYNC_TASK = enqueue_sync_task
 
 
 def print_live_event(tag, title, lines):
@@ -358,10 +401,17 @@ def on_plan_deleted(sender, instance, **kwargs):
         return
     if not is_monitor_enabled() or getattr(instance, '_keep_cloud', False):
         return
-    if getattr(instance, 'cloud_snapshot', None) and not getattr(instance, '_force_cloud_delete', False):
+    if not getattr(instance, '_force_cloud_delete', False):
         return
     project_key = instance.cloud_key
-    if not project_key.startswith('project_') and not getattr(instance, 'cloud_origin', ''):
+    if not isinstance(project_key, str) or not project_key.startswith('project_'):
+        return
+    using = kwargs.get('using')
+    origin = getattr(instance, 'cloud_origin', '') or ''
+    siblings = Q(cloud_key=project_key)
+    if origin:
+        siblings |= Q(cloud_origin=origin)
+    if PdfPlan.objects.using(using).filter(siblings, draft_of__isnull=True).exists():
         return
     workbook_id = instance.workbook_id or instance.listing_id
     workbook_key = ''
@@ -475,8 +525,16 @@ def on_pdf_marker_deleted(sender, instance, **kwargs):
 
 @receiver(post_delete, sender=PdfMarker)
 def delete_button_source(sender, instance, using, **kwargs):
-    if instance.source_workbook_id:
-        WorkbookDocument.objects.using(using).filter(pk=instance.source_workbook_id, plan_mode='source').delete()
+    source_id = instance.source_workbook_id
+    if not source_id:
+        return
+    if PdfMarker.objects.using(using).filter(source_workbook_id=source_id).exists():
+        return
+    WorkbookDocument.objects.using(using).filter(
+        pk=source_id, plan_mode='source',
+        pdf_workspaces__isnull=True, pdf_listings__isnull=True,
+        markers__isnull=True, saved_motor__isnull=True,
+    ).delete()
 
 
 def _sync_workbook_worker(wb_pk, wb_revision, wb_plan_mode, wb_is_motor, content_bytes, assoc_key, drive_filename,
@@ -1029,6 +1087,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     display = manifest.get('display_settings', {})
     company = workspace.get()
     active_key = (company.company_id if company else None, saved_pk or plan_pk, saved_at.isoformat())
+    pinned_refs = tuple({ref for ref in (content_reference, workbook_ref) if isinstance(ref, str) and ref})
+    pinned_now = [False]
     with _REGISTRATION_LOCK:
         _ACTIVE_PUBLISH_KEYS.add(active_key)
     SavedProject.objects.filter(**target).update(cloud_status='pending', cloud_error='', cloud_stage='queued', cloud_progress=5)
@@ -1080,7 +1140,10 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         completed = 5
         timings = []
         stage, started = 'queued', queued_at
-        pdf_reused = unchanged = False
+        pdf_reused = unchanged = superseded = False
+
+        def is_superseded():
+            return not SavedProject.objects.filter(**target).exists()
 
         def next_stage(name):
             nonlocal stage, started
@@ -1096,7 +1159,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
 
         def publish_unchanged(prev_base, prev_cloud, pdf_drive_id, workbook_version_now):
             """Both files match the last confirmed publication: write only changed rows."""
-            nonlocal completed
+            nonlocal completed, superseded
             progress('database', 60)
             excel_drive_id, key = prev_cloud['excel_id'], prev_cloud['key']
             remote_ids = {str(pk): value for pk, value in (prev_cloud.get('remote_marker_ids') or {}).items()}
@@ -1128,13 +1191,16 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             if script is None:
                 database_ok = True
             else:
+                if is_superseded():
+                    superseded = True
+                    return False
                 receipt = {'sql': full_script, 'pdf_pk': plan_pk, 'workbook_version': workbook_version_now,
                            'base_state': {**prev_base, **base_state}, 'synced_cloud': {**synced, 'remote_marker_ids': {}}}
                 SavedProject.objects.filter(**target).update(cloud_receipt=receipt, cloud_status='uploaded', cloud_error='',
                                                              cloud_stage='database', cloud_progress=100)
                 completed = 100
                 database_ok = run_supabase_sql_sync('Cambios del plano registrados', script, attempts=1)
-                if not database_ok and delta is not None:
+                if not database_ok and delta is not None and not is_superseded():
                     # The remote rows drifted or the reply was lost: rewrite this plan's rows in one transaction.
                     database_ok = run_supabase_sql_sync('Plano completo registrado en una transacción', full_script, attempts=1)
                     with_ids = True
@@ -1150,7 +1216,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             return True
 
         try:
-            if not SavedProject.objects.filter(**target).exists():
+            if is_superseded():
+                superseded = True
                 return
             current_shared, current_pdf_id = shared, pdf_id
             current_previous_workbook_version, current_has_snapshot = previous_workbook_version, has_snapshot
@@ -1178,6 +1245,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     and prev_cloud.get('manifest_extra_sha256') == manifest_extra_sha256):
                 unchanged = pdf_reused = True
                 database_ok = publish_unchanged(prev_base, prev_cloud, current_pdf_id, current_previous_workbook_version)
+                if superseded:
+                    return
                 state = 'synced' if database_ok else 'uploaded'
                 error = ''
                 return
@@ -1213,6 +1282,9 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 _sync_pdf_plan_worker is _ORIGINAL_SYNC_PDF_WORKER
                 and _sync_workbook_worker is _ORIGINAL_SYNC_WORKBOOK_WORKER
             )
+            if is_superseded():
+                superseded = True
+                return
             if use_batched:
                 progress('excel' if can_reuse_pdf else 'pdf', 45 if can_reuse_pdf else 20)
                 batch_spec = {
@@ -1311,6 +1383,9 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 remote.pop(field, None)
                 if record.get(attr):
                     remote[field] = record[attr]
+            if is_superseded():
+                superseded = True
+                return
             identity = snapshot_identity(remote, manifest_metadata(manifest), manifest)
             local = PdfPlan.objects.filter(pk=plan_pk)
             local.update(cloud_origin=pdf['drive_file_id'], cloud_workbook_version=workbook_version(remote),
@@ -1380,6 +1455,9 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             with _REGISTRATION_LOCK:
                 _ACTIVE_PUBLISH_KEYS.discard(active_key)
             next_stage('finished')
+            if superseded:
+                _log_line(f"  [PROJECT PERF] kind={kind} state=superseded live={live} unchanged_files={unchanged} pdf_reused={pdf_reused} {' '.join(timings)}")
+                return
             _log_line(f"  [PROJECT PERF] kind={kind} state={state} live={live} unchanged_files={unchanged} pdf_reused={pdf_reused} {' '.join(timings)}")
             SavedProject.objects.filter(**target).update(cloud_status=state, cloud_error=error,
                 cloud_stage='done' if state == 'synced' else state, cloud_progress=100 if state == 'synced' else completed)
@@ -1388,15 +1466,42 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 invalidate_cloud_projects_cache()
 
     def publish_in_order():
-        with publication_lock(saved_pk):
-            publish()
+        if not pinned_now[0] and pinned_refs:
+            _pin_content_refs(pinned_refs)
+            pinned_now[0] = True
+        try:
+            with publication_lock(saved_pk or plan_pk):
+                publish()
+        finally:
+            if pinned_now[0]:
+                released = _unpin_content_refs(pinned_refs)
+                pinned_now[0] = False
+                if released:
+                    from .project_views import _schedule_cleanup_replaced_content
+                    for ref in released:
+                        if ref and not any(
+                            model.objects.filter(content=ref).exists()
+                            for model in (WorkbookDocument, SavedProject)
+                        ):
+                            _schedule_cleanup_replaced_content(ref)
 
-    transaction.on_commit(lambda: enqueue_sync_task(publish_in_order))
+    def schedule():
+        if enqueue_sync_task is _ORIGINAL_ENQUEUE_SYNC_TASK and pinned_refs:
+            _pin_content_refs(pinned_refs)
+            pinned_now[0] = True
+        try:
+            enqueue_sync_task(publish_in_order)
+        except Exception:
+            if pinned_now[0]:
+                _unpin_content_refs(pinned_refs)
+                pinned_now[0] = False
+            raise
+
+    transaction.on_commit(schedule)
 
 
 _REGISTRATION_RETRIES = {}
 _ACTIVE_PUBLISH_KEYS = set()
-_REGISTRATION_LOCK = threading.Lock()
 
 
 _MAX_REGISTRATION_RETRIES = 512

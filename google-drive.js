@@ -423,7 +423,7 @@ const GoogleDriveService = {
         if (!driveTarget && !localRecordKey) {
             existing = existingFiles.find(f =>
                 (f.appProperties && f.appProperties.associationKey === String(assocKey)) ||
-                f.name.toLowerCase() === fileName.toLowerCase()
+                (!f.appProperties?.associationKey && f.name.toLowerCase() === fileName.toLowerCase())
             );
         }
 
@@ -540,7 +540,7 @@ const GoogleDriveService = {
         if (!targets.length && folderId) {
             if (projectKey) {
                 if (!PROJECT_KEY_PATTERN.test(projectKey)) throw new Error('Clave de proyecto no válida.');
-                const files = await this.listFilesInFolder(folderId);
+                const files = await this.listFilesInFolder(folderId, projectKey);
                 targets = files.filter(file => {
                     const properties = file.appProperties || {};
                     return properties.associationKey === projectKey;
