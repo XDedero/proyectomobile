@@ -140,23 +140,30 @@ def check_browser(url, directory):
             page.evaluate('switchView(viewMainMenu)')
             context.set_offline(True)
             page.locator('#btnSavedPlans').click()
-            row = page.locator('.saved-plan-row').filter(
-                has=page.get_by_role('button', name='Quitar copia de este dispositivo'))
-            expect(row).to_be_visible()
+            expect(page.locator('#savedDeviceFilter')).to_have_count(0)
+            expect(page.locator('#savedPlansContainer')).to_contain_text('Sin conexión con la nube')
+            expect(page.locator('.saved-plan-row')).to_have_count(0)
+            for removed_label in (
+                'Abrir versión de la nube',
+                'Quitar copia de este dispositivo',
+                'Quitar copia de esta instalación local',
+            ):
+                expect(page.get_by_role('button', name=removed_label)).to_have_count(0)
             workbook_url = page.request.get(url.rstrip('/') + plan['detail_url']).json()['workbook']['download_url']
             assert page.evaluate("""async url => {
                 const response = await fetch(url);
                 const bytes = new Uint8Array(await response.arrayBuffer());
                 return response.headers.get('X-Reloncavi-Offline') === '1' && bytes[0] === 80 && bytes[1] === 75;
             }""", workbook_url)
-            row.get_by_role('button', name='Quitar copia de este dispositivo').click()
-            page.get_by_role('button', name='Quitar copia', exact=True).click()
-            expect(row).to_have_count(0)
-            assert page.evaluate('relOffline.downloadedPlans()') == []
+            assert page.evaluate("""async () => {
+                const rows = await relOffline.downloadedPlans();
+                for (const row of rows) await relOffline.clearDownloadedPlan(row);
+                return (await relOffline.downloadedPlans()).length;
+            }""") == 0
             context.set_offline(False)
             assert page.request.get(url.rstrip('/') + plan['detail_url']).ok
             page.locator('#modalSavedPlans .btn-close').click()
-            print('PASS: offline PDF and XLSX are discoverable and removing them preserves the server plan', flush=True)
+            print('PASS: cloud-only saved plans hides device-only copies offline and clearing IndexedDB preserves the server plan', flush=True)
 
             page.goto(url)
             page.wait_for_function('appState.authReady && appState.user !== null')

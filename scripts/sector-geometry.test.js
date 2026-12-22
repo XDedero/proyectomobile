@@ -1,6 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {coverage,contains,containsPoint,sectorAt,simplePolygon,resize,transform}=require('../mobileApp/static/mobileApp/sector-geometry.js');
+const {coverage,contains,containsPoint,sectorAt,simplePolygon,resize,transform,fromWorldPolygon}=require('../mobileApp/static/mobileApp/sector-geometry.js');
 const sector={id:'test',name:'Zona',shape:'rectangle',page:1,x:200,y:200,width:200,height:200,rotation:0};
 const button=(x,y=200,radius=20,page=1)=>({x,y,radius,page});
 
@@ -77,4 +77,22 @@ test('an old button inside nested sectors resolves to one sector regardless of d
     assert.equal(sectorAt([inner,sector],button(200)).id,'inner');
     assert.equal(sectorAt([inner,sector],button(250)).id,sector.id);
     assert.equal(sectorAt([sector,inner],button(200,200,20,2)),undefined);
+});
+test('editing one vertex of an eight-point polygon keeps the other seven fixed',()=>{
+    const points=[[-.5,-.5],[.5,-.5],[.5,-.1],[.25,-.1],[.25,0],[0,0],[0,.5],[-.5,.5]];
+    for (const rotation of [0, 37]) {
+        const polygon={...sector,shape:'polygon',points,rotation};
+        const before=points.map(pt=>transform(polygon,pt));
+        const target=[before[2][0]+35,before[2][1]-18];
+        const nextWorld=before.map((pt,idx)=>idx===2?target:pt);
+        const updated=fromWorldPolygon(polygon,nextWorld);
+        assert.equal(updated.rotation,0);
+        assert.equal(updated.points.length,8);
+        assert.ok(updated.points.every(([u,v])=>u>=-0.5&&u<=0.5&&v>=-0.5&&v<=0.5));
+        const after=updated.points.map(pt=>transform(updated,pt));
+        for (let i=0;i<8;i++) {
+            const expected=i===2?target:before[i];
+            assert.ok(Math.hypot(after[i][0]-expected[0],after[i][1]-expected[1])<1e-9,`vertex ${i} drifted`);
+        }
+    }
 });

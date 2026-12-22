@@ -272,3 +272,36 @@ class SectorTests(TestCase):
         self.assertEqual(self.post(plan['sectors_url'], {
             'action': 'save', 'sector': renamed, 'previous': legacy,
         }).status_code, 200)
+
+    def test_editing_single_vertex_of_eight_point_polygon_persists_exact_others_and_rejects_crossing(self):
+        points = [[-.5, -.5], [.5, -.5], [.5, -.1], [.25, -.1], [.25, 0], [0, 0], [0, .5], [-.5, .5]]
+        polygon = dict(self.sector(), shape='polygon', x=300, y=300, width=200, height=200, rotation=0, points=points)
+        plan = self.import_plan('pdf')
+        self.assertEqual(self.post(plan['sectors_url'], {'action': 'save', 'sector': polygon}).status_code, 200)
+
+        def to_world(sector, pt):
+            return (sector['x'] + pt[0] * sector['width'], sector['y'] + pt[1] * sector['height'])
+
+        before_world = [to_world(polygon, pt) for pt in points]
+        next_world = list(before_world)
+        next_world[2] = (before_world[2][0] + 40, before_world[2][1] - 20)
+        xs = [p[0] for p in next_world]
+        ys = [p[1] for p in next_world]
+        left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
+        cx, cy = (left + right) / 2, (top + bottom) / 2
+        w, h = right - left, bottom - top
+        edited = dict(polygon, x=cx, y=cy, width=w, height=h, rotation=0,
+                      points=[[(px - cx) / w, (py - cy) / h] for px, py in next_world])
+        resp = self.post(plan['sectors_url'], {'action': 'save', 'sector': edited, 'previous': polygon})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        saved = resp.json()['sectors'][0]
+        after_world = [to_world(saved, pt) for pt in saved['points']]
+        for idx, (exp, got) in enumerate(zip(next_world, after_world)):
+            self.assertAlmostEqual(exp[0], got[0], places=6, msg=f'vertex {idx} x')
+            self.assertAlmostEqual(exp[1], got[1], places=6, msg=f'vertex {idx} y')
+
+        # Crossing edges must be rejected.
+        crossed = dict(saved, points=[saved['points'][i] for i in (0, 2, 1, 4, 3, 6, 5, 7)])
+        self.assertEqual(self.post(plan['sectors_url'], {
+            'action': 'save', 'sector': crossed, 'previous': saved,
+        }).status_code, 400)

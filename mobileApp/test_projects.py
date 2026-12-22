@@ -990,3 +990,17 @@ class ProjectTests(TestCase):
         csrf.force_login(self.user)
         for url in (plan['save_project_url'], plan['assign_listing_url'], reverse('upload_project')):
             self.assertEqual(csrf.post(url, '{}', content_type='application/json').status_code, 403)
+
+    def test_reimporting_downloaded_cloud_plan_creates_distinct_plan(self):
+        original, bundle = self.bundle('pdf', linked=False)
+        obj = PdfPlan.objects.get(pk=original['id'])
+        obj.cloud_origin = 'orig-drive-pdf'
+        obj.save(update_fields=['cloud_origin'])
+        resp = self.client.post(reverse('upload_project'), {
+            'file': SimpleUploadedFile('descargado.planproj', bundle),
+        })
+        self.assertEqual(resp.status_code, 201, resp.content[:400])
+        imported = resp.json()['plan']
+        self.assertNotEqual(imported['id'], original['id'])
+        self.assertNotEqual(imported['cloud_key'], original['cloud_key'])
+        self.assertEqual(imported['cloud_origin'], '')

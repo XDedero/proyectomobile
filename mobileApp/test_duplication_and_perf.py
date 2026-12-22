@@ -234,18 +234,17 @@ const deviceRows = [
     {{ kind: 'pdf', plan_id: 99, name: 'Solo dispositivo dup', cloud_key: 'dev-only', cloud_origin: '', date: '2026-12-10T07:00:00Z' }},
 ];
 const libCtx = {{
-    cloudRows, localRows, deviceRows, ownHistory: false,
+    cloudRows, localRows, deviceRows, ownHistory: false, cloudLoaded: true,
     matchesDevice: (copy, device) => copy.kind === device.kind && (copy.plan_id === device.plan_id || (copy.cloud_key && copy.cloud_key === device.cloud_key)),
-    byId: (id) => ({{ value: id === 'savedDeviceFilter' ? 'all' : id === 'savedCloudOrder' ? 'newest' : '' }}),
+    byId: (id) => ({{ value: id === 'savedCloudOrder' ? 'newest' : '' }}),
     Intl, Date, Number, Boolean, Set,
 }};
 vm.runInNewContext(libraryFnSrc, libCtx);
 const merged = libCtx.libraryRows();
-assert.equal(merged.length, 2);
+assert.equal(merged.length, 1);
 assert.equal(merged[0].cloud.id, 'drv-1');
 assert.equal(merged[0].copies.length, 2);
-assert.ok(merged[0].device);
-assert.equal(merged[1].device.plan_id, 99);
+assert.ok(!merged.some(item => item.name === 'Solo dispositivo'));
 
 // 3. Check gdrive-sync-cli.js Map grouping produces valid O(N) projects.
 const cliSrc = fs.readFileSync(path.join(base, 'gdrive-sync-cli.js'), 'utf8');
