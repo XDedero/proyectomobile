@@ -256,13 +256,56 @@
         }
         if (!deletedKeys.size && !deletedOrigins.size) return 0;
         const rows = await storage('downloads', 'readonly', store => store.index('user').getAll(owner));
+        const stateData = (typeof window !== 'undefined' && typeof window.relOffline?.state === 'function')
+            ? await window.relOffline.state().catch(() => null)
+            : null;
+        const stateRows = Array.isArray(stateData?.rows) ? stateData.rows : [];
+        const outboxRows = typeof all === 'function'
+            ? await all('outbox').catch(() => [])
+            : [];
+        const pendingOps = [...stateRows, ...(Array.isArray(outboxRows) ? outboxRows : [])].filter(op =>
+            op && typeof op === 'object' && op.state !== 'done' && (op.user == null || op.user === owner)
+        );
+        const normalizePath = (value) => {
+            if (typeof value !== 'string' || !value) return '';
+            try {
+                const base = typeof location !== 'undefined' && location?.href ? location.href : 'http://localhost';
+                return new URL(value, base).pathname;
+            } catch (_) {
+                return value;
+            }
+        };
+        const isProtectedCopy = (row) => {
+            if (row.has_pending_changes === true) return true;
+            if (['pending', 'uploaded', 'partial', 'error'].includes(row.cloud_status)) return true;
+            const rowDetailPath = normalizePath(row.detail_url);
+            return pendingOps.some(op => {
+                const opKey = op.cloud_key || op.entity || '';
+                if (row.cloud_key && opKey && (opKey === row.cloud_key || opKey.endsWith('/' + row.cloud_key))) {
+                    return true;
+                }
+                const opPlanId = op.original_plan_id ?? op.plan_id;
+                if (row.plan_id != null && opPlanId != null && String(opPlanId) === String(row.plan_id)) {
+                    return true;
+                }
+                const opDetail = op.detail_url || op.detail || '';
+                if (row.detail_url && opDetail && (opDetail === row.detail_url || normalizePath(opDetail) === rowDetailPath)) {
+                    return true;
+                }
+                return false;
+            });
+        };
         let removed = 0;
         for (const row of rows || []) {
             const matched = (row.cloud_key && deletedKeys.has(row.cloud_key))
                 || (row.cloud_origin && deletedOrigins.has(row.cloud_origin));
-            if (!matched) continue;
-            await clearDownloadedPlan(row).catch(() => {});
-            removed++;
+            if (!matched || isProtectedCopy(row)) continue;
+            try {
+                await clearDownloadedPlan(row);
+                removed++;
+            } catch (_) {
+                // Do not count failed removals.
+            }
         }
         return removed;
     }
@@ -730,6 +773,7 @@
             key, revision: copy.revision,
             user: owner, kind: detail.kind, plan_id: detail.id, name: detail.name, version: detail.project_version,
             date: detail.saved_at || detail.date, time: started, cloud_key: detail.cloud_key, cloud_origin: detail.cloud_origin,
+            cloud_status: detail.cloud_status || '', has_pending_changes: Boolean(detail.has_pending_changes),
             detail_url: detail.detail_url, source_url: source, workbook_url: workbookUrl, workbook_name: book?.name,
             workbook_revision: workbookRevision ?? null,
             source_revision: detail.source_revision,

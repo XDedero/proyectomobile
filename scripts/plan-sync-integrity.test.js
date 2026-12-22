@@ -94,9 +94,9 @@ test('purgeByTombstones removes only tombstoned downloads and leaves active and 
     const cleared = [];
     const owner = 'user-1';
     const rows = [
-        { key: 'u|pdf|project_del', user: owner, kind: 'pdf', cloud_key: 'project_del', cloud_origin: 'drv_del' },
-        { key: 'u|pdf|project_keep', user: owner, kind: 'pdf', cloud_key: 'project_keep', cloud_origin: 'drv_keep' },
-        { key: 'u|pdf|project_local', user: owner, kind: 'pdf', cloud_key: 'project_local', cloud_origin: '' },
+        { key: 'u|pdf|project_del', user: owner, kind: 'pdf', plan_id: 1, cloud_key: 'project_del', cloud_origin: 'drv_del', detail_url: '/api/pdf/plans/1/' },
+        { key: 'u|pdf|project_keep', user: owner, kind: 'pdf', plan_id: 2, cloud_key: 'project_keep', cloud_origin: 'drv_keep', detail_url: '/api/pdf/plans/2/' },
+        { key: 'u|pdf|project_local', user: owner, kind: 'pdf', plan_id: 3, cloud_key: 'project_local', cloud_origin: '', detail_url: '/api/pdf/plans/3/' },
     ];
     const fnSrc = extractFunction(offlineSrc, 'async function purgeByTombstones(');
     const ctx = {
@@ -104,7 +104,10 @@ test('purgeByTombstones removes only tombstoned downloads and leaves active and 
         account: { id: owner },
         storage: async () => rows,
         clearDownloadedPlan: async row => { cleared.push(row.key); },
-        Array, Set,
+        window: { relOffline: { state: async () => ({ rows: [] }) } },
+        all: async () => [],
+        location: { href: 'http://localhost/' },
+        URL, Array, Set, String, Promise,
     };
     vm.runInNewContext(fnSrc, ctx);
     const count = await ctx.purgeByTombstones([
@@ -113,6 +116,156 @@ test('purgeByTombstones removes only tombstoned downloads and leaves active and 
     ]);
     assert.equal(count, 1);
     assert.deepEqual(cleared, ['u|pdf|project_del']);
+});
+
+test('purgeByTombstones skips copies with pending/error/conflict work and only counts successful removals', async () => {
+    const offlineSrc = fs.readFileSync(path.join(staticDir, 'pwa-offline.js'), 'utf8');
+    const owner = 'user-1';
+    const rows = [
+        { key: 'flag_dirty', user: owner, kind: 'pdf', plan_id: 10, cloud_key: 'project_flag_dirty', cloud_origin: 'drv_1', has_pending_changes: true },
+        { key: 'st_pending', user: owner, kind: 'pdf', plan_id: 11, cloud_key: 'project_st_pending', cloud_origin: 'drv_2', cloud_status: 'pending' },
+        { key: 'st_uploaded', user: owner, kind: 'pdf', plan_id: 12, cloud_key: 'project_st_uploaded', cloud_origin: 'drv_3', cloud_status: 'uploaded' },
+        { key: 'st_partial', user: owner, kind: 'pdf', plan_id: 13, cloud_key: 'project_st_partial', cloud_origin: 'drv_4', cloud_status: 'partial' },
+        { key: 'st_error', user: owner, kind: 'pdf', plan_id: 14, cloud_key: 'project_st_error', cloud_origin: 'drv_5', cloud_status: 'error' },
+        { key: 'op_entity', user: owner, kind: 'pdf', plan_id: 15, cloud_key: 'project_op_entity', cloud_origin: 'drv_6', detail_url: '/api/pdf/plans/15/' },
+        { key: 'op_plan_id', user: owner, kind: 'pdf', plan_id: 16, cloud_key: 'project_op_pid', cloud_origin: 'drv_7', detail_url: '/api/pdf/plans/16/' },
+        { key: 'op_detail', user: owner, kind: 'pdf', plan_id: 17, cloud_key: 'project_op_detail', cloud_origin: 'drv_8', detail_url: '/api/pdf/plans/17/' },
+        { key: 'op_outbox', user: owner, kind: 'pdf', plan_id: 18, cloud_key: 'project_op_outbox', cloud_origin: 'drv_9', detail_url: '/api/pdf/plans/18/' },
+        { key: 'clean_done', user: owner, kind: 'pdf', plan_id: 19, cloud_key: 'project_clean_done', cloud_origin: 'drv_10', cloud_status: 'synced', detail_url: '/api/pdf/plans/19/' },
+        { key: 'clean_fail', user: owner, kind: 'pdf', plan_id: 20, cloud_key: 'project_clean_fail', cloud_origin: 'drv_11', cloud_status: 'synced', detail_url: '/api/pdf/plans/20/' },
+    ];
+    const attempted = [];
+    const fnSrc = extractFunction(offlineSrc, 'async function purgeByTombstones(');
+    const ctx = {
+        ready: Promise.resolve(),
+        account: { id: owner },
+        storage: async () => rows,
+        clearDownloadedPlan: async row => {
+            attempted.push(row.key);
+            if (row.key === 'clean_fail') throw new Error('IndexedDB write failed');
+        },
+        window: {
+            relOffline: {
+                state: async () => ({
+                    rows: [
+                        { entity: 'pdf/project_op_entity', state: 'conflict' },
+                        { plan_id: 16, state: 'pending' },
+                        { detail: 'http://localhost/api/pdf/plans/17/?x=1', state: 'error' },
+                        { entity: 'project_clean_done', state: 'done' },
+                    ],
+                }),
+            },
+        },
+        all: async () => [
+            { entity: 'project_op_outbox', state: 'pending' },
+            { entity: 'project_clean_fail', state: 'done' },
+        ],
+        location: { href: 'http://localhost/' },
+        URL, Array, Set, String, Promise,
+    };
+    vm.runInNewContext(fnSrc, ctx);
+    const tombstones = rows.map(row => ({ cloud_key: row.cloud_key, cloud_origin: row.cloud_origin }));
+    const count = await ctx.purgeByTombstones(tombstones);
+    assert.deepEqual(attempted, ['clean_done', 'clean_fail']);
+    assert.equal(count, 1);
+});
+
+test('project-workflow tombstone handling preserves open plans with unsynced local work', async () => {
+    const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
+    const helperSrc = extractFunction(wfSrc, 'async function isOpenPlanProtectedFromDeletion(');
+    const listStart = wfSrc.indexOf('async function listSaved({ quiet = false, statusOnly = false } = {}) {');
+    assert.ok(listStart >= 0, 'listSaved should exist');
+    const bodyStart = wfSrc.indexOf(') {', listStart) + 2;
+    let depth = 0;
+    let listEnd = -1;
+    for (let i = bodyStart; i < wfSrc.length; i++) {
+        if (wfSrc[i] === '{') depth++;
+        else if (wfSrc[i] === '}') {
+            depth--;
+            if (depth === 0) { listEnd = i + 1; break; }
+        }
+    }
+    assert.ok(listEnd > bodyStart, 'listSaved body should close');
+    const listSavedSrc = wfSrc.slice(listStart, listEnd);
+
+    async function runScenario({ plan, liveSending = false, stateRows = [] }) {
+        let removedCount = 0;
+        let excelResetCount = 0;
+        const statuses = [];
+        const tombstones = [{ cloud_key: 'project_tomb', cloud_origin: 'drv_tomb' }];
+        const ctx = {
+            appState: { user: { id: 1 } },
+            libraryRequestVersion: 0,
+            ownHistory: false,
+            localRows: [],
+            cloudRows: [],
+            deviceRows: [],
+            librarySignature: null,
+            libraryLoading: false,
+            deleting: false,
+            active: null,
+            saving: false,
+            lastCatalogRevision: '',
+            navigator: { onLine: true },
+            window: {
+                pdfWorkflow: {
+                    currentPlan: plan,
+                    removeDeleted() { removedCount++; },
+                },
+                planExcel: {
+                    reset() { excelResetCount++; },
+                },
+                relOffline: {
+                    liveSending,
+                    purgeByTombstones: async () => 0,
+                    state: async () => ({ rows: stateRows }),
+                },
+            },
+            byId: () => ({ textContent: '', classList: { contains: () => false } }),
+            appendPlanIdentity: () => {},
+            request: async () => ({ plans: [], cached: [], availability: {}, deleted: tombstones, can_delete_plans: false, catalog_revision: '1' }),
+            syncUserDeletePermission: () => {},
+            canApplyReplacement: () => false,
+            refreshReplacedPlan: async () => false,
+            writeCachedCloudRows: () => {},
+            isBusy: () => false,
+            removeMatchingDownloads: async () => {},
+            matchesDevice: () => false,
+            status: (msg) => { statuses.push(msg); },
+            applyCloudState: () => {},
+            update: () => {},
+            renderLibrary: () => {},
+            showCloudProjects: () => {},
+            renderUploadProgress: () => {},
+            URLSearchParams, Array, Set, String, Boolean, Object, Date, Promise,
+        };
+        vm.runInNewContext(`${helperSrc}\n${listSavedSrc}`, ctx);
+        await ctx.listSaved({ quiet: true, statusOnly: true });
+        return { removedCount, excelResetCount, statuses };
+    }
+
+    const basePlan = { id: 42, original_plan_id: 42, cloud_key: 'project_tomb', cloud_origin: 'drv_tomb', cloud_status: 'synced' };
+
+    for (const [label, opts] of [
+        ['pending status', { plan: { ...basePlan, cloud_status: 'pending' } }],
+        ['error status', { plan: { ...basePlan, cloud_status: 'error' } }],
+        ['_projectDirty', { plan: { ...basePlan, _projectDirty: true } }],
+        ['_fromOfflineCache', { plan: { ...basePlan, _fromOfflineCache: true } }],
+        ['liveSending', { plan: { ...basePlan }, liveSending: true }],
+        ['state conflict by entity', { plan: { ...basePlan }, stateRows: [{ entity: 'pdf/project_tomb', state: 'conflict' }] }],
+        ['state pending by original_plan_id', { plan: { ...basePlan, id: 99, original_plan_id: 42 }, stateRows: [{ plan_id: 42, state: 'pending' }] }],
+    ]) {
+        const res = await runScenario(opts);
+        assert.equal(res.removedCount, 0, `${label} must not close the open plan`);
+        assert.equal(res.excelResetCount, 0, `${label} must not reset the Excel editor`);
+    }
+
+    const cleanRes = await runScenario({
+        plan: { ...basePlan },
+        stateRows: [{ entity: 'project_tomb', state: 'done' }],
+    });
+    assert.equal(cleanRes.removedCount, 1);
+    assert.equal(cleanRes.excelResetCount, 1);
 });
 
 test('confirmPlanDeletion renders summary, duplicate warning, and handles accept/cancel', async () => {

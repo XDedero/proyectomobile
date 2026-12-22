@@ -1180,6 +1180,26 @@
     async function openListing() { await window.planExcel?.openListings(); }
     async function configureListing() { await window.planExcel?.listings(); }
 
+    async function isOpenPlanProtectedFromDeletion(plan) {
+        if (!plan) return false;
+        if (['pending', 'error'].includes(plan.cloud_status)) return true;
+        if (Boolean(plan._projectDirty)) return true;
+        if (Boolean(plan._fromOfflineCache)) return true;
+        if (Boolean(window.relOffline?.liveSending)) return true;
+        const offlineState = await window.relOffline?.state?.().catch(() => null);
+        const rows = Array.isArray(offlineState?.rows) ? offlineState.rows : [];
+        const planKey = plan.cloud_key || '';
+        const planId = plan.original_plan_id || plan.id;
+        return rows.some(row => {
+            if (!row || typeof row !== 'object' || row.state === 'done') return false;
+            const rowKey = row.cloud_key || row.entity || '';
+            if (planKey && rowKey && (rowKey === planKey || rowKey.endsWith('/' + planKey))) return true;
+            const rowPlanId = row.original_plan_id ?? row.plan_id;
+            if (planId != null && rowPlanId != null && String(rowPlanId) === String(planId)) return true;
+            return false;
+        });
+    }
+
     async function listSaved({ quiet = false, statusOnly = false } = {}) {
         const userId = appState.user?.id;
         if (!userId) return;
@@ -1221,7 +1241,7 @@
                 if (cloudRows.length !== prevCloudLen) writeCachedCloudRows(userId, cloudRows);
                 deviceRows = deviceRows.filter(item => !isDeletedItem(item));
                 const openPlanRef = window.pdfWorkflow?.currentPlan;
-                if (openPlanRef && !deleting && isDeletedItem(openPlanRef)) {
+                if (openPlanRef && !deleting && isDeletedItem(openPlanRef) && !(await isOpenPlanProtectedFromDeletion(openPlanRef))) {
                     window.pdfWorkflow.removeDeleted(openPlanRef.original_plan_id || openPlanRef.id, {
                         cloud_key: openPlanRef.cloud_key,
                         cloud_origin: openPlanRef.cloud_origin,
@@ -1238,6 +1258,7 @@
                     const currentPlan = workflow?.currentPlan;
                     if (!currentPlan || (currentPlan.original_plan_id || currentPlan.id) !== state.id) continue;
                     if (state.tombstoned) {
+                        if (await isOpenPlanProtectedFromDeletion(currentPlan)) continue;
                         await removeMatchingDownloads(copy => matchesDevice({
                             kind: 'pdf',
                             plan_id: currentPlan.original_plan_id || currentPlan.id,
