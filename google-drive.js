@@ -538,27 +538,32 @@ const GoogleDriveService = {
         const targetId = driveFileId && !String(driveFileId).startsWith('local_') ? driveFileId : null;
         let targets = targetId ? [targetId] : [];
         if (!targets.length && folderId) {
-            const files = await this.listFilesInFolder(folderId);
             if (projectKey) {
                 if (!PROJECT_KEY_PATTERN.test(projectKey)) throw new Error('Clave de proyecto no válida.');
+                const files = await this.listFilesInFolder(folderId);
                 targets = files.filter(file => {
                     const properties = file.appProperties || {};
-                    return properties.associationKey === projectKey || (
-                        localRecordKey && properties.localRecordKey === String(localRecordKey) &&
-                        !PROJECT_KEY_PATTERN.test(properties.associationKey || '')
-                    );
+                    return properties.associationKey === projectKey;
                 }).map(file => file.id);
-            } else {
-                const found = localRecordKey
-                    ? files.find(f => f.appProperties?.localRecordKey === String(localRecordKey))
-                    : files.find(f => fileName && f.name.toLowerCase() === String(fileName).toLowerCase());
+            } else if (localRecordKey) {
+                const files = await this.listFilesInFolder(folderId);
+                const found = files.find(f =>
+                    f.appProperties?.localRecordKey === String(localRecordKey) &&
+                    !PROJECT_KEY_PATTERN.test(f.appProperties?.associationKey || '')
+                );
                 if (found) targets = [found.id];
+            } else {
+                return { deleted: false, reason: 'missing_identifier' };
             }
         }
         if (!targets.length) return { deleted: false, reason: 'not_found' };
 
         const results = await Promise.allSettled(targets.map(async id => {
-            const res = await this._fetchWithAuth(`${this.BASE_URL}/files/${id}`, { method: 'DELETE' });
+            const res = await this._fetchWithAuth(`${this.BASE_URL}/files/${id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ trashed: true }),
+            });
             if (!res.ok && res.status !== 404) {
                 const err = await res.json().catch(() => ({}));
                 throw new Error(err.error?.message || `Error al eliminar archivo ${id} de Drive (HTTP ${res.status})`);

@@ -21,9 +21,11 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from datetime import timedelta
+from django.db.models import Count, F, Max, Q
+from django.utils import timezone
 
-from .models import LivePlanState, PdfPlan, SavedProject
+from .models import DeletedPlanRecord, LivePlanState, PdfPlan, SavedProject
 from .project_service import MAX_PROJECT_BYTES, export_project, finite, import_shared_project, validate_pdf_source
 
 
@@ -90,6 +92,64 @@ def _cloud_cache_key():
     from .tenant_runtime import workspace
     company = workspace.get()
     return (getattr(company, 'company_id', None), id(drive_command))
+
+
+def record_plan_deletion(*, cloud_key='', cloud_origin='', excel_id='', plan_name='', deleted_by=None, scope='global'):
+    key = (cloud_key or '').strip()[:80]
+    origin = (cloud_origin or '').strip()[:128]
+    if not key and not origin:
+        return None
+    return DeletedPlanRecord.objects.create(
+        cloud_key=key,
+        cloud_origin=origin,
+        excel_id=(excel_id or '').strip()[:128],
+        plan_name=(plan_name or '')[:255],
+        deleted_by=deleted_by if getattr(deleted_by, 'is_authenticated', False) else None,
+        scope=scope if scope in (DeletedPlanRecord.Scope.GLOBAL, DeletedPlanRecord.Scope.LOCAL) else DeletedPlanRecord.Scope.GLOBAL,
+    )
+
+
+def is_plan_tombstoned(*, cloud_key='', cloud_origin='', include_local=False):
+    key = (cloud_key or '').strip()
+    origin = (cloud_origin or '').strip()
+    cond = Q()
+    if key:
+        cond |= Q(cloud_key=key)
+    if origin:
+        cond |= Q(cloud_origin=origin)
+    if not cond:
+        return False
+    qs = DeletedPlanRecord.objects.filter(cond)
+    if not include_local:
+        qs = qs.filter(scope=DeletedPlanRecord.Scope.GLOBAL)
+    return qs.exists()
+
+
+def recent_deleted_plans(*, days=90, limit=200):
+    cutoff = timezone.now() - timedelta(days=days)
+    rows = DeletedPlanRecord.objects.filter(deleted_at__gte=cutoff).order_by('-deleted_at', '-id')[:limit]
+    return [
+        {
+            'cloud_key': row.cloud_key,
+            'cloud_origin': row.cloud_origin,
+            'plan_name': row.plan_name,
+            'deleted_at': row.deleted_at.isoformat(),
+            'scope': row.scope,
+        }
+        for row in rows
+    ]
+
+
+def catalog_revision_token():
+    saved_agg = SavedProject.objects.aggregate(count=Count('id'), latest=Max('saved_at'))
+    plan_agg = PdfPlan.objects.filter(draft_of__isnull=True).aggregate(count=Count('id'), max_id=Max('id'))
+    del_agg = DeletedPlanRecord.objects.aggregate(count=Count('id'), max_id=Max('id'))
+    latest_ts = saved_agg['latest'].isoformat() if saved_agg['latest'] else ''
+    return (
+        f"{saved_agg['count']}:{latest_ts}:"
+        f"{plan_agg['count']}:{plan_agg['max_id'] or 0}:"
+        f"{del_agg['count']}:{del_agg['max_id'] or 0}"
+    )
 
 
 def invalidate_cloud_projects_cache():
@@ -502,6 +562,16 @@ def shared_publish_target(plan_id, pdf_id, source=None):
     return project
 
 
+def has_unsynced_local_changes(plan):
+    from .terminal_monitor import is_monitor_enabled
+
+    statuses = ('pending', 'uploaded', 'partial', 'error', 'local') if is_monitor_enabled() else ('pending', 'uploaded', 'partial', 'error')
+    return (
+        SavedProject.objects.filter(pdf_plan=plan, cloud_status__in=statuses).exists()
+        or LivePlanState.objects.filter(pdf_plan=plan, revision__gt=F('archived_revision')).exists()
+    )
+
+
 def _merge_duplicate_local_plans(canonical, user, pdf_id, project_key=''):
     if canonical is None:
         return
@@ -510,7 +580,7 @@ def _merge_duplicate_local_plans(canonical, user, pdf_id, project_key=''):
         scope |= Q(cloud_key=project_key)
     extras = PdfPlan.objects.filter(scope, draft_of__isnull=True).exclude(pk=canonical.pk).exclude(drafts__draft_dirty=True)
     for extra in extras:
-        if SavedProject.objects.filter(pdf_plan=extra, cloud_status__in=('pending', 'uploaded', 'partial')).exists():
+        if has_unsynced_local_changes(extra):
             continue
         should_adopt_key = bool(project_key and canonical.cloud_key != project_key and extra.cloud_key == project_key)
         _replace_cached_plan(extra, canonical, preserve_key=should_adopt_key)

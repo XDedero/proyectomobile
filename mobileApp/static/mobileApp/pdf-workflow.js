@@ -776,8 +776,16 @@
         select(id) { return selectMarker(id, false); },
         deselect: deselectMarker,
         editButtonDetails(marker, mode = 'description') { return showButtonDetails(marker, mode); },
-        removeDeleted(id) {
-            if (plan?.id !== id && plan?.original_plan_id !== id) return;
+        removeDeleted(id, identity = null) {
+            if (!plan) return;
+            const keyA = identity?.cloud_key || '', keyB = plan.cloud_key || '';
+            const origA = identity?.cloud_origin || '', origB = plan.cloud_origin || '';
+            if (keyA && keyB && keyA !== keyB) return;
+            if (origA && origB && origA !== origB) return;
+            const matchById = plan.id === id || plan.original_plan_id === id;
+            const matchByKey = Boolean(keyA && keyB && keyA === keyB);
+            const matchByOrigin = Boolean(origA && origB && origA === origB);
+            if (!matchById && !matchByKey && !matchByOrigin) return;
             const documentId = editor.metadata?.id;
             const closeEditor = Boolean(documentId && (plan.workbook?.id === documentId || plan.listing?.id === documentId || plan.markers.some(marker => marker.workbook?.id === documentId)));
             reset({ closeEditor });

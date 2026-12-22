@@ -614,6 +614,26 @@ class PieceDeletion(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
 
+class DeletedPlanRecord(models.Model):
+    class Scope(models.TextChoices):
+        GLOBAL = 'global', 'Global'
+        LOCAL = 'local', 'Local'
+
+    cloud_key = models.CharField(max_length=80, blank=True, default='', db_index=True)
+    cloud_origin = models.CharField(max_length=128, blank=True, default='', db_index=True)
+    excel_id = models.CharField(max_length=128, blank=True, default='')
+    plan_name = models.CharField(max_length=255, blank=True, default='')
+    scope = models.CharField(max_length=16, choices=Scope.choices, default=Scope.GLOBAL)
+    deleted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    deleted_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-deleted_at', '-id']
+        indexes = [
+            models.Index(fields=['-deleted_at', '-id'], name='deleted_plan_recent_idx'),
+        ]
+
+
 class PlanEditGrant(models.Model):
     class Level(models.TextChoices):
         ADD = 'add', 'Solo agregar'

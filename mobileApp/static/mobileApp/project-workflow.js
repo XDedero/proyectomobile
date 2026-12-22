@@ -11,6 +11,7 @@
     let ownHistory = false;
     let cloudRequestVersion = 0, cloudLoading = false, cloudOpening = false, cloudCheckedAt = 0;
     let localCheckedAt = 0;
+    let lastCatalogRevision = '';
     const cloudMessages = {
         local: 'Guardado en este equipo',
         pending: 'Guardado en este equipo. Subiendo a la nube…',
@@ -844,21 +845,59 @@
     async function deletePlan(target = active) {
         if (!target || isBusy() || !canDelete(target.kind, target.plan)) return;
         const { kind, plan } = target;
-        if (!(await window.confirmAppAction('Eliminar plano',
-            `¿Eliminar «${plan.name}» de la aplicación? Se quitarán sus botones y desaparecerá de Planos guardados.`,
-            'Eliminar plano', { danger: true }))) return;
+        const isCloud = Boolean(plan.cloud_origin);
+        const scopeLabel = isCloud
+            ? 'Se enviará a la Papelera de la nube y se eliminará de todos los dispositivos de la PWA (incluyendo copias guardadas localmente).'
+            : 'Se eliminará este plano y sus botones de la aplicación y de las copias guardadas.';
+        const duplicateWarning = hasDuplicateTitle(plan.name, plan.cloud_key, plan.cloud_origin);
+        const confirmed = window.confirmPlanDeletion
+            ? await window.confirmPlanDeletion({
+                name: plan.name,
+                date: plan.saved_at || plan.date,
+                markerCount: Array.isArray(plan.markers) ? plan.markers.length : null,
+                cloudKey: plan.cloud_key,
+                scopeLabel,
+                duplicateWarning,
+                actionLabel: 'Sí, eliminar este plano',
+            })
+            : await window.confirmAppAction('Eliminar plano',
+                `¿Eliminar «${plan.name}» de la aplicación? Se quitarán sus botones y desaparecerá de Planos guardados.`,
+                'Sí, eliminar este plano', { danger: true });
+        if (!confirmed) return;
         if (isBusy() || !(await window.workbookEditor.requestClose())) return;
         deleting = true;
         libraryRequestVersion += 1;
         libraryLoading = false;
         update();
         try {
-            try { await post(plan.delete_url); }
-            catch (error) { if (error.status !== 404) throw error; }
-            await removeMatchingDownloads(copy => matchesDevice({ ...plan, kind, plan_id: plan.id }, copy));
+            const identity = { kind, plan_id: plan.id, cloud_key: plan.cloud_key || '', cloud_origin: plan.cloud_origin || '' };
+            if (isCloud) {
+                const cloudDeleteUrl = plan.cloud_delete_url || `/api/projects/cloud/${encodeURIComponent(plan.cloud_origin)}/delete/`;
+                try {
+                    await post(cloudDeleteUrl, {
+                        cloud_key: plan.cloud_key || '',
+                        expected_name: plan.name || '',
+                    });
+                } catch (error) {
+                    if (error.status !== 404) throw error;
+                    try { await post(plan.delete_url); }
+                    catch (localErr) { if (localErr.status !== 404) throw localErr; }
+                }
+            } else {
+                try { await post(plan.delete_url); }
+                catch (error) { if (error.status !== 404) throw error; }
+            }
+            cloudRows = cloudRows.filter(item => !matchesDevice(identity, { ...item, kind: 'pdf', plan_id: null, cloud_origin: item.id }));
+            writeCachedCloudRows(appState.user?.id, cloudRows);
+            await removeMatchingDownloads(copy => matchesDevice(identity, copy));
             libraryRequestVersion += 1;
             libraryLoading = false;
-            window.pdfWorkflow.removeDeleted(plan.id);
+            window.pdfWorkflow.removeDeleted(plan.id, { cloud_key: plan.cloud_key, cloud_origin: plan.cloud_origin });
+            window.relOffline?.notifyCatalogChanged?.({
+                action: 'deleted',
+                cloud_key: plan.cloud_key || '',
+                cloud_origin: plan.cloud_origin || '',
+            });
             await listSaved();
             status('Plano eliminado', false);
         } catch (error) {
@@ -1134,6 +1173,29 @@
                     await refreshReplacedPlan(current, current.plan, pdfState);
                 }
             }
+            const tombstones = Array.isArray(data.deleted) ? data.deleted : [];
+            if (tombstones.length) {
+                const deletedKeys = new Set(tombstones.map(item => item.cloud_key).filter(Boolean));
+                const deletedOrigins = new Set(tombstones.map(item => item.cloud_origin).filter(Boolean));
+                const isDeletedItem = item => Boolean(
+                    (item?.cloud_key && deletedKeys.has(item.cloud_key))
+                    || (item?.cloud_origin && deletedOrigins.has(item.cloud_origin))
+                );
+                await window.relOffline?.purgeByTombstones?.(tombstones);
+                const prevCloudLen = cloudRows.length;
+                cloudRows = cloudRows.filter(item => !isDeletedItem({ cloud_key: item.cloud_key, cloud_origin: item.id }));
+                if (cloudRows.length !== prevCloudLen) writeCachedCloudRows(userId, cloudRows);
+                deviceRows = deviceRows.filter(item => !isDeletedItem(item));
+                const openPlanRef = window.pdfWorkflow?.currentPlan;
+                if (openPlanRef && !deleting && isDeletedItem(openPlanRef)) {
+                    window.pdfWorkflow.removeDeleted(openPlanRef.original_plan_id || openPlanRef.id, {
+                        cloud_key: openPlanRef.cloud_key,
+                        cloud_origin: openPlanRef.cloud_origin,
+                    });
+                    window.planExcel?.reset();
+                    status('Este plano fue eliminado desde otro dispositivo.', false);
+                }
+            }
             const missing = Object.entries(data.availability || {}).filter(([, state]) => state.exists === false && !state.forbidden && !state.replaced_by);
             if (missing.length && !isBusy()) {
                 for (const [kind, state] of missing) {
@@ -1141,12 +1203,34 @@
                     const workflow = window.pdfWorkflow;
                     const currentPlan = workflow?.currentPlan;
                     if (!currentPlan || (currentPlan.original_plan_id || currentPlan.id) !== state.id) continue;
+                    if (state.tombstoned) {
+                        await removeMatchingDownloads(copy => matchesDevice({
+                            kind: 'pdf',
+                            plan_id: currentPlan.original_plan_id || currentPlan.id,
+                            cloud_key: currentPlan.cloud_key,
+                            cloud_origin: currentPlan.cloud_origin,
+                        }, copy));
+                        workflow.removeDeleted(state.id, {
+                            cloud_key: currentPlan.cloud_key,
+                            cloud_origin: currentPlan.cloud_origin,
+                        });
+                        window.planExcel?.reset();
+                        status('Este plano fue eliminado desde otro dispositivo.', false);
+                        continue;
+                    }
                     if (!currentPlan.saved_at && !currentPlan.cloud_origin) continue;
-                    workflow.removeDeleted(state.id);
+                    if (['pending', 'error'].includes(currentPlan.cloud_status)) continue;
+                    if (window.relOffline?.liveSending || currentPlan._fromOfflineCache) continue;
+                    workflow.removeDeleted(state.id, {
+                        cloud_key: currentPlan.cloud_key,
+                        cloud_origin: currentPlan.cloud_origin,
+                    });
                     window.planExcel?.reset();
                     status('Este plano fue eliminado de la aplicación.', false);
                 }
             }
+            const revisionChanged = Boolean(data.catalog_revision && data.catalog_revision !== lastCatalogRevision);
+            if (data.catalog_revision) lastCatalogRevision = data.catalog_revision;
             if (!statusOnly) byId('savedCountBadge').textContent = data.plans.length;
             const currentSaved = data.plans.find(saved => saved.kind === active?.kind && saved.plan_id === (active?.plan.original_plan_id || active?.plan.id));
             if (currentSaved && !saving && (!active.plan.saved_at || Date.parse(currentSaved.date) >= Date.parse(active.plan.saved_at))) {
@@ -1171,6 +1255,9 @@
             if (statusOnly || (quiet && !byId('modalSavedPlans').classList.contains('show'))) return;
             localRows = [...data.plans, ...(data.cached || [])];
             renderLibrary();
+            if (revisionChanged && !ownHistory && byId('modalSavedPlans').classList.contains('show') && navigator.onLine) {
+                showCloudProjects({ quiet: true, force: true });
+            }
         } catch (error) {
             // Connection failures never mean a plan was deleted. Keep the last
             // confirmed state until this installation can be reached again.
@@ -1181,13 +1268,33 @@
             if (active?.plan.cloud_status === 'pending') { active.plan._cloudPollDelayed = true; renderUploadProgress(); }
         } finally { if (version === libraryRequestVersion) libraryLoading = false; }
     }
-    const titleKey = (name) => name.replace(/\.pdf$/i, '').trim().toLocaleLowerCase('es');
-    const matchesDevice = (copy, device) => copy.kind === device.kind && (
-        copy.plan_id === device.plan_id || (copy.cloud_key && copy.cloud_key === device.cloud_key) ||
-        (copy.cloud_origin && copy.cloud_origin === device.cloud_origin)
-    );
+    const titleKey = (name) => String(name || '').replace(/\.pdf$/i, '').trim().toLocaleLowerCase('es');
+    const matchesDevice = (copy, device) => {
+        if (window.relOffline?.samePlanIdentity) return window.relOffline.samePlanIdentity(copy, device);
+        if (!copy || !device) return false;
+        if (copy.kind && device.kind && copy.kind !== device.kind) return false;
+        if (copy.cloud_key && device.cloud_key) return copy.cloud_key === device.cloud_key;
+        if (copy.cloud_origin && device.cloud_origin) return copy.cloud_origin === device.cloud_origin;
+        if (copy.cloud_key || copy.cloud_origin || device.cloud_key || device.cloud_origin) return false;
+        return copy.plan_id != null && device.plan_id != null && copy.plan_id === device.plan_id;
+    };
+    function hasDuplicateTitle(name, excludeKey = '', excludeOrigin = '') {
+        const target = titleKey(name);
+        if (!target) return false;
+        const candidates = [
+            ...cloudRows.map(c => ({ name: c.title || c.name, cloud_key: c.cloud_key || '', cloud_origin: c.id || '' })),
+            ...localRows.map(l => ({ name: l.name, cloud_key: l.cloud_key || '', cloud_origin: l.cloud_origin || '' })),
+        ];
+        const distinct = new Set();
+        for (const item of candidates) {
+            if (titleKey(item.name) !== target) continue;
+            if ((excludeKey && item.cloud_key === excludeKey) || (excludeOrigin && item.cloud_origin === excludeOrigin)) continue;
+            distinct.add(item.cloud_key || item.cloud_origin || item.name);
+        }
+        return distinct.size > 0;
+    }
     const cloudCacheKey = (userId) => userId ? `reloncavi.cloudRows.${userId}` : '';
-    const CLOUD_CACHE_TTL_MS = 5 * 60 * 1000;
+    const CLOUD_CACHE_TTL_MS = 30 * 1000;
     function readCachedCloudRows(userId) {
         const key = cloudCacheKey(userId);
         if (!key) return null;
@@ -1214,11 +1321,13 @@
             if (key) seenCloudKeys.add(key);
             entries.push({ name: cloud.title || cloud.name, cloud, copies: [] });
         }
-        const sameLocal = (a, b) => (
-            (a.cloud_origin && b.cloud_origin && a.cloud_origin === b.cloud_origin) ||
-            (a.cloud_key && b.cloud_key && a.cloud_key === b.cloud_key && a.kind === b.kind) ||
-            (a.kind === b.kind && a.plan_id != null && a.plan_id === b.plan_id)
-        );
+        const sameLocal = (a, b) => {
+            if (a.kind && b.kind && a.kind !== b.kind) return false;
+            if (a.cloud_key && b.cloud_key) return a.cloud_key === b.cloud_key;
+            if (a.cloud_origin && b.cloud_origin) return a.cloud_origin === b.cloud_origin;
+            if (a.cloud_key || a.cloud_origin || b.cloud_key || b.cloud_origin) return false;
+            return a.plan_id != null && b.plan_id != null && a.plan_id === b.plan_id;
+        };
         for (const copy of localRows) {
             const match = entries.find(({ cloud, copies }) =>
                 copies.some(local => sameLocal(local, copy)) ||
@@ -1398,11 +1507,29 @@
     async function removeLibraryEntry(entry, localOnly) {
         if (isBusy() || cloudOpening) return;
         const { cloud, copies, name } = entry;
-        if (!localOnly && !cloud) return deletePlan({ kind: copies[0].kind, plan: { ...copies[0], id: copies[0].plan_id } });
-        const message = localOnly ? `¿Quitar «${name}» de esta instalación local? ${cloud ? 'La copia en la nube seguirá disponible.' : 'Se quitará el registro guardado en esta instalación.'}` :
-            `¿Eliminar «${name}» de todos los equipos? Se retirarán el PDF y el Excel de la nube y su registro de la base de datos.`;
-        const action = localOnly ? 'Quitar copia de la instalación' : 'Eliminar plano';
-        if (!(await window.confirmAppAction(action, message, action, { danger: true }))) return;
+        const local = copies[0];
+        if (!localOnly && !cloud) return deletePlan({ kind: local.kind, plan: { ...local, id: local.plan_id } });
+        if (localOnly) {
+            const message = `¿Quitar «${name}» de esta instalación local? ${cloud ? 'La copia en la nube seguirá disponible.' : 'Se quitará el registro guardado en esta instalación.'}`;
+            if (!(await window.confirmAppAction('Quitar copia de la instalación', message, 'Quitar copia de la instalación', { danger: true }))) return;
+        } else {
+            const targetKey = cloud?.cloud_key || local?.cloud_key || '';
+            const targetOrigin = cloud?.id || local?.cloud_origin || '';
+            const confirmed = window.confirmPlanDeletion
+                ? await window.confirmPlanDeletion({
+                    name,
+                    date: cloud?.date || local?.date || '',
+                    markerCount: local?.marker_count ?? null,
+                    cloudKey: targetKey,
+                    duplicateWarning: hasDuplicateTitle(name, targetKey, targetOrigin),
+                    scopeLabel: 'Se enviará a la Papelera de la nube y se eliminará de todos los dispositivos de la PWA (incluyendo copias guardadas localmente).',
+                    actionLabel: 'Sí, eliminar este plano',
+                })
+                : await window.confirmAppAction('Eliminar plano',
+                    `¿Eliminar «${name}» de todos los equipos? Se retirarán el PDF y el Excel de la nube y su registro de la base de datos.`,
+                    'Sí, eliminar este plano', { danger: true });
+            if (!confirmed) return;
+        }
         if (isBusy() || cloudOpening || !(await window.workbookEditor.requestClose())) return;
         deleting = true;
         update();
@@ -1410,23 +1537,32 @@
             if (localOnly) {
                 for (const copy of copies) {
                     await post(copy.clear_url);
-                    window.pdfWorkflow.removeDeleted(copy.plan_id);
+                    window.pdfWorkflow.removeDeleted(copy.plan_id, { cloud_key: copy.cloud_key, cloud_origin: copy.cloud_origin });
                 }
             } else {
-                const result = await post(cloud.delete_url);
-                for (const id of result.local_ids || []) window.pdfWorkflow.removeDeleted(id);
-                cloudRows = cloudRows.filter(item => item.id !== cloud.id);
+                const targetKey = cloud.cloud_key || local?.cloud_key || '';
+                const result = await post(cloud.delete_url, {
+                    cloud_key: targetKey,
+                    excel_id: cloud.excel_id || '',
+                    expected_name: name,
+                });
+                const identity = { kind: 'pdf', plan_id: null, cloud_key: result.cloud_key || targetKey, cloud_origin: result.cloud_origin || cloud.id };
+                for (const id of result.local_ids || []) window.pdfWorkflow.removeDeleted(id, identity);
+                cloudRows = cloudRows.filter(item => !matchesDevice(identity, { ...item, kind: 'pdf', plan_id: null, cloud_origin: item.id }));
                 writeCachedCloudRows(appState.user?.id, cloudRows);
-                await removeMatchingDownloads(device => device.kind === 'pdf' &&
-                    (device.cloud_origin === cloud.id || (cloud.cloud_key && device.cloud_key === cloud.cloud_key) ||
-                        copies.some(copy => matchesDevice(copy, device))));
+                await removeMatchingDownloads(device => matchesDevice(identity, device));
+                window.relOffline?.notifyCatalogChanged?.({
+                    action: 'deleted',
+                    cloud_key: identity.cloud_key,
+                    cloud_origin: identity.cloud_origin,
+                });
             }
         } catch (error) { byId('savedPlansFeedback').textContent = error.message; }
         finally {
             deleting = false;
             update();
             await listSaved({ quiet: true });
-            if (!localOnly) await showCloudProjects({ quiet: true });
+            if (!localOnly) await showCloudProjects({ quiet: true, force: true });
         }
     }
     function showSaved({ mine = false } = {}) {
@@ -1502,15 +1638,42 @@
         if (!showingLibrary && !active) return;
         localCheckedAt = Date.now();
         listSaved({ quiet: true, statusOnly: !showingLibrary });
-        if (showingLibrary && refreshCloud && Date.now() - cloudCheckedAt > 15000) showCloudProjects({ quiet: true });
+        if (showingLibrary && refreshCloud && Date.now() - cloudCheckedAt > 12000) showCloudProjects({ quiet: true });
     }
+    window.addEventListener('pwa-catalog-changed', ({ detail }) => {
+        if (detail?.action === 'deleted') {
+            const openPlanRef = window.pdfWorkflow?.currentPlan;
+            const matchKey = Boolean(detail.cloud_key && openPlanRef?.cloud_key === detail.cloud_key);
+            const matchOrigin = Boolean(detail.cloud_origin && openPlanRef?.cloud_origin === detail.cloud_origin);
+            if (openPlanRef && !deleting && (matchKey || matchOrigin)) {
+                window.pdfWorkflow.removeDeleted(openPlanRef.original_plan_id || openPlanRef.id, {
+                    cloud_key: detail.cloud_key,
+                    cloud_origin: detail.cloud_origin,
+                });
+                window.planExcel?.reset();
+                status('Este plano fue eliminado en otra pestaña.', false);
+            }
+            cloudRows = cloudRows.filter(item =>
+                !(detail.cloud_key && item.cloud_key === detail.cloud_key)
+                && !(detail.cloud_origin && item.id === detail.cloud_origin)
+            );
+            writeCachedCloudRows(appState.user?.id, cloudRows);
+            renderLibrary();
+        }
+        if (byId('modalSavedPlans').classList.contains('show') && navigator.onLine && !libraryLoading) {
+            listSaved({ quiet: true });
+            showCloudProjects({ quiet: true, force: true });
+        }
+    });
     window.addEventListener('focus', () => synchronize(true));
     window.addEventListener('pageshow', () => synchronize(true));
     window.addEventListener('online', () => synchronize(true));
     document.addEventListener('visibilitychange', () => { if (!document.hidden) synchronize(true); });
     setInterval(() => {
+        const showingLibrary = byId('modalSavedPlans').classList.contains('show');
         const pending = ['pending', 'uploaded', 'partial'].includes(active?.plan.cloud_status);
-        if (Date.now() - localCheckedAt >= (pending ? 2000 : 15000)) synchronize();
+        const intervalMs = pending ? 2000 : (showingLibrary ? 4000 : 15000);
+        if (Date.now() - localCheckedAt >= intervalMs) synchronize(showingLibrary);
     }, 1000);
     async function openPlan(kind, plan, options) {
         return window.pdfWorkflow.open(plan, options);

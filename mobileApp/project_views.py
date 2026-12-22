@@ -85,6 +85,7 @@ def project_plan_data(kind, plan, document, *, detail=True):
         'refresh_url': reverse('refresh_project', args=[kind, plan.pk]),
         'cloud_key': original.cloud_key,
         'cloud_origin': getattr(plan, 'cloud_origin', ''),
+        'cloud_delete_url': reverse('delete_cloud_project', args=[original.cloud_origin]) if getattr(original, 'cloud_origin', '') else None,
         'save_project_url': reverse('save_project', args=[kind, plan.pk]),
         'export_project_url': reverse('download_project', args=[kind, plan.pk]),
         'assign_listing_url': reverse('assign_plan_listing', args=[kind, plan.pk]),
@@ -141,12 +142,13 @@ def local_copy_data(kind, plan, user):
         'auto_save': bool(plan.auto_save),
         'permissions': capabilities(user, plan),
         'cloud_key': plan.cloud_key, 'cloud_origin': getattr(plan, 'cloud_origin', ''),
+        'cloud_delete_url': reverse('delete_cloud_project', args=[plan.cloud_origin]) if getattr(plan, 'cloud_origin', '') else None,
         'detail_url': reverse('detail_pdf', args=[plan.pk]),
         'clear_url': reverse('clear_local_project', args=[kind, plan.pk]) if can_clear_local(kind, plan, user) else None,
     }
 
 
-def saved_data(saved, user, live_states=None):
+def saved_data(saved, user, live_states=None, marker_counts=None):
     plan = saved.pdf_plan
     live_rev, live_arch = (live_states or {}).get(plan.pk, (0, 0))
     return {
@@ -155,6 +157,7 @@ def saved_data(saved, user, live_states=None):
         'cloud_status': saved.cloud_status, 'cloud_error': public_cloud_error(saved.cloud_error),
         'cloud_stage': saved.cloud_stage, 'cloud_progress': saved.cloud_progress,
         'live_revision': live_rev, 'live_archived_revision': live_arch,
+        'marker_count': (marker_counts or {}).get(plan.pk, 0),
         'export_url': reverse('download_saved_project', args=[saved.pk]),
         'delete_url': reverse('delete_pdf_plan', args=[plan.pk]),
     }
@@ -167,6 +170,7 @@ def saved_projects(request):
     status_only = request.GET.get('status') == '1'
     if mine and not capabilities(request.user)['can_history']:
         return error_response('El espectador no tiene historial de planos creados.', 403)
+    from .cloud_projects import catalog_revision_token, is_plan_tombstoned, recent_deleted_plans
     from .terminal_monitor import retry_cloud_registrations
     projects = SavedProject.objects.select_related('pdf_plan').only(
         'id', 'pdf_plan_id', 'saved_at',
@@ -198,7 +202,15 @@ def saved_projects(request):
                 ),
             )
             if found is None:
-                availability['pdf'] = {'id': plan_id, 'exists': False}
+                tombstoned = is_plan_tombstoned(
+                    cloud_key=request.GET.get('pdf_key', ''),
+                    cloud_origin=request.GET.get('pdf_origin', ''),
+                    include_local=True,
+                )
+                entry = {'id': plan_id, 'exists': False}
+                if tombstoned:
+                    entry['tombstoned'] = True
+                availability['pdf'] = entry
                 target_pdf_id = plan_id
             elif replaced and not can_access_plan(request.user, found):
                 availability['pdf'] = {'id': plan_id, 'exists': False, 'forbidden': True}
@@ -227,15 +239,22 @@ def saved_projects(request):
     project_list = list(projects)
     pdf_ids = [item.pdf_plan_id for item in project_list if item.pdf_plan_id]
     live_states = {}
+    marker_counts = {}
     if pdf_ids:
-        from .models import LivePlanState
+        from django.db.models import Count
+        from .models import LivePlanState, PdfMarker
         for st in LivePlanState.objects.filter(pdf_plan_id__in=pdf_ids).values('pdf_plan_id', 'revision', 'archived_revision'):
             live_states[st['pdf_plan_id']] = (st['revision'], st['archived_revision'])
+        for row in PdfMarker.objects.filter(plan_id__in=pdf_ids).values('plan_id').annotate(c=Count('id')):
+            marker_counts[row['plan_id']] = row['c']
     # Check working plans as well as saved copies: a newly imported plan is
     # intentionally absent from the library until the user saves it.
-    return JsonResponse({'plans': [saved_data(saved, request.user, live_states) for saved in project_list
+    return JsonResponse({'plans': [saved_data(saved, request.user, live_states, marker_counts) for saved in project_list
                                   if can_access_plan(request.user, saved.pdf_plan)],
-                         'cached': [] if mine or status_only else cached_projects(request.user), 'availability': availability})
+                         'cached': [] if mine or status_only else cached_projects(request.user),
+                         'availability': availability,
+                         'deleted': recent_deleted_plans(),
+                         'catalog_revision': catalog_revision_token()})
 
 
 def cached_projects(user):
@@ -259,6 +278,15 @@ def can_clear_local(kind, plan, user):
     )
 
 
+def _delete_unreferenced_plan_source(storage, name):
+    if not name or PdfPlan.objects.filter(source=name).exists():
+        return
+    try:
+        storage.delete(name)
+    except OSError:
+        pass
+
+
 def clear_plan_files(kind, plan):
     files = [(plan.source.storage, plan.source.name)] if plan.source else []
     workbook_ids = {plan.workbook_id, plan.listing_id} - {None}
@@ -269,7 +297,7 @@ def clear_plan_files(kind, plan):
             WorkbookDocument.objects.filter(pk=workbook_id, pdf_workspaces__isnull=True, pdf_listings__isnull=True,
                 markers__isnull=True, saved_motor__isnull=True).delete()
         for storage, name in files:
-            transaction.on_commit(lambda storage=storage, name=name: storage.delete(name))
+            transaction.on_commit(lambda storage=storage, name=name: _delete_unreferenced_plan_source(storage, name))
 
 
 @require_POST
@@ -285,16 +313,20 @@ def clear_local_project(request, kind, plan_id):
 @require_GET
 @api_permissions()
 def cloud_projects(request):
-    from .cloud_projects import CloudUnavailable, list_cloud_projects, project_title
+    from .cloud_projects import CloudUnavailable, catalog_revision_token, list_cloud_projects, project_title
 
     force = request.GET.get('refresh') == '1'
     try:
-        return JsonResponse({'plans': [
-            {'id': project['id'], 'name': project['name'], 'title': project_title(project['name']), 'date': project['date'],
-             'cloud_key': project.get('projectKey'), 'open_url': reverse('open_cloud_project', args=[project['id']]),
-             'delete_url': reverse('delete_cloud_project', args=[project['id']])}
-            for project in list_cloud_projects(force=force) if can_open_cloud(request.user, project)
-        ]})
+        return JsonResponse({
+            'plans': [
+                {'id': project['id'], 'name': project['name'], 'title': project_title(project['name']), 'date': project['date'],
+                 'cloud_key': project.get('projectKey'), 'excel_id': project.get('excelId') or '',
+                 'open_url': reverse('open_cloud_project', args=[project['id']]),
+                 'delete_url': reverse('delete_cloud_project', args=[project['id']])}
+                for project in list_cloud_projects(force=force) if can_open_cloud(request.user, project)
+            ],
+            'catalog_revision': catalog_revision_token(),
+        })
     except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
 
@@ -334,13 +366,8 @@ def open_cloud_project(request, pdf_id):
                 cached = next((p for p in PdfPlan.objects.filter(cloud_key=requested_key, draft_of__isnull=True)
                                if can_access_plan(request.user, p)), None)
         if cached:
-            from django.db.models import F
-            from .cloud_projects import cloud_project_reference, drive_pair_matches, sync_mobile_workbook
-            from .models import LivePlanState
-            pending_upload = (
-                SavedProject.objects.filter(pdf_plan=cached, cloud_status__in=('pending', 'uploaded', 'partial')).exists()
-                or LivePlanState.objects.filter(pdf_plan=cached, revision__gt=F('archived_revision')).exists()
-            )
+            from .cloud_projects import cloud_project_reference, drive_pair_matches, has_unsynced_local_changes, sync_mobile_workbook
+            pending_upload = has_unsynced_local_changes(cached)
             if pending_upload:
                 plan, warning = cached, ''
             elif cached.cloud_origin == pdf_id and not cached.cloud_snapshot and (
@@ -379,19 +406,43 @@ def open_cloud_project(request, pdf_id):
 def delete_cloud_project(request, pdf_id):
     from .accounts import is_primary_administrator
     from .authorization import application_profile, owns_plan
-    from .cloud_projects import CloudUnavailable, drive_command, invalidate_cloud_projects_cache, list_cloud_projects, project_title, supabase_query
+    from .cloud_projects import (
+        CloudUnavailable, catalog_revision_token, drive_command, invalidate_cloud_projects_cache,
+        list_cloud_projects, project_title, record_plan_deletion, supabase_query,
+    )
     from .models import PlanEditGrant
+
+    expected_cloud_key = ''
+    expected_excel_id = ''
+    if request.body:
+        try:
+            payload = json_body(request)
+            if isinstance(payload.get('cloud_key'), str):
+                expected_cloud_key = payload['cloud_key'].strip()
+            if isinstance(payload.get('excel_id'), str):
+                expected_excel_id = payload['excel_id'].strip()
+        except ValidationError:
+            pass
 
     try:
         project = next((item for item in list_cloud_projects(force=True) if item['id'] == pdf_id), None)
         if not project:
             return error_response('El proyecto ya no está en la nube.', status=404)
+        project_key = project.get('projectKey') or ''
+        excel_id = project.get('excelId') or ''
+        if expected_cloud_key and project_key and expected_cloud_key != project_key:
+            return error_response('El plano no coincide con el seleccionado. Actualiza la lista antes de eliminar.', status=409)
+        if expected_excel_id and excel_id and expected_excel_id != excel_id:
+            return error_response('El archivo del plano cambió en la nube. Actualiza la lista antes de eliminar.', status=409)
         from django.db.models import Q
-        originals = PdfPlan.objects.filter(Q(cloud_origin=pdf_id) | Q(cloud_key=project.get('projectKey')), draft_of__isnull=True)
+        originals = PdfPlan.objects.filter(
+            Q(cloud_origin=pdf_id) | (Q(cloud_key=project_key) & (Q(cloud_origin='') | Q(cloud_origin=pdf_id))),
+            draft_of__isnull=True,
+        ) if project_key else PdfPlan.objects.filter(cloud_origin=pdf_id, draft_of__isnull=True)
         if is_administrator(request.user):
             if not is_primary_administrator(request.user):
                 copies = list(originals.only('cloud_key', 'owner_username', 'cloud_origin', 'imported_by_id', 'draft_of_id'))
-                cloud_keys = {project.get('projectKey')} | {copy.cloud_key for copy in copies}
+                cloud_keys = ({project_key} if project_key else set()) | {copy.cloud_key for copy in copies}
                 owned = {copy.cloud_key for copy in copies if owns_plan(request.user, copy)}
                 if request.user.plan_edit_grants.filter(cloud_key__in=cloud_keys - owned, level=PlanEditGrant.Level.SECTOR).exists():
                     return error_response('Tu permiso de sector no permite eliminar el plano.', 403)
@@ -399,15 +450,34 @@ def delete_cloud_project(request, pdf_id):
             profile = application_profile(request.user)
             if profile is None or profile.role != 'worker' or not any(can_delete_plan(request.user, plan) for plan in originals):
                 return error_response('Solo puede eliminar de la nube los proyectos que usted creó.', status=403)
-        excel_id = project['excelId']
         if not all(value and all(char.isascii() and (char.isalnum() or char in '_-') for char in value) for value in (pdf_id, excel_id)):
             return error_response('El identificador del archivo en la nube no es válido.')
-        supabase_query('SELECT 1;', read_only=True)
+        safe_key = project_key.replace("'", "''")
+        preflight_sql = (
+            "SELECT CASE WHEN to_regclass('app_mobile.operations') IS NULL THEN false "
+            f"ELSE EXISTS(SELECT 1 FROM app_mobile.operations WHERE entity = '{safe_key}' "
+            "AND kind = 'project' AND state IN ('reserved', 'uploaded') AND expires_at > now()) "
+            "END AS active_upload;"
+        ) if project_key else 'SELECT false AS active_upload;'
+        preflight = supabase_query(preflight_sql, read_only=True)
+        rows = preflight.get('rows') if isinstance(preflight, dict) else None
+        if rows and isinstance(rows[0], dict) and rows[0].get('active_upload') is True:
+            return error_response(
+                'Otro dispositivo está guardando cambios en este plano. Espera unos segundos antes de eliminarlo.',
+                status=409,
+            )
         drive_command('--delete-project', '--drive-id', pdf_id, '--excel-id', excel_id)
+        mobile_tombstone_sql = (
+            "DO $$ BEGIN IF to_regclass('app_mobile.projects') IS NOT NULL THEN "
+            f"UPDATE app_mobile.projects SET deleted_at = now(), updated_at = now() "
+            f"WHERE project_key = '{safe_key}' AND deleted_at IS NULL; "
+            "END IF; END $$; "
+        ) if project_key else ''
         try:
             supabase_query(f"BEGIN; DELETE FROM public.saved_projects WHERE pdf_drive_file_id = '{pdf_id}'; "
                            f"DELETE FROM public.pdf_plans WHERE drive_file_id = '{pdf_id}'; "
-                           f"DELETE FROM public.workbook_documents WHERE drive_file_id = '{excel_id}'; COMMIT;", read_only=False)
+                           f"DELETE FROM public.workbook_documents WHERE drive_file_id = '{excel_id}'; "
+                           f"{mobile_tombstone_sql}COMMIT;", read_only=False)
         except CloudUnavailable:
             drive_command('--restore-project', '--drive-id', pdf_id, '--excel-id', excel_id)
             raise
@@ -415,17 +485,34 @@ def delete_cloud_project(request, pdf_id):
         return error_response(exc, status=503)
     with transaction.atomic():
         copies = list(PdfPlan.objects.filter(cloud_origin=pdf_id, draft_of__isnull=True))
-        original = PdfPlan.objects.filter(cloud_key=project.get('projectKey')).first()
-        if original and (original.cloud_key.startswith('project_') or project_title(original.name).casefold() == project_title(project['name']).casefold()):
-            copies.append(original)
+        if project_key:
+            original = PdfPlan.objects.filter(
+                cloud_key=project_key, draft_of__isnull=True,
+            ).filter(Q(cloud_origin='') | Q(cloud_origin=pdf_id)).first()
+            if original:
+                copies.append(original)
         from .maintenance_reports import archive_plan_buttons
         unique_copies = {plan.pk: plan for plan in copies}
         removed = list(unique_copies)
         for plan in unique_copies.values():
             archive_plan_buttons(plan, plan.markers)
             clear_plan_files('pdf', plan)
+        record_plan_deletion(
+            cloud_key=project_key,
+            cloud_origin=pdf_id,
+            excel_id=excel_id,
+            plan_name=project_title(project['name']),
+            deleted_by=request.user,
+            scope='global',
+        )
     invalidate_cloud_projects_cache()
-    return JsonResponse({'deleted': True, 'local_ids': removed})
+    return JsonResponse({
+        'deleted': True,
+        'local_ids': removed,
+        'cloud_key': project_key,
+        'cloud_origin': pdf_id,
+        'catalog_revision': catalog_revision_token(),
+    })
 
 
 @require_POST
@@ -859,10 +946,8 @@ def workbook_csv(request, workbook_id):
 @require_GET
 @api_permissions()
 def project_version(request, kind, plan_id):
-    from django.db.models import F
-    from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches
+    from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches, has_unsynced_local_changes
     from .live_plans import revision_token
-    from .models import LivePlanState
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
         plan = plan.draft_of
@@ -870,10 +955,7 @@ def project_version(request, kind, plan_id):
     current = saved['saved_at'].isoformat() if saved and saved['saved_at'] else ''
     known = request.GET.get('version', current)
     stale = bool(known and current and known != current)
-    pending_upload = (
-        bool(saved and saved['cloud_status'] in ('pending', 'uploaded', 'partial'))
-        or LivePlanState.objects.filter(pdf_plan=plan, revision__gt=F('archived_revision')).exists()
-    )
+    pending_upload = has_unsynced_local_changes(plan)
     result = {'stale': stale, 'remote': False, 'latest_version': current,
               'live_revision': revision_token(request.user, plan),
               'auto_save': bool(plan.auto_save),
@@ -894,7 +976,7 @@ def project_version(request, kind, plan_id):
 @require_POST
 @api_permissions()
 def refresh_project(request, kind, plan_id):
-    from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches, open_cloud_project as restore
+    from .cloud_projects import CloudUnavailable, cloud_project_reference, drive_pair_matches, has_unsynced_local_changes, open_cloud_project as restore
     from .models import LivePlanState
     plan = get_plan(kind, plan_id)
     if plan.draft_of_id:
@@ -903,12 +985,7 @@ def refresh_project(request, kind, plan_id):
         warning = ''
         restored = False
         if plan.cloud_origin:
-            from django.db.models import F
-            saved = SavedProject.objects.filter(pdf_plan_id=plan.pk).values('cloud_status').first()
-            pending_upload = (
-                bool(saved and saved['cloud_status'] in ('pending', 'uploaded', 'partial'))
-                or LivePlanState.objects.filter(pdf_plan=plan, revision__gt=F('archived_revision')).exists()
-            )
+            pending_upload = has_unsynced_local_changes(plan)
             if pending_upload:
                 return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             if plan.cloud_workbook_version:

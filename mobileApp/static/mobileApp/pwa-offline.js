@@ -123,8 +123,21 @@
 
     channel?.addEventListener('message', event => {
         if (event.data === 'downloads') window.dispatchEvent(new Event('pwa-downloads-changed'));
-        else get('meta', 'session').then(row => { account = row?.user || null; emit(); }).catch(() => {});
+        else if (event.data && typeof event.data === 'object' && event.data.type === 'catalog-changed') {
+            window.dispatchEvent(new CustomEvent('pwa-catalog-changed', { detail: event.data }));
+        } else get('meta', 'session').then(row => { account = row?.user || null; emit(); }).catch(() => {});
     });
+
+    function samePlanIdentity(a, b) {
+        if (!a || !b) return false;
+        if (a.kind && b.kind && a.kind !== b.kind) return false;
+        const keyA = a.cloud_key || '', keyB = b.cloud_key || '';
+        const origA = a.cloud_origin || '', origB = b.cloud_origin || '';
+        if (keyA && keyB) return keyA === keyB;
+        if (origA && origB) return origA === origB;
+        if (keyA || origA || keyB || origB) return false;
+        return a.plan_id != null && b.plan_id != null && a.plan_id === b.plan_id;
+    }
 
     const key = url => `${account.id}|${new URL(url, location.href).href}`;
     const eligible = path => /^\/api\/(?:pdf\/plans\/(?:\d+\/(?:source\.pdf)?)?|pdf\/workbooks\/(?:\d+\/(?:metadata\/|cells\/|download\/))?|projects\/|projects\/pdf\/\d+\/(?:sectors\/|version\/)|buttons\/pdf\/-?\d+\/details\/)$/u.test(path);
@@ -165,9 +178,7 @@
                 const downloads = tx.objectStore('downloads'), objects = tx.objectStore('downloadFiles');
                 const listing = downloads.getAll();
                 listing.onsuccess = () => {
-                    const samePlan = row => row.user === plan.user && row.kind === plan.kind && (
-                        row.key === plan.key || row.plan_id === plan.plan_id || (row.cloud_key && row.cloud_key === plan.cloud_key)
-                    );
+                    const samePlan = row => row.user === plan.user && (row.key === plan.key || samePlanIdentity(row, plan));
                     const previous = listing.result.filter(samePlan);
                     if (previous.some(row => row.time > plan.time)) {
                         abort('Ya hay una descarga más reciente de este plano.');
@@ -229,6 +240,36 @@
         });
         channel?.postMessage('downloads');
         window.dispatchEvent(new Event('pwa-downloads-changed'));
+    }
+
+    async function purgeByTombstones(tombstones) {
+        if (!Array.isArray(tombstones) || !tombstones.length) return 0;
+        await ready;
+        const owner = account?.id;
+        if (!owner) return 0;
+        const deletedKeys = new Set();
+        const deletedOrigins = new Set();
+        for (const item of tombstones) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.cloud_key) deletedKeys.add(item.cloud_key);
+            if (item.cloud_origin) deletedOrigins.add(item.cloud_origin);
+        }
+        if (!deletedKeys.size && !deletedOrigins.size) return 0;
+        const rows = await storage('downloads', 'readonly', store => store.index('user').getAll(owner));
+        let removed = 0;
+        for (const row of rows || []) {
+            const matched = (row.cloud_key && deletedKeys.has(row.cloud_key))
+                || (row.cloud_origin && deletedOrigins.has(row.cloud_origin));
+            if (!matched) continue;
+            await clearDownloadedPlan(row).catch(() => {});
+            removed++;
+        }
+        return removed;
+    }
+
+    function notifyCatalogChanged(detail = {}) {
+        channel?.postMessage({ type: 'catalog-changed', ...detail });
+        window.dispatchEvent(new CustomEvent('pwa-catalog-changed', { detail: { type: 'catalog-changed', ...detail } }));
     }
 
     async function forgetUnavailable(owner, url) {
@@ -708,6 +749,7 @@
         nativeFetch, sectorRequest, workbookRequest,
         draftsFor: async () => null,
         planSource, keepPlan, downloadedPlans, clearDownloadedPlan,
+        samePlanIdentity, purgeByTombstones, notifyCatalogChanged,
         purgeLegacyOutbox,
         createProjectDraft: async () => { throw new Error(OFFLINE_ERROR); },
         updateProjectDraft: async () => { throw new Error(OFFLINE_ERROR); },

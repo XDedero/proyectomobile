@@ -225,3 +225,49 @@ test('forced recovery updates an Excel recreated since the initial lookup', asyn
         associationKey: 'project_one', driveTarget: { missing: true, force: true } });
     assert.equal(result.action, 'updated');
 });
+
+test('deleteFileFromFolder moves files to Drive trash via PATCH instead of permanent DELETE', async () => {
+    const calls = [];
+    const service = {
+        ...GoogleDriveService,
+        _fetchWithAuth: async (url, options) => {
+            calls.push({ url, options });
+            return { ok: true, status: 200, json: async () => ({ id: 'drv-1', trashed: true }) };
+        },
+    };
+    const result = await service.deleteFileFromFolder({ folderId: 'pdf', driveFileId: 'drv-1' });
+    assert.equal(result.deleted, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.method, 'PATCH');
+    assert.deepEqual(JSON.parse(calls[0].options.body), { trashed: true });
+});
+
+test('deleteFileFromFolder never deletes by filename or mismatched projectKey', async () => {
+    const calls = [];
+    const files = [
+        { id: 'drv-a', name: 'MOTORES VTI.pdf', appProperties: { associationKey: 'project_' + 'a'.repeat(32), localRecordKey: 'local_pdf_1' } },
+        { id: 'drv-b', name: 'MOTORES VTI.pdf', appProperties: { associationKey: 'project_' + 'b'.repeat(32), localRecordKey: 'local_pdf_1' } },
+    ];
+    const service = {
+        ...GoogleDriveService,
+        listFilesInFolder: async () => files,
+        _fetchWithAuth: async (url, options) => {
+            calls.push({ url, options });
+            return { ok: true, status: 200, json: async () => ({ trashed: true }) };
+        },
+    };
+    const noId = await service.deleteFileFromFolder({ folderId: 'pdf', fileName: 'MOTORES VTI.pdf' });
+    assert.equal(noId.deleted, false);
+    assert.equal(noId.reason, 'missing_identifier');
+    assert.equal(calls.length, 0);
+
+    const byKey = await service.deleteFileFromFolder({
+        folderId: 'pdf',
+        projectKey: 'project_' + 'a'.repeat(32),
+        localRecordKey: 'local_pdf_1',
+    });
+    assert.equal(byKey.deleted, true);
+    assert.deepEqual(byKey.driveFileIds, ['drv-a']);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /\/files\/drv-a$/);
+});

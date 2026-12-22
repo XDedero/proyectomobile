@@ -1,14 +1,14 @@
 """Commit shared drawing operations and coalesce their portable cloud backups."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, Timer
-from time import monotonic
+from time import monotonic, sleep
 import logging
 import re
 import sys
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import close_old_connections, connection, transaction
+from django.db import OperationalError, close_old_connections, connection, transaction
 from django.db.models import F
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
@@ -61,7 +61,14 @@ def _submit_backup(key, state_id):
         succeeded = False
         try:
             for _ in range(10):
-                backup(state_id)
+                for attempt in range(4):
+                    try:
+                        backup(state_id)
+                        break
+                    except OperationalError as exc:
+                        if 'locked' not in str(exc).lower() or attempt == 3:
+                            raise
+                        sleep(0.15 * (attempt + 1))
                 if not LivePlanState.objects.filter(pk=state_id, revision__gt=F('archived_revision')).exists():
                     break
             succeeded = True

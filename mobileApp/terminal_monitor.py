@@ -303,7 +303,7 @@ def _register_pdf_record(rec, plan_pk, plan_name, source, pages_list, assoc_key=
 
     safe_name = plan_name.replace("'", "''")
     pages_json = json.dumps(pages_list or []).replace("'", "''")
-    legacy_match = '' if drive_target else f" OR drive_file_id = '{local_key}'"
+    legacy_match = '' if (drive_target or not local_key.startswith('project_')) else f" OR (drive_file_id = '{local_key}' AND association_key = '{local_key}')"
     sql = f"""
     UPDATE public.pdf_plans
     SET association_key = '{local_key}',
@@ -356,9 +356,13 @@ def on_pdf_plan_saved(sender, instance, created, **kwargs):
 def on_plan_deleted(sender, instance, **kwargs):
     if instance.draft_of_id:
         return
-    if not is_monitor_enabled() or getattr(instance, 'cloud_snapshot', None) or getattr(instance, '_keep_cloud', False):
+    if not is_monitor_enabled() or getattr(instance, '_keep_cloud', False):
+        return
+    if getattr(instance, 'cloud_snapshot', None) and not getattr(instance, '_force_cloud_delete', False):
         return
     project_key = instance.cloud_key
+    if not project_key.startswith('project_') and not getattr(instance, 'cloud_origin', ''):
+        return
     workbook_id = instance.workbook_id or instance.listing_id
     workbook_key = ''
     if workbook_id:
@@ -396,9 +400,18 @@ def _delete_drive_copy(folder, table, local_key, project_key):
         ids.append(local_key)
     if ids:
         targets = ', '.join("'" + identifier.replace("'", "''") + "'" for identifier in ids)
+        extra_sql = ''
+        if table == 'pdf_plans' and project_key.startswith('project_'):
+            safe_key = project_key.replace("'", "''")
+            extra_sql = (
+                " DO $$ BEGIN IF to_regclass('app_mobile.projects') IS NOT NULL THEN "
+                f"UPDATE app_mobile.projects SET deleted_at = now(), updated_at = now() "
+                f"WHERE project_key = '{safe_key}' AND deleted_at IS NULL; "
+                "END IF; END $$;"
+            )
         run_supabase_sql_sync(
             f"Registros de {project_key} retirados de {table}",
-            f"DELETE FROM public.{table} WHERE drive_file_id IN ({targets});",
+            f"DELETE FROM public.{table} WHERE drive_file_id IN ({targets});{extra_sql}",
         )
     if errors:
         raise RuntimeError(f"Google Drive ({project_key}, {folder}): {'; '.join(errors)}")
@@ -525,7 +538,7 @@ def _register_workbook_record(rec, wb_pk, wb_revision, wb_plan_mode, wb_is_motor
 
     safe_name = drive_filename.replace("'", "''")
     file_fmt = 'csv' if drive_filename.lower().endswith('.csv') else 'xlsx'
-    legacy_match = '' if drive_target else f" OR drive_file_id = '{local_key}'"
+    legacy_match = '' if (drive_target or not assoc_key.startswith('project_')) else f" OR (drive_file_id = '{local_key}' AND association_key = '{assoc_key}')"
     if drive_target and drive_target.get('missing'):
         previous_id = drive_target.get('previous_id', '')
         if re.fullmatch(r'[A-Za-z0-9_-]{1,128}', previous_id):
@@ -1422,15 +1435,24 @@ def retry_cloud_registrations(project_ids=None):
 
     cutoff = timezone.now() - timedelta(seconds=90)
     stale_pending = SavedProject.objects.filter(
-        cloud_status__in=['pending', 'error'], saved_at__lte=cutoff,
+        Q(cloud_status__in=['pending', 'error'])
+        | Q(cloud_status='local', pdf_plan__auto_save=True),
+        saved_at__lte=cutoff,
+        pdf_plan__draft_of__isnull=True,
     ).select_related('pdf_plan__workbook')
     if project_ids is not None:
         stale_pending = stale_pending.filter(pk__in=project_ids)
     for saved in stale_pending:
         plan = saved.pdf_plan
         content_ref = saved.__dict__.get('content')
-        if not plan or not plan.workbook_id:
+        if not plan:
             continue
+        if not plan.workbook_id:
+            from .plan_workbook import ensure_workbook
+            try:
+                ensure_workbook(plan, saved.saved_by or plan.imported_by)
+            except Exception:
+                continue
         with _REGISTRATION_LOCK:
             key = (company.company_id if company else None, saved.pk, saved.saved_at.isoformat())
             now = time.monotonic()
