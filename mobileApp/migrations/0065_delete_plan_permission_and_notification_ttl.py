@@ -4,13 +4,6 @@ import django.utils.timezone
 from django.db import migrations, models
 
 
-def cleanup_legacy_records(apps, schema_editor):
-    MaintenanceNotification = apps.get_model('mobileApp', 'MaintenanceNotification')
-    DeletedPlanRecord = apps.get_model('mobileApp', 'DeletedPlanRecord')
-    MaintenanceNotification.objects.filter(kind='update').delete()
-    DeletedPlanRecord.objects.all().delete()
-
-
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -33,5 +26,4 @@ class Migration(migrations.Migration):
             name='can_delete_plans',
             field=models.BooleanField(default=False),
         ),
-        migrations.RunPython(cleanup_legacy_records, migrations.RunPython.noop),
     ]
