@@ -2,6 +2,7 @@
 (() => {
     const byId = (id) => document.getElementById(id);
     let active = null, saving = false, deleting = false, full = false, placeholder = null, originalViewport = null;
+    let lastSaveState = '';
     let selectedActions = null;
     let previousOverflow = '', fullscreenOwned = false;
     let pickingFile = false;
@@ -517,9 +518,12 @@
             : active.plan.cloud_status === 'synced' ? 'Auto guardado · En la nube'
             : active.plan.cloud_status === 'uploaded' ? 'Auto guardado · Confirmando registro…'
             : 'Auto guardado activo';
-        const badge = byId('pdfSaveBadge');
-        badge.textContent = saveState;
-        badge.classList.toggle('has-changes', saving || Boolean(active.plan._saveRequestError) || active.plan.cloud_status !== 'synced');
+        const statusEl = byId('pdfProjectSaveStatus');
+        if (saveState !== lastSaveState || !statusEl.textContent) {
+            statusEl.textContent = saveState;
+            statusEl.classList.toggle('text-danger', Boolean(active.plan._saveRequestError));
+            lastSaveState = saveState;
+        }
         byId('fullscreenPlanName').textContent = `${active.plan.name} · PDF`;
         const owner = active.plan.owner_name || 'Sin información';
         byId('pdfPlanOwner').textContent = owner;
@@ -555,6 +559,7 @@
         hideAutoSaveBar();
         exitFullscreen();
         active = null;
+        lastSaveState = '';
         selection(null);
         update();
     }

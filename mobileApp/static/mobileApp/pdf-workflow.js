@@ -4,7 +4,6 @@
     const view = byId('viewImportPDF');
     const viewport = byId('pdfViewport');
     const dialog = byId('pdfMarkerDialog');
-    const pageSelect = byId('pdfPageSelect');
     const markerList = byId('pdfMarkerList');
     const library = byId('pdfWorkbookLibrary');
     let plan = null;
@@ -74,9 +73,6 @@
         onPageChange(detail) {
             if (page !== detail.page) closeAreaControls();
             page = detail.page;
-            pageSelect.value = String(page);
-            byId('btnPdfPreviousPage').disabled = page <= 1;
-            byId('btnPdfNextPage').disabled = page >= detail.pageCount;
             renderMarkerList();
             window.projectWorkspace?.update();
         },
@@ -536,8 +532,6 @@
         byId('pdfPlanSection').hidden = false;
         byId('pdfSelectedMarker').hidden = true;
         byId('pdfPlanName').textContent = plan.name;
-        pageSelect.replaceChildren();
-        for (let index = 1; index <= plan.pages.length; index += 1) pageSelect.append(new Option(`Página ${index} / ${plan.pages.length}`, String(index)));
         setMode('explore');
         setBusy(true);
         activateProject();
@@ -615,9 +609,6 @@
     byId('btnPdfClosePlan').addEventListener('click', reset);
     byId('btnPdfAddMarker').addEventListener('click', () => setMode('add'));
     byId('btnPdfMoveMarker').addEventListener('click', () => setMode(mode === 'move' ? 'explore' : 'move'));
-    pageSelect.addEventListener('change', () => { viewer.setPage(Number(pageSelect.value)).catch(showError); });
-    byId('btnPdfPreviousPage').addEventListener('click', () => { viewer.setPage(page - 1).catch(showError); });
-    byId('btnPdfNextPage').addEventListener('click', () => { viewer.setPage(page + 1).catch(showError); });
     byId('btnPdfZoomIn').addEventListener('click', () => viewer.zoom(1.35));
     byId('btnPdfZoomOut').addEventListener('click', () => viewer.zoom(1 / 1.35));
     byId('btnPdfFit').addEventListener('click', () => viewer.fit());
