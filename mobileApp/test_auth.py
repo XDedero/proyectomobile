@@ -24,7 +24,7 @@ class AuthenticationPermissionTests(TestCase):
         cls.no_permissions = User.objects.create_user('sin_permisos', password='clave')
         cls.inactive = User.objects.create_user('inactivo', password='clave', is_active=False)
         for user, rut, role in ((cls.admin, '22222222-2', 'administrator'), (cls.inactive, '44444444-4', 'viewer')):
-            UserProfile.objects.create(user=user, rut=rut, role=role)
+            UserProfile.objects.create(user=user, rut=rut, role=role, is_primary_administrator=user == cls.admin)
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix='pdf-auth-test-')
@@ -246,12 +246,14 @@ class AuthenticationPermissionTests(TestCase):
             with self.subTest(url=url):
                 self.assertEqual(client.post(url, {}, content_type='application/json').status_code, 401)
 
-    def test_plan_owner_can_rename_save_and_delete_without_legacy_permissions(self):
+    def test_plan_owner_can_rename_save_and_delete_requires_permission(self):
         plan = self.import_plan(self.no_permissions)
         renamed = self.client.post(plan['update_url'], {'name': 'Sala de bombas'}, content_type='application/json')
         self.assertEqual(renamed.status_code, 200)
         self.assertEqual(self.client.get(plan['detail_url']).json()['name'], 'Sala de bombas')
         self.assertEqual(self.client.post(plan['save_project_url']).status_code, 200)
+        self.assertEqual(self.client.post(plan['delete_url']).status_code, 403)
+        self.client.force_login(self.admin)
         self.assertEqual(self.client.post(plan['delete_url']).status_code, 200)
         self.assertFalse(PdfPlan.objects.filter(pk=plan['id']).exists())
 
@@ -313,8 +315,8 @@ class AuthenticationPermissionTests(TestCase):
             self.assertEqual(self.client.post(plan['delete_url']).status_code, 200)
         self.assertFalse(source_path.exists())
         self.assertFalse(PdfMarker.objects.filter(pk=marker['id']).exists())
-        document.refresh_from_db()
-        self.assertEqual(bytes(document.content), original)
+        self.assertFalse(WorkbookDocument.objects.filter(pk=document.pk).exists())
+        self.assertTrue(WorkbookDocument.objects.filter(pk=record['workbook']['id']).exists())
         second_plan = self.import_plan(self.reader)
         second_marker = self.client.post(
             second_plan['markers_url'], json.dumps({'page': 1, 'x': .25, 'y': .35}), content_type='application/json',
@@ -323,7 +325,7 @@ class AuthenticationPermissionTests(TestCase):
             'saved_motor_id': record['id'],
         }, content_type='application/json')
         self.assertEqual(response.status_code, 200)
-        self.assertNotEqual(response.json()['marker']['workbook']['id'], document.pk)
+        self.assertNotEqual(response.json()['marker']['workbook']['id'], record['workbook']['id'])
         cells = self.client.get(response.json()['marker']['workbook']['cells_url'], {'sheet': response.json()['marker']['sheet_name'], 'row': 1, 'col': 1, 'rows': 5, 'cols': 5}).json()['cells']
         self.assertEqual(next(c['value'] for c in cells if (c['row'], c['col']) == (2, 1)), 15)
         self.assertTrue(WorkbookDocument.objects.filter(pk=record['workbook']['id']).exists())

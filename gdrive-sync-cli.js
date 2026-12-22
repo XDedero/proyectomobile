@@ -106,20 +106,15 @@ async function downloadProjectFile(id, destination, limit) {
     await pipeline(Readable.fromWeb(response.body), enforceLimit, fs.createWriteStream(destination, { flags: 'wx' }));
 }
 
-async function setProjectTrash(ids, trashed) {
+async function deleteProjectFiles(ids) {
     if (ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))) throw new Error('Identificador de Drive no válido.');
-    const update = async (id, value) => {
+    for (const id of ids) {
         const response = await GoogleDriveService._fetchWithAuth(`${GoogleDriveService.BASE_URL}/files/${id}`, {
-            method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: value }),
+            method: 'DELETE',
         });
-        if (!response.ok) throw new Error('No se pudo cambiar la papelera de Drive.');
-    };
-    const completed = [];
-    try {
-        for (const id of ids) { await update(id, trashed); completed.push(id); }
-    } catch (error) {
-        for (const id of completed.reverse()) await update(id, !trashed);
-        throw error;
+        if (!response.ok && response.status !== 404) {
+            throw new Error('No se pudo eliminar permanentemente un archivo de Drive.');
+        }
     }
 }
 
@@ -367,16 +362,15 @@ async function main() {
         return;
     }
 
-    if (args['delete-project'] || args['restore-project']) {
-        if (args['delete-project']) {
-            const project = (await cloudProjects()).find(item => item.id === args['drive-id']);
-            if (!project || project.excelId !== args['excel-id']) throw new Error('El proyecto cambió o ya no está en Drive.');
-            await setProjectTrash([project.id, project.excelId], true);
-        } else {
-            await setProjectTrash([args['drive-id'], args['excel-id']], false);
-        }
+    if (args['delete-project']) {
+        const project = (await cloudProjects()).find(item => item.id === args['drive-id']);
+        if (!project || project.excelId !== args['excel-id']) throw new Error('El proyecto cambió o ya no está en Drive.');
+        await deleteProjectFiles([project.id, project.excelId]);
         console.log(JSON.stringify({ ok: true }));
         return;
+    }
+    if (args['restore-project']) {
+        throw new Error('Los planos eliminados se borran permanentemente y no pueden restaurarse desde la papelera.');
     }
 
     if (args.delete) {

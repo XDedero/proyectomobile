@@ -41,22 +41,10 @@ def release_fingerprint():
 
 @transaction.atomic
 def publish_release(*, company_accounts=None):
-    from .tenant_runtime import workspace_user
-
-    _, created = AppUpdateRelease.objects.get_or_create(fingerprint=release_fingerprint())
-    if not created:
-        return 0
-    if company_accounts is None:
-        users = get_user_model().objects.filter(is_active=True).values_list('pk', flat=True)
-    else:
-        users = [user.pk for account in company_accounts if (user := workspace_user(account)).is_active]
-    recipients = sorted(set(users))
-    day = timezone.localdate()
-    MaintenanceNotification.objects.bulk_create([
-        MaintenanceNotification(
-            recipient_id=recipient, kind=MaintenanceNotification.Kind.UPDATE, day=day, sender_name='planimetry cl',
-            message='Hay una nueva versión de planimetry cl. Pulsa Actualizar para cargarla en este dispositivo.',
-        ) for recipient in recipients
-    ], batch_size=500)
-    touch_inboxes(recipients)
-    return len(recipients)
+    """App update notifications are disabled; purge any legacy update notices."""
+    stale = MaintenanceNotification.objects.filter(kind=MaintenanceNotification.Kind.UPDATE)
+    recipients = sorted(set(stale.values_list('recipient_id', flat=True)))
+    if recipients:
+        stale.delete()
+        touch_inboxes(recipients)
+    return 0

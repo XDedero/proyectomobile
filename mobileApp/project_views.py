@@ -19,7 +19,7 @@ from django.urls import reverse
 from django.views.decorators.http import require_GET, require_POST
 from openpyxl import load_workbook
 
-from .access import api_permissions, capabilities, can_access_plan, can_delete_plan, is_administrator
+from .access import api_permissions, capabilities, can_access_plan, can_delete_plan, is_administrator, user_can_delete_plans
 from .authorization import plan_owner_username
 from .models import PdfPlan, ProjectSyncReceipt, SavedProject, WorkbookDocument
 from .pdf_views import error_response, json_body, pdf_data, unavailable_workbook, uploaded_document, workbook_data
@@ -254,6 +254,7 @@ def saved_projects(request):
                          'cached': [] if mine or status_only else cached_projects(request.user),
                          'availability': availability,
                          'deleted': recent_deleted_plans(),
+                         'can_delete_plans': user_can_delete_plans(request.user),
                          'catalog_revision': catalog_revision_token()})
 
 
@@ -300,6 +301,142 @@ def clear_plan_files(kind, plan):
             transaction.on_commit(lambda storage=storage, name=name: _delete_unreferenced_plan_source(storage, name))
 
 
+def permanently_delete_plan_records(plans, *, keep_cloud=False):
+    """Permanently delete plans and all local DB/storage artifacts with no tombstones."""
+    from django.db.models import Q
+    from .maintenance_alerts import touch_inboxes
+    from .maintenance_reports import cleanup_report, mark_for_cleanup
+    from .models import (
+        DefectRepair, DeletedPlanRecord, LatestMaintenance, MaintenanceNotification,
+        MaintenanceSubmission, PdfMarker, PlanEditGrant, ResolvedDefect,
+    )
+    from .repair_evidence import release_evidence
+
+    target_plans = list({plan.pk: plan for plan in plans}.values())
+    if not target_plans:
+        return []
+    deleted_ids = [plan.pk for plan in target_plans]
+    published_plans = [plan for plan in target_plans if not plan.draft_of_id]
+    published_ids = [plan.pk for plan in published_plans]
+    draft_plans = list(PdfPlan.objects.filter(draft_of_id__in=published_ids)) if published_ids else []
+    all_plans = list({plan.pk: plan for plan in (*target_plans, *draft_plans)}.values())
+    all_plan_ids = [plan.pk for plan in all_plans]
+
+    source_files = [(plan.source.storage, plan.source.name) for plan in all_plans if plan.source]
+    saved_refs = [ref for ref in SavedProject.objects.filter(pdf_plan_id__in=all_plan_ids).values_list('content', flat=True) if isinstance(ref, str) and ref]
+    workbook_ids = set()
+    for plan in all_plans:
+        if plan.workbook_id:
+            workbook_ids.add(plan.workbook_id)
+        if plan.listing_id:
+            workbook_ids.add(plan.listing_id)
+    for wb_id, src_id in PdfMarker.objects.filter(plan_id__in=all_plan_ids).values_list('workbook_id', 'source_workbook_id'):
+        if wb_id:
+            workbook_ids.add(wb_id)
+        if src_id:
+            workbook_ids.add(src_id)
+
+    published_keys = {plan.cloud_key for plan in published_plans if plan.cloud_key}
+    published_origins = {plan.cloud_origin for plan in published_plans if plan.cloud_origin}
+    maintenance_keys = set(
+        PdfMarker.objects.filter(plan_id__in=published_ids, maintenance_key__isnull=False)
+        .values_list('maintenance_key', flat=True)
+    ) if published_ids else set()
+
+    for plan in target_plans:
+        if keep_cloud:
+            plan._keep_cloud = True
+        else:
+            plan._force_cloud_delete = True
+        plan.delete()
+
+    remaining_keys = set(
+        PdfPlan.objects.filter(cloud_key__in=published_keys).values_list('cloud_key', flat=True)
+    ) if published_keys else set()
+    orphan_keys = published_keys - remaining_keys
+    if orphan_keys:
+        PlanEditGrant.objects.filter(cloud_key__in=orphan_keys).delete()
+
+    if all_plan_ids:
+        ProjectSyncReceipt.objects.filter(kind='pdf', plan_id__in=all_plan_ids).delete()
+
+    tombstone_filter = Q()
+    if orphan_keys:
+        tombstone_filter |= Q(cloud_key__in=orphan_keys)
+    if published_origins:
+        remaining_origins = set(
+            PdfPlan.objects.filter(cloud_origin__in=published_origins).values_list('cloud_origin', flat=True)
+        )
+        orphan_origins = published_origins - remaining_origins
+        if orphan_origins:
+            tombstone_filter |= Q(cloud_origin__in=orphan_origins)
+    if tombstone_filter:
+        DeletedPlanRecord.objects.filter(tombstone_filter).delete()
+
+    remaining_maintenance_keys = set(
+        PdfMarker.objects.filter(maintenance_key__in=maintenance_keys, plan__draft_of__isnull=True)
+        .values_list('maintenance_key', flat=True)
+    ) if maintenance_keys else set()
+    orphan_maintenance_keys = maintenance_keys - remaining_maintenance_keys
+
+    affected_recipients = set()
+    repair_filter = Q()
+    if orphan_keys:
+        repair_filter |= Q(plan_key__in=orphan_keys)
+    if orphan_maintenance_keys:
+        repair_filter |= Q(maintenance_key__in=orphan_maintenance_keys)
+    if repair_filter:
+        repairs = list(DefectRepair.objects.filter(repair_filter))
+        if repairs:
+            repair_ids = [task.pk for task in repairs]
+            affected_recipients.update(
+                MaintenanceNotification.objects.filter(repair_id__in=repair_ids).values_list('recipient_id', flat=True)
+            )
+            for task in repairs:
+                release_evidence(task)
+            ResolvedDefect.objects.filter(pk__in=repair_ids).delete()
+            DefectRepair.objects.filter(pk__in=repair_ids).delete()
+
+    if orphan_maintenance_keys:
+        submissions = list(MaintenanceSubmission.objects.filter(maintenance_key__in=orphan_maintenance_keys))
+        for report in submissions:
+            affected_recipients.update(
+                MaintenanceNotification.objects.filter(review_report=report).values_list('recipient_id', flat=True)
+            )
+            if report.drive_images:
+                mark_for_cleanup(report, restore_parts=(report.status == MaintenanceSubmission.Status.UPLOADING))
+                transaction.on_commit(lambda r=report: cleanup_report(r))
+            else:
+                report.delete()
+        affected_recipients.update(
+            MaintenanceNotification.objects.filter(maintenance_key__in=orphan_maintenance_keys)
+            .values_list('recipient_id', flat=True)
+        )
+        MaintenanceNotification.objects.filter(maintenance_key__in=orphan_maintenance_keys).delete()
+        LatestMaintenance.objects.filter(pk__in=orphan_maintenance_keys).delete()
+
+    if affected_recipients:
+        touch_inboxes(affected_recipients)
+
+    workbook_refs = []
+    if workbook_ids:
+        orphan_books = WorkbookDocument.objects.filter(
+            pk__in=workbook_ids,
+            pdf_workspaces__isnull=True,
+            pdf_listings__isnull=True,
+            markers__isnull=True,
+            saved_motor__isnull=True,
+        )
+        workbook_refs = [ref for ref in orphan_books.values_list('content', flat=True) if isinstance(ref, str) and ref]
+        orphan_books.delete()
+
+    for storage, name in source_files:
+        transaction.on_commit(lambda storage=storage, name=name: _delete_unreferenced_plan_source(storage, name))
+    for ref in {*saved_refs, *workbook_refs}:
+        transaction.on_commit(lambda ref=ref: _schedule_cleanup_replaced_content(ref))
+    return deleted_ids
+
+
 @require_POST
 @api_permissions()
 def clear_local_project(request, kind, plan_id):
@@ -316,15 +453,18 @@ def cloud_projects(request):
     from .cloud_projects import CloudUnavailable, catalog_revision_token, list_cloud_projects, project_title
 
     force = request.GET.get('refresh') == '1'
+    can_delete = user_can_delete_plans(request.user)
     try:
         return JsonResponse({
             'plans': [
                 {'id': project['id'], 'name': project['name'], 'title': project_title(project['name']), 'date': project['date'],
                  'cloud_key': project.get('projectKey'), 'excel_id': project.get('excelId') or '',
                  'open_url': reverse('open_cloud_project', args=[project['id']]),
-                 'delete_url': reverse('delete_cloud_project', args=[project['id']])}
+                 'delete_url': reverse('delete_cloud_project', args=[project['id']]),
+                 'can_delete': can_delete}
                 for project in list_cloud_projects(force=force) if can_open_cloud(request.user, project)
             ],
+            'can_delete_plans': can_delete,
             'catalog_revision': catalog_revision_token(),
         })
     except (CloudUnavailable, OSError) as exc:
@@ -404,13 +544,13 @@ def open_cloud_project(request, pdf_id):
 @require_POST
 @api_permissions()
 def delete_cloud_project(request, pdf_id):
-    from .accounts import is_primary_administrator
-    from .authorization import application_profile, owns_plan
     from .cloud_projects import (
         CloudUnavailable, catalog_revision_token, drive_command, invalidate_cloud_projects_cache,
-        list_cloud_projects, project_title, record_plan_deletion, supabase_query,
+        list_cloud_projects, supabase_query,
     )
-    from .models import PlanEditGrant
+
+    if not user_can_delete_plans(request.user):
+        return error_response('Solo el administrador principal o los usuarios autorizados pueden eliminar planos.', status=403)
 
     expected_cloud_key = ''
     expected_excel_id = ''
@@ -435,21 +575,6 @@ def delete_cloud_project(request, pdf_id):
         if expected_excel_id and excel_id and expected_excel_id != excel_id:
             return error_response('El archivo del plano cambió en la nube. Actualiza la lista antes de eliminar.', status=409)
         from django.db.models import Q
-        originals = PdfPlan.objects.filter(
-            Q(cloud_origin=pdf_id) | (Q(cloud_key=project_key) & (Q(cloud_origin='') | Q(cloud_origin=pdf_id))),
-            draft_of__isnull=True,
-        ) if project_key else PdfPlan.objects.filter(cloud_origin=pdf_id, draft_of__isnull=True)
-        if is_administrator(request.user):
-            if not is_primary_administrator(request.user):
-                copies = list(originals.only('cloud_key', 'owner_username', 'cloud_origin', 'imported_by_id', 'draft_of_id'))
-                cloud_keys = ({project_key} if project_key else set()) | {copy.cloud_key for copy in copies}
-                owned = {copy.cloud_key for copy in copies if owns_plan(request.user, copy)}
-                if request.user.plan_edit_grants.filter(cloud_key__in=cloud_keys - owned, level=PlanEditGrant.Level.SECTOR).exists():
-                    return error_response('Tu permiso de sector no permite eliminar el plano.', 403)
-        else:
-            profile = application_profile(request.user)
-            if profile is None or profile.role != 'worker' or not any(can_delete_plan(request.user, plan) for plan in originals):
-                return error_response('Solo puede eliminar de la nube los proyectos que usted creó.', status=403)
         if not all(value and all(char.isascii() and (char.isalnum() or char in '_-') for char in value) for value in (pdf_id, excel_id)):
             return error_response('El identificador del archivo en la nube no es válido.')
         safe_key = project_key.replace("'", "''")
@@ -466,21 +591,26 @@ def delete_cloud_project(request, pdf_id):
                 'Otro dispositivo está guardando cambios en este plano. Espera unos segundos antes de eliminarlo.',
                 status=409,
             )
-        drive_command('--delete-project', '--drive-id', pdf_id, '--excel-id', excel_id)
-        mobile_tombstone_sql = (
-            "DO $$ BEGIN IF to_regclass('app_mobile.projects') IS NOT NULL THEN "
-            f"UPDATE app_mobile.projects SET deleted_at = now(), updated_at = now() "
-            f"WHERE project_key = '{safe_key}' AND deleted_at IS NULL; "
-            "END IF; END $$; "
+        assoc_filter = f" OR association_key = '{safe_key}'" if project_key else ''
+        mobile_delete_sql = (
+            "DO $$ BEGIN "
+            "IF to_regclass('app_mobile.projects') IS NOT NULL THEN "
+            f"DELETE FROM app_mobile.projects WHERE project_key = '{safe_key}'; "
+            "END IF; "
+            "IF to_regclass('app_mobile.operations') IS NOT NULL THEN "
+            f"DELETE FROM app_mobile.operations WHERE entity = '{safe_key}'; "
+            "END IF; "
+            "END $$; "
         ) if project_key else ''
-        try:
-            supabase_query(f"BEGIN; DELETE FROM public.saved_projects WHERE pdf_drive_file_id = '{pdf_id}'; "
-                           f"DELETE FROM public.pdf_plans WHERE drive_file_id = '{pdf_id}'; "
-                           f"DELETE FROM public.workbook_documents WHERE drive_file_id = '{excel_id}'; "
-                           f"{mobile_tombstone_sql}COMMIT;", read_only=False)
-        except CloudUnavailable:
-            drive_command('--restore-project', '--drive-id', pdf_id, '--excel-id', excel_id)
-            raise
+        supabase_query(
+            f"BEGIN; "
+            f"DELETE FROM public.saved_projects WHERE pdf_drive_file_id = '{pdf_id}'{assoc_filter}; "
+            f"DELETE FROM public.pdf_plans WHERE drive_file_id = '{pdf_id}'{assoc_filter}; "
+            f"DELETE FROM public.workbook_documents WHERE drive_file_id = '{excel_id}'{assoc_filter}; "
+            f"{mobile_delete_sql}COMMIT;",
+            read_only=False,
+        )
+        drive_command('--delete-project', '--drive-id', pdf_id, '--excel-id', excel_id)
     except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
     with transaction.atomic():
@@ -491,20 +621,8 @@ def delete_cloud_project(request, pdf_id):
             ).filter(Q(cloud_origin='') | Q(cloud_origin=pdf_id)).first()
             if original:
                 copies.append(original)
-        from .maintenance_reports import archive_plan_buttons
         unique_copies = {plan.pk: plan for plan in copies}
-        removed = list(unique_copies)
-        for plan in unique_copies.values():
-            archive_plan_buttons(plan, plan.markers)
-            clear_plan_files('pdf', plan)
-        record_plan_deletion(
-            cloud_key=project_key,
-            cloud_origin=pdf_id,
-            excel_id=excel_id,
-            plan_name=project_title(project['name']),
-            deleted_by=request.user,
-            scope='global',
-        )
+        removed = permanently_delete_plan_records(unique_copies.values(), keep_cloud=True)
     invalidate_cloud_projects_cache()
     return JsonResponse({
         'deleted': True,

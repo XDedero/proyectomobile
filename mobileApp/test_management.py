@@ -44,13 +44,14 @@ class ManagementAndVersionTests(TestCase):
         self.assertEqual(response.status_code, 201, response.content[:500])
         return response.json()
 
-    def test_creator_without_legacy_permissions_can_edit_save_and_delete_pdf_plans(self):
+    def test_creator_without_legacy_permissions_can_edit_save_but_not_delete_pdf_plans(self):
         for kind in ('pdf',):
             plan = self.create_plan(kind)
             self.assertTrue(plan['permissions']['can_change_plan'])
+            self.assertFalse(plan['permissions']['can_delete_plan'])
             self.assertEqual(self.post(plan['update_url'], {'name': 'Mi plano'}).status_code, 200)
             self.assertEqual(self.post(plan['save_project_url']).status_code, 200)
-            self.assertEqual(self.post(plan['delete_url']).status_code, 200)
+            self.assertEqual(self.post(plan['delete_url']).status_code, 403)
 
     def test_other_user_with_legacy_permissions_cannot_mutate_any_part_of_plan(self):
         for kind in ('pdf',):

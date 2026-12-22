@@ -18,6 +18,8 @@ class PlanActionTests(TestCase):
     def setUpTestData(cls):
         cls.reader = get_user_model().objects.create_user('actions-reader')
         cls.admin = get_user_model().objects.create_superuser('actions-admin', password='test')
+        from .models import UserProfile
+        UserProfile.objects.create(user=cls.admin, rut='33333333-3', role='administrator', is_primary_administrator=True)
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix='plan-actions-')
@@ -67,7 +69,11 @@ class PlanActionTests(TestCase):
         saved = self.client.get(reverse('saved_projects')).json()['plans'][0]
         self.assertEqual(saved['delete_url'], plan['delete_url'])
         with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.post(plan['delete_url']).status_code, 403)
+        self.client.force_login(self.admin)
+        with self.captureOnCommitCallbacks(execute=True):
             self.assertEqual(self.post(plan['delete_url']).status_code, 200)
+        self.client.force_login(self.reader)
         self.assertFalse(source.exists())
         self.assertFalse(PdfPlan.objects.filter(pk=plan['id']).exists())
         self.assertFalse(PdfMarker.objects.filter(plan_id=plan['id']).exists())

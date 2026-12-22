@@ -398,20 +398,38 @@ def _delete_drive_copy(folder, table, local_key, project_key):
     ids = result.get('driveFileIds', [])
     if local_key and not errors:
         ids.append(local_key)
-    if ids:
-        targets = ', '.join("'" + identifier.replace("'", "''") + "'" for identifier in ids)
-        extra_sql = ''
-        if table == 'pdf_plans' and project_key.startswith('project_'):
-            safe_key = project_key.replace("'", "''")
-            extra_sql = (
-                " DO $$ BEGIN IF to_regclass('app_mobile.projects') IS NOT NULL THEN "
-                f"UPDATE app_mobile.projects SET deleted_at = now(), updated_at = now() "
-                f"WHERE project_key = '{safe_key}' AND deleted_at IS NULL; "
-                "END IF; END $$;"
-            )
+    safe_key = project_key.replace("'", "''") if project_key.startswith('project_') else ''
+    if ids or safe_key:
+        id_clause = ''
+        if ids:
+            targets = ', '.join("'" + identifier.replace("'", "''") + "'" for identifier in ids)
+            id_clause = f"drive_file_id IN ({targets})"
+        assoc_clause = f"association_key = '{safe_key}'" if safe_key else ''
+        where_clause = ' OR '.join(part for part in (id_clause, assoc_clause) if part)
+        sql_parts = [f"DELETE FROM public.{table} WHERE {where_clause};"]
+        if table == 'pdf_plans':
+            saved_clauses = []
+            if ids:
+                targets = ', '.join("'" + identifier.replace("'", "''") + "'" for identifier in ids)
+                saved_clauses.append(f"pdf_drive_file_id IN ({targets})")
+            if safe_key:
+                saved_clauses.append(f"association_key = '{safe_key}'")
+            if saved_clauses:
+                sql_parts.append(f"DELETE FROM public.saved_projects WHERE {' OR '.join(saved_clauses)};")
+            if safe_key:
+                sql_parts.append(
+                    "DO $$ BEGIN "
+                    "IF to_regclass('app_mobile.projects') IS NOT NULL THEN "
+                    f"DELETE FROM app_mobile.projects WHERE project_key = '{safe_key}'; "
+                    "END IF; "
+                    "IF to_regclass('app_mobile.operations') IS NOT NULL THEN "
+                    f"DELETE FROM app_mobile.operations WHERE entity = '{safe_key}'; "
+                    "END IF; "
+                    "END $$;"
+                )
         run_supabase_sql_sync(
-            f"Registros de {project_key} retirados de {table}",
-            f"DELETE FROM public.{table} WHERE drive_file_id IN ({targets});{extra_sql}",
+            f"Registros de {project_key} eliminados permanentemente de {table}",
+            ' '.join(sql_parts),
         )
     if errors:
         raise RuntimeError(f"Google Drive ({project_key}, {folder}): {'; '.join(errors)}")

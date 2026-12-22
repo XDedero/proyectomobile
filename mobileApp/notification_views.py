@@ -16,7 +16,7 @@ from .authorization import is_administrator
 from .cloud_projects import CloudUnavailable
 from .company_brand import brand_context
 from .device_push import format_summary_body, public_key, push_worker_wakeup, validate_subscription
-from .maintenance_alerts import account_name, touch_inboxes
+from .maintenance_alerts import account_name, prune_expired_notifications, touch_inboxes
 from .models import DevicePushDelivery, DevicePushSubscription, MaintenanceNotification
 from .notification_recipients import recipient_catalog
 from .pwa import asset_version
@@ -141,6 +141,7 @@ def push_subscription(request):
                 summary_available_at = None
                 should_wake = False
                 if existing is None:
+                    prune_expired_notifications(recipient=request.user)
                     had_other_subscription = DevicePushSubscription.objects.filter(
                         recipient=request.user,
                     ).exclude(session_key=session_key).exists()

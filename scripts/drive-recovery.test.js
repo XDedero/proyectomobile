@@ -226,20 +226,19 @@ test('forced recovery updates an Excel recreated since the initial lookup', asyn
     assert.equal(result.action, 'updated');
 });
 
-test('deleteFileFromFolder moves files to Drive trash via PATCH instead of permanent DELETE', async () => {
+test('deleteFileFromFolder permanently deletes files via HTTP DELETE instead of Drive trash', async () => {
     const calls = [];
     const service = {
         ...GoogleDriveService,
         _fetchWithAuth: async (url, options) => {
             calls.push({ url, options });
-            return { ok: true, status: 200, json: async () => ({ id: 'drv-1', trashed: true }) };
+            return { ok: true, status: 204 };
         },
     };
     const result = await service.deleteFileFromFolder({ folderId: 'pdf', driveFileId: 'drv-1' });
     assert.equal(result.deleted, true);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].options.method, 'PATCH');
-    assert.deepEqual(JSON.parse(calls[0].options.body), { trashed: true });
+    assert.equal(calls[0].options.method, 'DELETE');
 });
 
 test('deleteFileFromFolder never deletes by filename or mismatched projectKey', async () => {

@@ -98,6 +98,8 @@ class PlanIntegrityTests(TestCase):
         self.assertFalse(PdfPlan.objects.filter(pk=synced_copy.pk).exists())
 
     def test_clear_plan_files_and_delete_pdf_plan_keep_shared_source(self):
+        admin = get_user_model().objects.create_superuser('integridad_admin_shared', password='test')
+        UserProfile.objects.create(user=admin, rut='66666666-6', role=UserProfile.Role.ADMINISTRATOR, is_primary_administrator=True)
         plan_data = self.create_plan(saved=False)
         first = PdfPlan.objects.get(pk=plan_data['id'])
         shared_name = first.source.name
@@ -119,6 +121,12 @@ class PlanIntegrityTests(TestCase):
         self.assertTrue(PdfPlan.objects.filter(pk=second.pk).exists())
         self.assertTrue(storage.exists(shared_name))
 
+        with self.captureOnCommitCallbacks(execute=True):
+            denied = self.post(reverse('delete_pdf_plan', args=[second.pk]))
+        self.assertEqual(denied.status_code, 403)
+        self.assertTrue(PdfPlan.objects.filter(pk=second.pk).exists())
+
+        self.client.force_login(admin)
         with self.captureOnCommitCallbacks(execute=True):
             del_resp = self.post(reverse('delete_pdf_plan', args=[second.pk]))
         self.assertEqual(del_resp.status_code, 200)
@@ -222,15 +230,15 @@ class PlanIntegrityTests(TestCase):
         self.assertNotIn('pdf_b', sql_calls[1][1])
         self.assertNotIn('excel_b', sql_calls[1][1])
         self.assertIn("to_regclass('app_mobile.projects')", sql_calls[1][1])
-        self.assertIn('SET deleted_at = now()', sql_calls[1][1])
+        self.assertIn('DELETE FROM app_mobile.projects', sql_calls[1][1])
+        self.assertNotIn('SET deleted_at = now()', sql_calls[1][1])
 
         self.assertFalse(PdfPlan.objects.filter(pk=plan_a.pk).exists())
         self.assertTrue(PdfPlan.objects.filter(pk=plan_b.pk).exists())
         self.assertTrue(PdfMarker.objects.filter(pk=marker_b.pk).exists())
         self.assertTrue(SavedProject.objects.filter(pdf_plan=plan_b).exists())
         self.assertTrue(storage_b.exists(source_b))
-        self.assertEqual(DeletedPlanRecord.objects.filter(cloud_key=plan_a.cloud_key, cloud_origin='pdf_a').count(), 1)
-        self.assertEqual(DeletedPlanRecord.objects.filter(cloud_key=plan_b.cloud_key).count(), 0)
+        self.assertEqual(DeletedPlanRecord.objects.count(), 0)
 
     def test_delete_cloud_project_rejects_mismatched_identity_and_active_upload(self):
         admin = get_user_model().objects.create_superuser('integridad_admin_chk', password='test')
@@ -275,13 +283,15 @@ class PlanIntegrityTests(TestCase):
         mock_drive.assert_not_called()
         self.assertTrue(PdfPlan.objects.filter(pk=plan_a.pk).exists())
 
-    def test_delete_pdf_plan_with_cloud_snapshot_triggers_cloud_delete_and_tombstone(self):
+    def test_delete_pdf_plan_with_cloud_snapshot_triggers_permanent_cloud_delete_without_tombstone(self):
+        admin = get_user_model().objects.create_superuser('integridad_admin_snap', password='test')
+        UserProfile.objects.create(user=admin, rut='55555555-5', role=UserProfile.Role.ADMINISTRATOR, is_primary_administrator=True)
         data = self.create_plan(saved=True)
         plan = PdfPlan.objects.get(pk=data['id'])
         plan.cloud_origin = 'pdf_snap_1'
         plan.cloud_snapshot = 'a' * 64
         plan.save(update_fields=['cloud_origin', 'cloud_snapshot'])
-        key = plan.cloud_key
+        self.client.force_login(admin)
 
         with (
             patch.object(monitor, 'is_monitor_enabled', return_value=True),
@@ -293,11 +303,9 @@ class PlanIntegrityTests(TestCase):
 
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(mock_del_copy.call_count, 2)
-        rec = DeletedPlanRecord.objects.filter(cloud_key=key, cloud_origin='pdf_snap_1').first()
-        self.assertIsNotNone(rec)
-        self.assertEqual(rec.scope, DeletedPlanRecord.Scope.GLOBAL)
+        self.assertEqual(DeletedPlanRecord.objects.count(), 0)
 
-    def test_saved_projects_returns_tombstones_and_catalog_revision(self):
+    def test_saved_projects_returns_no_tombstones_and_updates_catalog_revision(self):
         rev_initial = self.client.get(reverse('saved_projects')).json()['catalog_revision']
         err_data = self.create_plan(saved=True)
         err_plan = PdfPlan.objects.get(pk=err_data['id'])
@@ -306,21 +314,21 @@ class PlanIntegrityTests(TestCase):
         rev_after_add = self.client.get(reverse('saved_projects')).json()['catalog_revision']
         self.assertNotEqual(rev_initial, rev_after_add)
 
-        cloud_projects.record_plan_deletion(
+        self.assertIsNone(cloud_projects.record_plan_deletion(
             cloud_key='project_deleted_one',
             cloud_origin='drv_deleted_one',
             plan_name='Plano borrado',
             deleted_by=self.owner,
             scope='global',
-        )
+        ))
         resp = self.client.get(reverse('saved_projects'), {
             'status': '1',
             'pdf': 999999,
             'pdf_key': 'project_deleted_one',
             'pdf_origin': 'drv_deleted_one',
         }).json()
-        self.assertNotEqual(rev_after_add, resp['catalog_revision'])
         self.assertFalse(resp['availability']['pdf']['exists'])
-        self.assertTrue(resp['availability']['pdf']['tombstoned'])
-        self.assertTrue(any(row['cloud_key'] == 'project_deleted_one' for row in resp['deleted']))
+        self.assertNotIn('tombstoned', resp['availability']['pdf'])
+        self.assertEqual(resp['deleted'], [])
+        self.assertEqual(DeletedPlanRecord.objects.count(), 0)
         self.assertTrue(PdfPlan.objects.filter(pk=err_plan.pk).exists())

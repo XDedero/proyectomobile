@@ -48,7 +48,6 @@ SUMMARY_GROUPS = {
     MaintenanceNotification.Kind.LOW_STOCK: ('repuesto', 'repuestos'),
     MaintenanceNotification.Kind.GENERAL: ('anuncio', 'anuncios'),
     MaintenanceNotification.Kind.REPLY: ('mensaje', 'mensajes'),
-    MaintenanceNotification.Kind.UPDATE: ('actualización', 'actualizaciones'),
 }
 
 
@@ -126,7 +125,9 @@ def reset_push(notifications):
 
 @transaction.atomic
 def _queue_pending_notifications():
-    notices = MaintenanceNotification.objects.filter(push_state=MaintenanceNotification.PushState.PENDING)
+    notices = MaintenanceNotification.objects.filter(push_state=MaintenanceNotification.PushState.PENDING).exclude(
+        kind=MaintenanceNotification.Kind.UPDATE,
+    )
     subscriptions = DevicePushSubscription.objects.filter(recipient_id=OuterRef('recipient_id'))
     notices = notices.filter(Exists(subscriptions), MaintenanceNotification.inbox_visibility())
     batch = notices.order_by('-day', '-pk').select_for_update(skip_locked=connection.features.has_select_for_update_skip_locked)
@@ -183,8 +184,6 @@ def _send(delivery, ttl, schema):
         'body': body[:240],
         'tag': topic,
     }
-    if item.kind == MaintenanceNotification.Kind.UPDATE:
-        payload['type'] = 'app-update'
     _send_payload(subscription, payload, topic, ttl)
 
 
@@ -297,6 +296,8 @@ def _deliver_single(delivery, pending, ttl, schema):
 
 
 def deliver_push_notifications(*, schema=None):
+    from .maintenance_alerts import prune_expired_notifications
+    prune_expired_notifications()
     DevicePushDelivery.objects.filter(expires_at__lte=timezone.now()).delete()
     more_summaries = _deliver_activation_summaries(schema=schema)
     more_to_queue = _queue_pending_notifications()

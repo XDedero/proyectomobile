@@ -340,7 +340,10 @@ class MaintenanceTests(TestCase):
                 self.assertFalse(task.photos.exists())
                 cleanup_repair_evidence()
                 self.assertTrue(drive.delete.called)
-                self.assertEqual(task.notices.get().pk, pinned.pk)
+                if fixed:
+                    self.assertFalse(task.notices.exists())
+                else:
+                    self.assertEqual(task.notices.get().pk, pinned.pk)
                 button = admin.get(marker['details_url']).json()
                 self.assertEqual(bool(button['maintenance_defects']), not fixed)
                 self.assertEqual(button['latest_maintenance']['title'], 'Revisión general' if maintained else 'Anterior')

@@ -24,6 +24,7 @@ class SectorTests(TestCase):
     def setUpTestData(cls):
         cls.reader = get_user_model().objects.create_user('sector-creator')
         cls.admin = get_user_model().objects.create_superuser('sector-admin', password='test')
+        UserProfile.objects.create(user=cls.admin, rut='33333333-3', role='administrator', is_primary_administrator=True)
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix='sectors-')
@@ -61,6 +62,8 @@ class SectorTests(TestCase):
         self.assertEqual(self.post(url, {'action': 'delete', 'id': first['id'], 'previous': first}).status_code, 409)
         self.assertEqual(self.post(url, {'action': 'delete', 'id': first['id'], 'previous': changed}).status_code, 200)
         self.assertEqual(PdfPlan.objects.get(pk=plan['id']).sectors, [second])
+        self.assertEqual(self.post(plan['delete_url']).status_code, 403)
+        self.client.force_login(self.admin)
         self.assertEqual(self.post(plan['delete_url']).status_code, 200)
         self.assertEqual(self.client.get(url).status_code, 404)
 

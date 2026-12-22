@@ -473,6 +473,18 @@
     function canDelete(kind = active?.kind, plan = null) { return Boolean(rights(kind, plan).can_delete_pdf_plan); }
     function canDeleteMarker() { return Boolean(rights().can_delete_pdf_marker); }
     function isBusy() { return saving || deleting || Boolean(active?.isBusy?.()); }
+    function syncUserDeletePermission(value) {
+        if (typeof value !== 'boolean' || !appState.user?.permissions) return;
+        const changed = appState.user.permissions.can_delete_pdf_plan !== value;
+        appState.user.permissions.can_delete_plan = value;
+        appState.user.permissions.can_delete_pdf_plan = value;
+        if (changed && active?.plan?.permissions) {
+            active.plan.permissions.can_delete_plan = value;
+            active.plan.permissions.can_delete_pdf_plan = value;
+            window.pdfWorkflow?.permissionsChanged?.();
+            update();
+        }
+    }
     function update() {
         window.planSectors?.render(active);
         window.planDisplay?.render(active, selectedActions);
@@ -490,6 +502,7 @@
         for (const action of ['saved-motors', 'assign-listing']) fullMenu.querySelector(`[data-project-action="${action}"]`).hidden = !rights().can_change_plan;
         byId('btnPdfAssignListing').hidden = !rights('pdf').can_change_plan;
         byId('btnPdfExportProject').hidden = rights('pdf').can_export === false;
+        byId('btnDeletePdfPlan').hidden = !active || !canDelete();
         byId('fullscreenDeletePlan').hidden = !active || !canDelete();
         byId('fullscreenMoveMarkerQuick').hidden = !active || !canMove();
         byId('fullscreenPermissions').hidden = !rights().can_manage_plan_permissions;
@@ -670,7 +683,13 @@
                     return;
                 }
                 if (active === current && active.plan === plan && !isBusy()) {
-                    window.pdfWorkflow.removeDeleted(plan.id);
+                    await removeMatchingDownloads(copy => matchesDevice({
+                        kind: 'pdf',
+                        plan_id: plan.original_plan_id || plan.id,
+                        cloud_key: plan.cloud_key,
+                        cloud_origin: plan.cloud_origin,
+                    }, copy));
+                    window.pdfWorkflow.removeDeleted(plan.id, { cloud_key: plan.cloud_key, cloud_origin: plan.cloud_origin });
                     window.planExcel?.reset();
                     status('Este plano fue eliminado de la aplicación.', false);
                 }
@@ -850,8 +869,8 @@
         const { kind, plan } = target;
         const isCloud = Boolean(plan.cloud_origin);
         const scopeLabel = isCloud
-            ? 'Se enviará a la Papelera de la nube y se eliminará de todos los dispositivos de la PWA (incluyendo copias guardadas localmente).'
-            : 'Se eliminará este plano y sus botones de la aplicación y de las copias guardadas.';
+            ? 'Se eliminará permanentemente de la aplicación, de la base de datos y de Google Drive (sin quedar en la papelera) en todos los dispositivos.'
+            : 'Se eliminará permanentemente este plano y sus botones de la aplicación y de la base de datos.';
         const duplicateWarning = hasDuplicateTitle(plan.name, plan.cloud_key, plan.cloud_origin);
         const confirmed = window.confirmPlanDeletion
             ? await window.confirmPlanDeletion({
@@ -1170,6 +1189,7 @@
         try {
             const data = await request(`/api/projects/?${parameters}`);
             if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
+            syncUserDeletePermission(data.can_delete_plans);
             const pdfState = data.availability?.pdf;
             if (pdfState?.replaced_by && pdfState.detail_url && active?.kind === 'pdf'
                 && (active.plan.original_plan_id || active.plan.id) === pdfState.id) {
@@ -1226,6 +1246,12 @@
                     if (!currentPlan.saved_at && !currentPlan.cloud_origin) continue;
                     if (['pending', 'error'].includes(currentPlan.cloud_status)) continue;
                     if (window.relOffline?.liveSending || currentPlan._fromOfflineCache) continue;
+                    await removeMatchingDownloads(copy => matchesDevice({
+                        kind: 'pdf',
+                        plan_id: currentPlan.original_plan_id || currentPlan.id,
+                        cloud_key: currentPlan.cloud_key,
+                        cloud_origin: currentPlan.cloud_origin,
+                    }, copy));
                     workflow.removeDeleted(state.id, {
                         cloud_key: currentPlan.cloud_key,
                         cloud_origin: currentPlan.cloud_origin,
@@ -1383,7 +1409,7 @@
             return;
         }
         const rows = libraryRows();
-        const signature = JSON.stringify([rows, offline, Boolean(appState.user?.permissions?.can_administer)]);
+        const signature = JSON.stringify([rows, offline, Boolean(appState.user?.permissions?.can_delete_pdf_plan)]);
         if (signature === librarySignature) return;
         librarySignature = signature;
         container.replaceChildren();
@@ -1416,7 +1442,9 @@
             if (local?.export_url && local.permissions?.can_export !== false) {
                 row.append(libraryAction('Exportar proyecto', 'bi-download', 'primary', () => download(local.export_url)));
             }
-            const canDeleteEntry = Boolean(appState.user?.permissions?.can_administer) && (local ? canDelete(kind, local) : true);
+            const canDeleteEntry = local
+                ? canDelete(kind, local)
+                : Boolean(cloud?.can_delete ?? appState.user?.permissions?.can_delete_pdf_plan);
             if (canDeleteEntry && (cloud?.delete_url || local?.delete_url)) {
                 const remove = libraryAction('Eliminar proyecto completo', 'bi-trash', 'danger', () => removeLibraryEntry(entry));
                 remove.dataset.deletePlan = local?.plan_id || cloud.id;
@@ -1510,7 +1538,7 @@
                 markerCount: local?.marker_count ?? null,
                 cloudKey: targetKey,
                 duplicateWarning: hasDuplicateTitle(name, targetKey, targetOrigin),
-                scopeLabel: 'Se enviará a la Papelera de la nube y se eliminará de todos los equipos de la PWA.',
+                scopeLabel: 'Se eliminará permanentemente de la aplicación, de la base de datos y de Google Drive (sin quedar en la papelera) en todos los dispositivos.',
                 actionLabel: 'Sí, eliminar este plano',
             })
             : await window.confirmAppAction('Eliminar plano',
@@ -1580,8 +1608,9 @@
         control.disabled = true;
         if (!quiet) feedback.textContent = cloudRows.length ? 'Actualizando lista de la nube…' : 'Consultando la nube…';
         try {
-            const { plans } = await request(force ? '/api/projects/cloud/?refresh=1' : '/api/projects/cloud/');
+            const { plans, can_delete_plans } = await request(force ? '/api/projects/cloud/?refresh=1' : '/api/projects/cloud/');
             if (appState.user?.id !== user || version !== cloudRequestVersion) return;
+            syncUserDeletePermission(can_delete_plans);
             cloudRows = plans;
             cloudLoaded = true;
             writeCachedCloudRows(user, plans);

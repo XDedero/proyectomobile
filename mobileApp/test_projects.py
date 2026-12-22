@@ -28,6 +28,8 @@ class ProjectTests(TestCase):
         cls.user = get_user_model().objects.create_user('proyectos', password='clave-proyectos')
         cls.user.user_permissions.add(Permission.objects.get(content_type__app_label='mobileApp', codename='add_savedproject'))
         cls.admin = get_user_model().objects.create_superuser('admin_proyectos', password='clave')
+        from .models import UserProfile
+        UserProfile.objects.create(user=cls.admin, rut='33333333-3', role='administrator', is_primary_administrator=True)
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix='project-tests-')
@@ -674,9 +676,10 @@ class ProjectTests(TestCase):
             sql.side_effect = [{}, cloud.CloudUnavailable('Supabase no respondió')]
             self.assertEqual(self.post(url).status_code, 503)
             self.assertTrue(PdfPlan.objects.filter(pk=local.pk).exists())
-            self.assertEqual([call.args[0] for call in drive.call_args_list], ['--delete-project', '--restore-project'])
+            drive.assert_not_called()
             sql.side_effect = None
             self.assertEqual(self.post(url).json()['local_ids'], [local.pk])
+            self.assertEqual([call.args[0] for call in drive.call_args_list], ['--delete-project'])
         self.assertFalse(PdfPlan.objects.filter(pk=local.pk).exists())
 
     def test_button_imports_one_selected_sheet_and_preserves_independent_categories(self):

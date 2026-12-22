@@ -563,8 +563,11 @@ class PlanCollaborationTests(TestCase):
         legacy_resp = self.other_http.get(reverse('saved_projects'), {'status': '1', 'pdf': old_pk}).json()
         self.assertFalse(legacy_resp['availability']['pdf']['exists'])
 
-        # Genuine deletion returns 404 on changes and exists=False on saved_projects.
-        self.assertEqual(self.post(reverse('delete_pdf_plan', args=[new_plan.pk])).status_code, 200)
+        # Genuine deletion by primary admin returns 404 on changes and exists=False on saved_projects.
+        self.assertEqual(self.post(reverse('delete_pdf_plan', args=[new_plan.pk])).status_code, 403)
+        admin = Client()
+        admin.force_login(self.admin)
+        self.assertEqual(self.post(reverse('delete_pdf_plan', args=[new_plan.pk]), client=admin).status_code, 200)
         self.assertEqual(self.other_http.get(old_changes_url, {
             'cloud_key': old_key, 'cloud_origin': 'live-cloud-pdf',
         }).status_code, 404)

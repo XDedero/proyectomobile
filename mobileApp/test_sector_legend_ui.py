@@ -150,7 +150,7 @@ function createEl(tag, ns = '') {{
       walk(el);
       return out;
     }},
-    querySelector(selector) {{ return el.querySelectorAll(selector)[0] || null; }},
+    querySelector(selector) {{ return el.querySelectorAll(selector)[0] || (selector === '.sector-editor-dock-header' ? ensureById('sectorEditorDockHeader') : null); }},
     addEventListener(type, fn) {{
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
@@ -202,7 +202,8 @@ for (const id of [
   'sectorBrushTools', 'sectorFigureTools', 'sectorEditShapeField', 'sectorDrawingHint',
   'btnPlanFullscreenMenu', 'btnStartSectorDrawing', 'btnCreatePlanSector', 'btnSectorBack',
   'planSectorRows', 'planSectorMembers', 'sectorName', 'sectorShape', 'sectorColor',
-  'sectorPalette', 'planSectorsModalTitle', 'planSectorSettingsTitle'
+  'sectorPalette', 'planSectorsModalTitle', 'planSectorSettingsTitle',
+  'sectorEditorDockBody', 'btnSectorDockToggle'
 ]) {{
   ensureById(id);
 }}
@@ -225,6 +226,9 @@ const sandbox = {{
   appState: {{ user: {{ id: 1, username: 'tester' }} }},
   bootstrap: {{ Modal: class {{ show() {{}} hide() {{}} }} }},
   csrfToken: () => 'tok',
+  innerWidth: 1280,
+  innerHeight: 900,
+  addEventListener() {{}},
   requestAnimationFrame: () => 0,
   cancelAnimationFrame: () => {{}},
   setTimeout, clearTimeout,

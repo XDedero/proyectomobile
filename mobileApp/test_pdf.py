@@ -317,11 +317,17 @@ class PdfModuleTests(TestCase):
         self.assertEqual(renamed.status_code, 200)
         self.assertEqual(self.client.get(plan['detail_url']).json()['name'], 'Sala A')
         with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.client.post(plan['delete_url']).status_code, 403)
+        admin = get_user_model().objects.create_superuser('pdf_primary_admin', password='clave-pdf')
+        from .models import UserProfile
+        UserProfile.objects.create(user=admin, rut='55555555-5', role='administrator', is_primary_administrator=True)
+        self.client.force_login(admin)
+        with self.captureOnCommitCallbacks(execute=True):
             self.assertEqual(self.client.post(plan['delete_url']).status_code, 200)
         self.assertFalse(PdfPlan.objects.filter(pk=plan['id']).exists())
         self.assertFalse(PdfMarker.objects.filter(pk=marker['id']).exists())
         self.assertFalse(source_path.exists())
-        self.assertTrue(WorkbookDocument.objects.filter(pk=document_id).exists())
+        self.assertFalse(WorkbookDocument.objects.filter(pk=document_id).exists())
 
     def test_anonymous_users_cannot_access_pdf_marker_or_workbook_endpoints(self):
         plan = self.import_plan()
@@ -391,6 +397,10 @@ class PdfModuleTests(TestCase):
             backup(state.pk)
 
         from django.core.files.storage import FileSystemStorage
+        from .models import UserProfile
+        admin = get_user_model().objects.create_superuser('pdf_primary_storage', password='clave-pdf')
+        UserProfile.objects.create(user=admin, rut='66666666-6', role='administrator', is_primary_administrator=True)
+        self.client.force_login(admin)
 
         with patch.object(FileSystemStorage, 'delete', side_effect=OSError('storage delete failure')):
             with self.captureOnCommitCallbacks(execute=True):

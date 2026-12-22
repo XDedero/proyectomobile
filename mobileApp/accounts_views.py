@@ -33,11 +33,15 @@ def record_id(data):
 
 
 def account_input(data):
+    can_delete_plans = data.get('can_delete_plans', False)
+    if type(can_delete_plans) is not bool:
+        raise ValidationError('El permiso para eliminar planos no es válido.')
     values = {
         'first_name': validate_name(data.get('first_name'), 'nombre'),
         'last_name': validate_name(data.get('last_name'), 'apellido'),
         'rut': normalize_rut(data.get('rut')),
         'role': data.get('role'),
+        'can_delete_plans': can_delete_plans,
     }
     if values['role'] not in UserProfile.Role.values:
         raise ValidationError('Seleccione un rol válido para la cuenta.')
@@ -66,14 +70,23 @@ def save_account(values, *, company_owner=None):
         from .company_access import company_user_data
         return company_user_data(account)
     if shared_accounts.enabled():
-        return user_data(shared_accounts.create_account(**values))
+        account_values = dict(values)
+        can_delete_plans = account_values.pop('can_delete_plans', False)
+        user = shared_accounts.create_account(**account_values)
+        if can_delete_plans:
+            profile = user.app_profile
+            profile.can_delete_plans = True
+            profile.save(update_fields=['can_delete_plans'])
+        return user_data(user)
 
     administrator = values['role'] == UserProfile.Role.ADMINISTRATOR
     user = get_user_model().objects.create(
         username=f'cuenta_{uuid4().hex}', first_name=values['first_name'], last_name=values['last_name'],
         password=values['password_hash'], is_staff=administrator,
     )
-    UserProfile.objects.create(user=user, rut=rut, role=values['role'])
+    UserProfile.objects.create(
+        user=user, rut=rut, role=values['role'], can_delete_plans=values.get('can_delete_plans', False),
+    )
     if administrator:
         user.user_permissions.add(Permission.objects.get(
             content_type__app_label='mobileApp', codename='administer_application',
@@ -135,12 +148,16 @@ def manage_company_member(request, owner, action, data):
             role = data.get('role', member.role)
             if role not in UserProfile.Role.values:
                 raise ValidationError('Seleccione un rol válido para la cuenta.')
+            if 'can_delete_plans' in data:
+                if type(data['can_delete_plans']) is not bool:
+                    raise ValidationError('El permiso para eliminar planos no es válido.')
+                member.can_delete_plans = data['can_delete_plans']
             requires_login = role != member.role or rut != member.rut or 'password' in data
             member.rut, member.role = rut, role
             if 'password' in data:
                 validate_account_password(data['password'], rut=rut, first_name=member.first_name, last_name=member.last_name)
                 member.password_hash = make_password(data['password'])
-            member.save(update_fields=['first_name', 'last_name', 'rut', 'role', 'password_hash'])
+            member.save(update_fields=['first_name', 'last_name', 'rut', 'role', 'password_hash', 'can_delete_plans'])
             if requires_login:
                 def member_session(session):
                     entry = session.get(SESSION_KEY, {})
@@ -157,6 +174,7 @@ def manage_company_member(request, owner, action, data):
         return JsonResponse({'deleted': True})
     if mirror.exists():
         workspace_user(member)
+        UserProfile.objects.filter(user__in=mirror).update(can_delete_plans=member.can_delete_plans)
     return JsonResponse({
         'user': company_user_data(member, can_manage_members=True),
         'requires_login': requires_login,
@@ -208,6 +226,14 @@ def manage_user(request):
                 raise ValidationError('Seleccione un rol válido.')
             if profile.is_primary_administrator and role != 'administrator':
                 raise ValidationError('El administrador principal debe conservar su rol de administrador.')
+            if 'can_delete_plans' in data:
+                if not is_primary_administrator(request.user):
+                    return error_response('Solo el administrador principal puede otorgar o quitar el permiso para eliminar planos.', 403)
+                if type(data['can_delete_plans']) is not bool:
+                    raise ValidationError('El permiso para eliminar planos no es válido.')
+                if profile.is_primary_administrator and not data['can_delete_plans']:
+                    raise ValidationError('El administrador principal siempre conserva el permiso para eliminar planos.')
+                profile.can_delete_plans = data['can_delete_plans']
             if rut_in_use(rut, exclude_user=user.pk):
                 raise ValidationError('Ya existe un usuario con ese RUT.')
             if previous_role == 'administrator' and role != 'administrator':

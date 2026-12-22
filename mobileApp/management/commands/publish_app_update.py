@@ -21,10 +21,6 @@ class Command(BaseCommand):
                 schema = schema_name(company_id)
                 if not workspace_is_ready(schema):
                     continue
-                accounts = [
-                    *CompanyAdminSetup.objects.filter(company_id=company_id),
-                    *CompanyAccount.objects.filter(company_id=company_id),
-                ]
                 with using_schema(schema):
-                    count += publish_release(company_accounts=accounts)
-        self.stdout.write(f'Notificaciones de actualización creadas: {count}.')
+                    count += publish_release()
+        self.stdout.write(f'Notificaciones de actualización deshabilitadas ({count} creadas).')

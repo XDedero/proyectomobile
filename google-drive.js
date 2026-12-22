@@ -560,9 +560,7 @@ const GoogleDriveService = {
 
         const results = await Promise.allSettled(targets.map(async id => {
             const res = await this._fetchWithAuth(`${this.BASE_URL}/files/${id}`, {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ trashed: true }),
+                method: 'DELETE',
             });
             if (!res.ok && res.status !== 404) {
                 const err = await res.json().catch(() => ({}));

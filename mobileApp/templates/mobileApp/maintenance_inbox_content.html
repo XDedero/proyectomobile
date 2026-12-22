@@ -65,9 +65,6 @@
       {% if item.kind == 'general' %}
         {% if item.sender_name %}<p class="small mb-2">De <strong>{{ item.sender_name }}</strong></p>{% endif %}
         <p class="mb-0" style="white-space: pre-wrap">{{ item.message }}</p>
-      {% elif item.kind == 'update' %}
-        <p>{{ item.message }}</p>
-        <a class="btn btn-primary btn-sm" href="{% url 'index' %}?actualizar=1">Actualizar</a>
       {% elif item.kind == 'low_stock' %}
         <div class="d-flex flex-wrap gap-2 mb-2">
           <span class="badge text-bg-warning text-dark">Stock bajo</span>
@@ -82,6 +79,12 @@
         <p class="small mb-2">De <strong>{{ item.sender_name }}</strong> · Plano <strong>{{ item.plan_name }}</strong></p>
         <p class="fw-semibold mb-1">{{ item.message }}</p>
         <p class="mb-0" style="white-space: pre-wrap">{{ item.description }}</p>
+        {% if item.can_confirm_defect %}
+          <form method="post" action="{% url 'confirm_defect_notification' item.pk %}" class="mt-2">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-primary btn-sm">Confirmar desperfecto</button>
+          </form>
+        {% endif %}
       {% elif item.button_deleted or item.kind == 'confirmed' %}
         <p class="small mb-2"><strong>{{ item.button_name }}</strong> · Plano {{ item.plan_name }}</p>
         {% if item.button_deleted %}

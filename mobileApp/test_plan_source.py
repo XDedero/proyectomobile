@@ -18,6 +18,8 @@ class PlanSourceTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         cls.owner = get_user_model().objects.create_superuser('source-owner', password='test')
+        from .models import UserProfile
+        UserProfile.objects.create(user=cls.owner, rut='33333333-3', role='administrator', is_primary_administrator=True)
         cls.reader = get_user_model().objects.create_user('source-reader')
 
     def setUp(self):

@@ -46,32 +46,183 @@ class DeviceNotificationTests(TestCase):
     def announce(self, **recipients):
         return self.client.post(self.compose, {'title': 'Corte eléctrico', 'message': 'Aviso de prueba', **recipients})
 
-    def test_deploy_announces_code_and_schema_changes_to_all_active_users_once(self):
+    def test_app_update_notifications_are_disabled_and_purged(self):
         self.assertEqual(self.enable(self.worker_client).status_code, 204)
-        notices = MaintenanceNotification.objects.filter(kind=MaintenanceNotification.Kind.UPDATE)
-        with patch('mobileApp.app_updates.code_fingerprint', return_value='first version') as code:
-            call_command('publish_app_update', stdout=StringIO())
-            call_command('publish_app_update', stdout=StringIO())
-            self.assertSetEqual(set(notices.values_list('recipient_id', flat=True)), {
-                self.admin.pk, self.worker.pk, self.viewer.pk,
-            })
-            self.assertEqual(notices.count(), 3)
-            self.assertContains(self.worker_client.get(self.inbox), 'Nueva actualización disponible')
-            self.assertContains(self.worker_client.get(self.inbox), 'href="/?actualizar=1"')
-            with patch('mobileApp.device_push.webpush') as push:
-                deliver_push_notifications()
-                deliver_push_notifications()
-                push.assert_called_once()
-                self.assertEqual(json.loads(push.call_args.kwargs['data'])['type'], 'app-update')
+        MaintenanceNotification.objects.create(
+            recipient=self.worker, kind=MaintenanceNotification.Kind.UPDATE, day=timezone.localdate(),
+            sender_name='planimetry cl', message='Versión anterior',
+        )
+        call_command('publish_app_update', stdout=StringIO())
+        self.assertFalse(MaintenanceNotification.objects.filter(kind=MaintenanceNotification.Kind.UPDATE).exists())
+        self.assertNotContains(self.worker_client.get(self.inbox), 'Nueva actualización disponible')
+        self.assertNotContains(self.worker_client.get(self.inbox), 'href="/?actualizar=1"')
+        # Even if a legacy UPDATE row is inserted directly, inbox and push never surface or send it.
+        MaintenanceNotification.objects.create(
+            recipient=self.worker, kind=MaintenanceNotification.Kind.UPDATE, day=timezone.localdate(),
+            sender_name='planimetry cl', message='Versión residual',
+        )
+        with patch('mobileApp.device_push.webpush') as push:
+            deliver_push_notifications()
+            push.assert_not_called()
+        self.assertFalse(MaintenanceNotification.objects.filter(kind=MaintenanceNotification.Kind.UPDATE).exists())
+        self.assertEqual(AppUpdateRelease.objects.count(), 0)
 
-            code.return_value = 'next version'
-            call_command('publish_app_update', stdout=StringIO())
-            self.assertEqual(notices.count(), 6)
-            MigrationRecorder(connection).record_applied('mobileApp', 'test_schema_release')
-            call_command('publish_app_update', stdout=StringIO())
-            call_command('publish_app_update', stdout=StringIO())
-            self.assertEqual(notices.count(), 9)
-            self.assertEqual(AppUpdateRelease.objects.count(), 3)
+    def test_notification_ttl_24h_and_exemptions_until_confirmed(self):
+        from .models import DefectRepair, MaintenanceSubmission, UserProfile
+        UserProfile.objects.create(user=self.admin, rut='12345678-5', role='administrator', is_primary_administrator=True)
+        supervisor = get_user_model().objects.create_superuser('ttl_sup', password='test')
+        UserProfile.objects.create(user=supervisor, rut='11111111-1', role='administrator')
+        other_admin = get_user_model().objects.create_superuser('ttl_other_admin', password='test')
+        UserProfile.objects.create(user=other_admin, rut='22222222-2', role='administrator')
+        sup_client = Client()
+        sup_client.force_login(supervisor)
+        other_admin_client = Client()
+        other_admin_client.force_login(other_admin)
+
+        now = timezone.now()
+        old_time = now - timedelta(hours=25)
+        fresh_time = now - timedelta(hours=23)
+        today = timezone.localdate()
+
+        expirable_old = [
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.GENERAL, recipient=self.worker, day=today,
+                title='General vencida', message='Expirada', created_at=old_time,
+            ),
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.REPLY, recipient=self.worker, day=today,
+                message='Respuesta vencida', created_at=old_time,
+            ),
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.CONFIRMED, recipient=self.worker, day=today,
+                maintenance_key=uuid4(), message='Confirmada vencida', created_at=old_time,
+            ),
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.LOW_STOCK, recipient=self.worker, day=today,
+                title='Stock vencido', message='Viejo', created_at=old_time,
+            ),
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.REMINDER, recipient=self.worker, responsible=self.worker,
+                maintenance_key=uuid4(), day=today, plan_name='P', button_name='B', created_at=old_time,
+            ),
+            MaintenanceNotification.objects.create(
+                kind=MaintenanceNotification.Kind.DEFECT, recipient=self.worker, day=today,
+                title='Borrado', message='Viejo', button_deleted=True, created_at=old_time,
+            ),
+        ]
+        fresh_general = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.GENERAL, recipient=self.worker, day=today,
+            title='General vigente', message='Activa', created_at=fresh_time,
+        )
+        fresh_stock = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.LOW_STOCK, recipient=self.worker, day=today,
+            title='Stock vigente', message='Activo', created_at=fresh_time,
+        )
+
+        # Exempt >24h notices.
+        plan = PdfPlan.objects.create(name='Planta TTL', size=0)
+        mkey = uuid4()
+        PdfMarker.objects.create(
+            plan=plan, label='Bomba TTL', page=1, x=0.5, y=0.5, maintenance_key=mkey,
+            last_maintenance=today - timedelta(days=10), next_maintenance=today - timedelta(days=1),
+            maintenance_responsibles=[self.worker.username],
+            maintenance_supervisors=[self.admin.username, supervisor.username],
+        )
+        overdue = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.ALERT, recipient=self.worker, responsible=self.worker,
+            maintenance_key=mkey, last_maintenance=today - timedelta(days=10), due_date=today - timedelta(days=1),
+            day=today, plan_name=plan.name, button_name='Bomba TTL', created_at=old_time,
+        )
+        retry = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.RETRY, recipient=self.admin, responsible=self.admin,
+            maintenance_key=uuid4(), day=today, plan_name=plan.name, button_name='Retry TTL', created_at=old_time,
+        )
+        submission = MaintenanceSubmission.objects.create(
+            maintenance_key=mkey, submitted_by=self.worker, status=MaintenanceSubmission.Status.PENDING,
+            last_maintenance=today - timedelta(days=10), due_date=today - timedelta(days=1),
+            plan_name=plan.name, button_name='Bomba TTL', responsible_name='Worker', title='Mantención lista',
+        )
+        review = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.REVIEW, recipient=self.admin, review_report=submission,
+            maintenance_key=mkey, day=today, plan_name=plan.name, button_name='Bomba TTL', created_at=old_time,
+        )
+        defect_key = uuid4()
+        PdfMarker.objects.create(
+            plan=plan, label='Motor TTL', page=1, x=0.2, y=0.2, maintenance_key=defect_key,
+            maintenance_responsibles=[self.worker.username],
+            maintenance_supervisors=[self.admin.username, supervisor.username],
+        )
+        defect_primary = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.DEFECT, recipient=self.admin, day=today,
+            maintenance_key=defect_key, title='Eje', sender_name='Worker', plan_name=plan.name,
+            button_name='Motor TTL', message='Urgencia 9/10 · Eje · Motor TTL', description='Vibración',
+            created_at=old_time,
+        )
+        defect_sup = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.DEFECT, recipient=supervisor, day=today,
+            maintenance_key=defect_key, title='Eje', sender_name='Worker', plan_name=plan.name,
+            button_name='Motor TTL', message='Urgencia 9/10 · Eje · Motor TTL', description='Vibración',
+            created_at=old_time,
+        )
+        repair_task = DefectRepair.objects.create(
+            id=uuid4(), maintenance_key=defect_key, plan_key=plan.cloud_key, plan_name=plan.name,
+            button_name='Motor TTL', piece='Rodamiento', defect='Ruido',
+            assigned_by=self.admin, assignee=self.worker, assigner_name='Ana', assignee_name='Worker',
+            status=DefectRepair.Status.REVIEW, attempt=1, performed_on=today,
+            title='Cambio', description='Listo',
+        )
+        repair_notice = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.REPAIR, recipient=self.worker, repair=repair_task,
+            maintenance_key=defect_key, day=today, plan_name=plan.name, button_name='Motor TTL',
+            message='Enviado a revisión', created_at=old_time,
+        )
+        inspect_notice = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.INSPECT, recipient=self.admin, repair=repair_task,
+            maintenance_key=defect_key, day=today, plan_name=plan.name, button_name='Motor TTL',
+            message='Validar arreglo', created_at=old_time,
+        )
+
+        # Trigger pruning via inbox, notification_changes, and deliver_push_notifications.
+        self.worker_client.get(self.inbox)
+        self.client.get(self.inbox)
+        self.client.get(reverse('notification_changes'), {'revision': 'stale'})
+        deliver_push_notifications()
+
+        for old_notice in expirable_old:
+            self.assertFalse(MaintenanceNotification.objects.filter(pk=old_notice.pk).exists(), old_notice.kind)
+        self.assertTrue(MaintenanceNotification.objects.filter(pk=fresh_general.pk).exists())
+        self.assertTrue(MaintenanceNotification.objects.filter(pk=fresh_stock.pk).exists())
+        for kept in (overdue, retry, review, defect_primary, defect_sup, repair_notice, inspect_notice):
+            self.assertTrue(MaintenanceNotification.objects.filter(pk=kept.pk).exists(), kept.kind)
+
+        # Worker and unrelated admin cannot confirm defects; supervising admin clears both copies.
+        confirm_url = reverse('confirm_defect_notification', args=[defect_sup.pk])
+        self.assertEqual(self.worker_client.post(confirm_url, {'csrfmiddlewaretoken': self.worker_client.cookies['csrftoken'].value}).status_code, 403)
+        self.assertEqual(other_admin_client.post(confirm_url).status_code, 403)
+        self.assertRedirects(sup_client.post(confirm_url), self.inbox)
+        self.assertFalse(MaintenanceNotification.objects.filter(pk__in=[defect_primary.pk, defect_sup.pk]).exists())
+
+        # Accepting maintenance removes ALERT and REVIEW immediately.
+        self.assertRedirects(self.client.post(reverse('decide_maintenance', args=[submission.pk]), {'decision': 'accept'}), self.inbox)
+        self.assertFalse(MaintenanceNotification.objects.filter(pk__in=[overdue.pk, review.pk]).exists())
+
+        # Accepting repair removes REPAIR, INSPECT, and companion DEFECT, leaving a 24h confirmation notice.
+        companion_defect = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.DEFECT, recipient=self.admin, day=today,
+            maintenance_key=defect_key, title='Rodamiento', sender_name='Worker', plan_name=plan.name,
+            button_name='Motor TTL', message='Urgencia 9/10 · Rodamiento · Motor TTL', description='Ruido',
+            created_at=old_time,
+        )
+        self.assertRedirects(self.client.post(reverse('review_repair', args=[repair_task.pk]), {
+            'attempt': '1', 'repair_decision': 'accept',
+        }), self.inbox)
+        self.assertFalse(MaintenanceNotification.objects.filter(pk__in=[repair_notice.pk, inspect_notice.pk, companion_defect.pk]).exists())
+        confirmation = MaintenanceNotification.objects.get(
+            recipient=self.worker, kind=MaintenanceNotification.Kind.GENERAL, title='Arreglo confirmado',
+        )
+        MaintenanceNotification.objects.filter(pk=confirmation.pk).update(created_at=old_time)
+        self.worker_client.get(self.inbox)
+        self.assertFalse(MaintenanceNotification.objects.filter(pk=confirmation.pk).exists())
 
     def test_announcements_are_admin_only_and_selectable_or_broadcast(self):
         self.assertContains(self.client.get(reverse('management_panel')), self.compose)

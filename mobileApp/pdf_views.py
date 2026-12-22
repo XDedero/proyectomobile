@@ -686,30 +686,17 @@ def _delete_stored_source(storage, name):
 @require_POST
 @api_permissions()
 def delete_pdf_plan(request, plan_id):
-    if not capabilities(request.user)['can_delete_pdf_plan']:
-        return error_response('No tiene permiso para eliminar este plano.', status=403)
-    from .cloud_projects import catalog_revision_token, invalidate_cloud_projects_cache, record_plan_deletion
+    from .authorization import can_delete_plan
+    from .cloud_projects import catalog_revision_token, invalidate_cloud_projects_cache
     from .models import SavedProject
+    from .project_views import permanently_delete_plan_records
     plan = get_object_or_404(PdfPlan, pk=plan_id)
-    storage, name = plan.source.storage, plan.source.name
-    cloud_key, cloud_origin, plan_name = plan.cloud_key, plan.cloud_origin, plan.name
-    is_draft = bool(plan.draft_of_id)
+    if not can_delete_plan(request.user, plan):
+        return error_response('Solo el administrador principal o los usuarios autorizados pueden eliminar planos.', status=403)
+    cloud_key, cloud_origin = plan.cloud_key, plan.cloud_origin
     is_cached_cloud_only = bool(plan.cloud_snapshot) and not SavedProject.objects.filter(pdf_plan=plan).exists()
-    if not is_cached_cloud_only:
-        plan._force_cloud_delete = True
     with transaction.atomic():
-        from .maintenance_reports import archive_plan_buttons
-        archive_plan_buttons(plan, plan.markers)
-        plan.delete()
-        if not is_draft:
-            record_plan_deletion(
-                cloud_key=cloud_key,
-                cloud_origin=cloud_origin,
-                plan_name=plan_name,
-                deleted_by=request.user,
-                scope='global' if (cloud_origin and not is_cached_cloud_only) else 'local',
-            )
-        transaction.on_commit(lambda s=storage, n=name: _delete_stored_source(s, n))
+        permanently_delete_plan_records([plan], keep_cloud=is_cached_cloud_only)
         transaction.on_commit(invalidate_cloud_projects_cache)
     return JsonResponse({
         'deleted': True,

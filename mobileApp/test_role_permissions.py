@@ -24,7 +24,7 @@ class ApplicationRolePermissionsTests(TestCase):
                                 (cls.worker, '11111111-1', 'worker'),
                                 (cls.other, '22222222-2', 'worker'),
                                 (cls.admin, '33333333-3', 'administrator')]:
-            UserProfile.objects.create(user=user, rut=rut, role=role)
+            UserProfile.objects.create(user=user, rut=rut, role=role, is_primary_administrator=user == cls.admin)
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='application-roles-')
@@ -121,7 +121,10 @@ class ApplicationRolePermissionsTests(TestCase):
         self.assertTrue(metadata['can_export'])
         own = self.import_plan(self.worker, kind)
         self.assertTrue(own['permissions']['can_copy_button'])
+        self.assertFalse(own['permissions']['can_delete_plan'])
         self.assertEqual(self.post(own['save_project_url']).status_code, 200)
+        self.assertEqual(self.post(own['delete_url']).status_code, 403)
+        self.client.force_login(self.admin)
         self.assertEqual(self.post(own['delete_url']).status_code, 200)
 
     def test_history_contains_saved_drawings_created_by_current_user_only(self):
