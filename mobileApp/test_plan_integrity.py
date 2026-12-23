@@ -311,7 +311,9 @@ class PlanIntegrityTests(TestCase):
         err_plan = PdfPlan.objects.get(pk=err_data['id'])
         SavedProject.objects.filter(pdf_plan=err_plan).update(cloud_status='error')
 
-        rev_after_add = self.client.get(reverse('saved_projects')).json()['catalog_revision']
+        after_resp = self.client.get(reverse('saved_projects')).json()
+        self.assertIn('cloud_mode', after_resp)
+        rev_after_add = after_resp['catalog_revision']
         self.assertNotEqual(rev_initial, rev_after_add)
 
         self.assertIsNone(cloud_projects.record_plan_deletion(
@@ -332,3 +334,35 @@ class PlanIntegrityTests(TestCase):
         self.assertEqual(resp['deleted'], [])
         self.assertEqual(DeletedPlanRecord.objects.count(), 0)
         self.assertTrue(PdfPlan.objects.filter(pk=err_plan.pk).exists())
+
+    def test_delete_cloud_project_removes_all_matching_local_copies(self):
+        admin = get_user_model().objects.create_superuser('integridad_admin_dups', password='test')
+        UserProfile.objects.create(user=admin, rut='44444444-4', role=UserProfile.Role.ADMINISTRATOR, is_primary_administrator=True)
+        self.client.force_login(admin)
+
+        data_a = self.create_plan(saved=True)
+        plan_a = PdfPlan.objects.get(pk=data_a['id'])
+        plan_a.cloud_origin = 'pdf_dup_del'
+        plan_a.save(update_fields=['cloud_origin'])
+        dup_copy = PdfPlan.objects.create(
+            name='Copia duplicada.pdf', size=100, imported_by=admin,
+            cloud_origin='pdf_dup_del', cloud_key='project_dup_other_key',
+        )
+        SavedProject.objects.create(pdf_plan=dup_copy, name='Copia duplicada.pdf', cloud_status='synced')
+        pair = {'id': 'pdf_dup_del', 'excelId': 'excel_dup_del', 'name': 'Plano.pdf', 'projectKey': plan_a.cloud_key}
+
+        def fake_sql(sql, *, read_only):
+            return {'rows': [{'active_upload': False}]} if read_only else {'rows': []}
+
+        with (
+            patch.object(cloud_projects, 'list_cloud_projects', return_value=[pair]),
+            patch.object(cloud_projects, 'drive_command'),
+            patch.object(cloud_projects, 'supabase_query', side_effect=fake_sql),
+        ):
+            resp = self.post(
+                reverse('delete_cloud_project', args=['pdf_dup_del']),
+                {'cloud_key': plan_a.cloud_key, 'excel_id': 'excel_dup_del'},
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertFalse(PdfPlan.objects.filter(pk=plan_a.pk).exists())
+        self.assertFalse(PdfPlan.objects.filter(pk=dup_copy.pk).exists())

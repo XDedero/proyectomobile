@@ -116,6 +116,11 @@ def check_browser(url, directory):
             primary, regular, worker = primary_ctx.new_page(), regular_ctx.new_page(), worker_ctx.new_page()
             for page in (primary, regular, worker):
                 page.on('pageerror', lambda exc: errors.append(str(exc)))
+                page.route('**/api/projects/cloud/*', lambda route: route.fulfill(
+                    status=503,
+                    content_type='application/json',
+                    body='{"error": "Prueba local sin nube."}',
+                ))
                 page.goto(url)
 
             _login(primary, PRIMARY_RUT)

@@ -10,7 +10,8 @@
     let libraryRequestVersion = 0, libraryLoading = false, librarySignature = null;
     let localRows = [], cloudRows = [], deviceRows = [];
     let ownHistory = false;
-    let cloudRequestVersion = 0, cloudLoading = false, cloudLoaded = false, cloudOpening = false, cloudCheckedAt = 0;
+    let cloudRequestVersion = 0, cloudLoading = false, cloudLoaded = false, cloudFailed = false, cloudOpening = false, cloudCheckedAt = 0;
+    let serverCloudMode = null;
     let localCheckedAt = 0;
     let lastCatalogRevision = '';
     const cloudMessages = {
@@ -1218,6 +1219,7 @@
         try {
             const data = await request(`/api/projects/?${parameters}`);
             if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
+            if (typeof data.cloud_mode === 'boolean') serverCloudMode = data.cloud_mode;
             syncUserDeletePermission(data.can_delete_plans);
             const pdfState = data.availability?.pdf;
             if (pdfState?.replaced_by && pdfState.detail_url && active?.kind === 'pdf'
@@ -1319,6 +1321,9 @@
             if (revisionChanged && !ownHistory && byId('modalSavedPlans').classList.contains('show') && navigator.onLine) {
                 showCloudProjects({ quiet: true, force: true });
             }
+            if (!statusOnly && (ownHistory || cloudLoaded || (cloudFailed && serverCloudMode === false))) {
+                byId('savedCountBadge').textContent = ownHistory ? data.plans.length : libraryRows().length;
+            }
         } catch (error) {
             // Connection failures never mean a plan was deleted. Keep the last
             // confirmed state until this installation can be reached again.
@@ -1404,8 +1409,8 @@
                     match.copies.push(copy);
                 }
             } else {
-                if (!ownHistory && cloudLoaded && !uploadingStatus(copy)) {
-                    if (copy.cloud_origin || cloudRows.length > 0) continue;
+                if (!ownHistory && !uploadingStatus(copy)) {
+                    if (cloudLoaded || !cloudFailed || serverCloudMode !== false) continue;
                 }
                 entries.push({ name: copy.name, cloud: null, copies: [copy] });
             }
@@ -1441,11 +1446,19 @@
             return;
         }
         const rows = libraryRows();
-        const signature = JSON.stringify([rows, offline, Boolean(appState.user?.permissions?.can_delete_pdf_plan)]);
+        const awaitingCloud = !ownHistory && !cloudLoaded && !cloudFailed;
+        const cloudErrorWithoutRows = !ownHistory && cloudFailed && serverCloudMode !== false && !rows.length;
+        const signature = JSON.stringify([rows, offline, awaitingCloud, cloudErrorWithoutRows, Boolean(appState.user?.permissions?.can_delete_pdf_plan)]);
         if (signature === librarySignature) return;
         librarySignature = signature;
         container.replaceChildren();
-        if (!rows.length) container.textContent = 'No hay planos para mostrar con estos filtros.';
+        if (!rows.length) {
+            container.textContent = awaitingCloud
+                ? 'Cargando planos guardados…'
+                : cloudErrorWithoutRows
+                    ? 'No se pudo consultar la lista de la nube. Pulsa «Actualizar lista» para reintentar.'
+                    : 'No hay planos para mostrar con estos filtros.';
+        }
         for (const entry of rows) {
             const { copies, cloud, name } = entry;
             const local = copies[0];
@@ -1483,6 +1496,9 @@
                 row.append(remove);
             }
             container.append(row);
+        }
+        if (!ownHistory && cloudLoaded && !byId('savedCloudDate')?.value) {
+            byId('savedCountBadge').textContent = rows.length;
         }
         update();
     }
@@ -1608,7 +1624,7 @@
         ownHistory = mine && Boolean(appState.user?.permissions?.can_history);
         libraryRequestVersion++;
         cloudRequestVersion++;
-        localRows = []; cloudRows = []; deviceRows = []; cloudLoaded = false; librarySignature = null;
+        localRows = []; cloudRows = []; deviceRows = []; cloudLoaded = false; cloudFailed = false; librarySignature = null;
         byId('savedCloudDate').value = '';
         byId('modalSavedPlans').querySelector('.modal-title').textContent = ownHistory ? 'Historial de mis planos' : 'Planos guardados';
         byId('cloudProjectsStatus').textContent = '';
@@ -1619,15 +1635,8 @@
             renderLibrary();
             return;
         }
-        if (!ownHistory) {
-            const cachedCloud = readCachedCloudRows(appState.user?.id);
-            if (cachedCloud?.length) {
-                cloudRows = cachedCloud;
-                renderLibrary();
-            }
-        }
         listSaved();
-        if (!ownHistory) showCloudProjects({ quiet: cloudRows.length > 0 });
+        if (!ownHistory) showCloudProjects({ quiet: false, force: true });
     }
     async function showCloudProjects({ quiet = false, force = false } = {}) {
         const user = appState.user?.id;
@@ -1645,11 +1654,16 @@
             syncUserDeletePermission(can_delete_plans);
             cloudRows = plans;
             cloudLoaded = true;
+            cloudFailed = false;
             writeCachedCloudRows(user, plans);
             feedback.textContent = '';
             renderLibrary();
         } catch (error) {
-            if (appState.user?.id === user && version === cloudRequestVersion) feedback.textContent = error.message;
+            if (appState.user?.id === user && version === cloudRequestVersion) {
+                cloudFailed = true;
+                feedback.textContent = error.message;
+                renderLibrary();
+            }
         } finally {
             cloudLoading = false;
             control.disabled = false;
@@ -1673,6 +1687,7 @@
         cloudRequestVersion++;
         cloudRows = [];
         cloudLoaded = false;
+        cloudFailed = false;
         localRows = [];
         deviceRows = [];
         librarySignature = null;

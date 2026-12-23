@@ -255,6 +255,7 @@ def saved_projects(request):
                          'availability': availability,
                          'deleted': recent_deleted_plans(),
                          'can_delete_plans': user_can_delete_plans(request.user),
+                         'cloud_mode': bool(settings.PLANOS_CLOUD_MODE),
                          'catalog_revision': catalog_revision_token()})
 
 
@@ -636,11 +637,11 @@ def delete_cloud_project(request, pdf_id):
     with transaction.atomic():
         copies = list(PdfPlan.objects.filter(cloud_origin=pdf_id, draft_of__isnull=True))
         if project_key:
-            original = PdfPlan.objects.filter(
-                cloud_key=project_key, draft_of__isnull=True,
-            ).filter(Q(cloud_origin='') | Q(cloud_origin=pdf_id)).first()
-            if original:
-                copies.append(original)
+            copies.extend(
+                PdfPlan.objects.filter(
+                    cloud_key=project_key, draft_of__isnull=True,
+                ).filter(Q(cloud_origin='') | Q(cloud_origin=pdf_id))
+            )
         unique_copies = {plan.pk: plan for plan in copies}
         removed = permanently_delete_plan_records(unique_copies.values(), keep_cloud=True)
     invalidate_cloud_projects_cache()

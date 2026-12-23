@@ -356,6 +356,55 @@ test('upsertFileToProjectFolder never overwrites another plan by filename when a
     }
 });
 
+test('libraryRows never flashes deleted ghost plans while cloud loads or after cloud fails in cloud mode', () => {
+    const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
+    const fnSrc = extractFunction(wfSrc, 'function libraryRows(');
+    const localRows = [
+        { kind: 'pdf', plan_id: 1, name: 'Ghost With Origin', cloud_key: 'project_ghost_1', cloud_origin: 'drv-gone', cloud_status: 'synced', date: '2026-12-22T10:00:00Z' },
+        { kind: 'pdf', plan_id: 2, name: 'Ghost Synced No Origin', cloud_key: 'project_ghost_2', cloud_origin: '', cloud_status: 'synced', date: '2026-12-22T10:05:00Z' },
+        { kind: 'pdf', plan_id: 3, name: 'Uploading Now', cloud_key: 'project_up', cloud_origin: '', cloud_status: 'pending', date: '2026-12-22T11:00:00Z' },
+    ];
+    const run = (opts) => {
+        const ctx = {
+            cloudRows: [],
+            localRows,
+            ownHistory: false,
+            cloudLoaded: false,
+            cloudFailed: false,
+            serverCloudMode: true,
+            byId: (id) => ({ value: id === 'savedCloudOrder' ? 'newest' : '' }),
+            Intl, Date, Set, Number, Boolean,
+            ...opts,
+        };
+        vm.runInNewContext(fnSrc, ctx);
+        return Array.from(ctx.libraryRows(), item => item.name);
+    };
+
+    // While waiting for Google Drive response: zero ghost plans flash.
+    assert.deepEqual(run({ cloudLoaded: false, cloudFailed: false, serverCloudMode: true }), ['Uploading Now']);
+    // When Google Drive returns 0 active plans: still zero ghosts (even synced row without cloud_origin).
+    assert.deepEqual(run({ cloudLoaded: true, cloudFailed: false, serverCloudMode: true }), ['Uploading Now']);
+    // When Google Drive fails in cloud mode: still do not show deleted/unverified ghosts.
+    assert.deepEqual(run({ cloudLoaded: false, cloudFailed: true, serverCloudMode: true }), ['Uploading Now']);
+    // In local-only mode when Drive is unavailable: keep local plans accessible.
+    assert.deepEqual(run({ cloudLoaded: false, cloudFailed: true, serverCloudMode: false }).sort(), ['Ghost Synced No Origin', 'Ghost With Origin', 'Uploading Now']);
+    // showSaved always forces a fresh cloud list instead of flashing stale sessionStorage rows.
+    const showStart = wfSrc.indexOf('function showSaved({ mine = false } = {}) {');
+    assert.ok(showStart >= 0, 'showSaved should exist');
+    const showBodyStart = wfSrc.indexOf(') {', showStart) + 2;
+    let showDepth = 0, showEnd = -1;
+    for (let i = showBodyStart; i < wfSrc.length; i++) {
+        if (wfSrc[i] === '{') showDepth++;
+        else if (wfSrc[i] === '}') {
+            showDepth--;
+            if (showDepth === 0) { showEnd = i + 1; break; }
+        }
+    }
+    const showSavedSrc = wfSrc.slice(showStart, showEnd);
+    assert.ok(!showSavedSrc.includes('readCachedCloudRows('));
+    assert.ok(showSavedSrc.includes('showCloudProjects({ quiet: false, force: true })'));
+});
+
 test('libraryRows keeps unsynced error plans without cloud_origin visible and receiveChanges guards 404 closure', () => {
     const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
     const fnSrc = extractFunction(wfSrc, 'function libraryRows(');
