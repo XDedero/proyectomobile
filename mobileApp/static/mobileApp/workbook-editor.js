@@ -1181,9 +1181,10 @@
                 this.applyPermissions();
                 this.pending.clear();
                 this.offlineDraft.clear();
-                if(result.offline_pending) {
-                    const draft=await window.relOffline.draftsFor(result);
-                    for(const edit of draft?.body.edits||[]) this.offlineDraft.set(this.cellKey(edit.sheet,edit.row,edit.col),edit);
+                if (result.offline_pending) {
+                    const draft = await window.relOffline.draftsFor(result);
+                    for (const edit of draft?.body.edits || []) this.offlineDraft.set(this.cellKey(edit.sheet, edit.row, edit.col), edit);
+                    this.setStatus('Cambios de Excel guardados en segundo plano · Se subirán al recuperar conexión.', 'success');
                 } else {
                     this.prepareLayout();
                     this.tiles.clear();
@@ -1191,8 +1192,8 @@
                     this.inflight.clear();
                     this.populateSheets();
                     this.sheetSelect.value = this.sheet;
+                    this.setStatus('Cambios de Excel guardados.', 'success');
                 }
-                this.setStatus('Cambios de Excel guardados.', 'success');
                 this.updateCanvasSize();
                 this.updateSelectionInputs();
                 this.render();
@@ -1274,7 +1275,7 @@
         }
 
         refreshLive(plan, meta = {}) {
-            if (!this.visible || this.busy || this.hasUnsavedChanges || this.activeEdit || this.formulaDirty || this.pieceEdit || this.context === 'piece-import') return;
+            if (!this.visible || this.busy || this.hasUnsavedChanges || this.activeEdit || this.formulaDirty || this.pieceEdit || this.context === 'piece-import' || window.relOffline?.hasPendingForPlan?.(plan)) return;
             const books = [plan.workbook, plan.listing, ...(plan.markers || []).map(button => button.workbook)];
             let book = books.find(item => item?.id === this.metadata?.id);
             let replacedBook = false;

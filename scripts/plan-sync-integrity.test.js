@@ -9,11 +9,23 @@ const staticDir = path.join(__dirname, '../mobileApp/static/mobileApp');
 function extractFunction(src, header) {
     const start = src.indexOf(header);
     assert.ok(start >= 0, `${header} should exist`);
-    let depth = 0;
-    let opened = false;
+    let parenDepth = 0;
+    let bodyStart = -1;
     for (let i = start; i < src.length; i++) {
-        if (src[i] === '{') { depth++; opened = true; }
-        else if (src[i] === '}' && opened) {
+        if (src[i] === '(') parenDepth++;
+        else if (src[i] === ')') {
+            parenDepth--;
+            if (parenDepth === 0) {
+                bodyStart = src.indexOf('{', i);
+                break;
+            }
+        }
+    }
+    assert.ok(bodyStart >= 0, `Unopened function: ${header}`);
+    let depth = 0;
+    for (let i = bodyStart; i < src.length; i++) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}') {
             depth--;
             if (depth === 0) return src.slice(start, i + 1);
         }
@@ -427,4 +439,186 @@ test('libraryRows keeps unsynced error plans without cloud_origin visible and re
     assert.ok(rows.some(r => r.name === 'Pending Err'));
     assert.ok(!rows.some(r => r.name === 'Deleted Cloud'));
     assert.match(wfSrc, /if \(response\.status === 404\)\s*\{\s*if \(\['pending', 'error'\]\.includes\(plan\.cloud_status\)\s*\|\| window\.relOffline\?\.liveSending \|\| plan\._fromOfflineCache\)/);
+});
+
+test('offline 10-second modal triggers only when actively editing after >= 10s outage and resets on reconnect', () => {
+    const offlineSrc = fs.readFileSync(path.join(staticDir, 'pwa-offline.js'), 'utf8');
+    const editingFn = extractFunction(offlineSrc, 'function isActivelyEditingPlan(');
+    const evalFn = extractFunction(offlineSrc, 'function evaluateOfflineEditModal(');
+    const markDiscFn = extractFunction(offlineSrc, 'function markDisconnected(');
+    const markConnFn = extractFunction(offlineSrc, 'function markConnected(');
+
+    let modalShows = 0;
+    let modalCloses = 0;
+    const scheduled = [];
+    const ctx = {
+        OFFLINE_MODAL_THRESHOLD_MS: 10_000,
+        disconnected: false,
+        offlineSince: null,
+        outageModalShown: false,
+        offlineEditTimer: null,
+        lastPlanEditAt: 0,
+        liveSending: 0,
+        emit: () => {},
+        showOfflineModal: () => { modalShows += 1; },
+        closeOfflineModal: () => { modalCloses += 1; },
+        hasPendingForPlan: () => false,
+        setTimeout: (fn, ms) => {
+            const handle = { fn, ms, cleared: false };
+            scheduled.push(handle);
+            return handle;
+        },
+        clearTimeout: (handle) => { if (handle) handle.cleared = true; },
+        Date: { now: () => ctx._now },
+        _now: 100_000,
+        window: {
+            projectWorkspace: { active: { plan: { id: 1, cloud_key: 'project_a' }, viewer: { placing: false, moving: false } } },
+            planSectors: { editing: false },
+            workbookEditor: { visible: false },
+        },
+        document: {
+            getElementById: () => null,
+        },
+    };
+    vm.runInNewContext(`${editingFn}\n${evalFn}\n${markDiscFn}\n${markConnFn}`, ctx);
+
+    // 1. Offline for 12s while NOT editing -> modal must NOT show.
+    ctx.markDisconnected(ctx._now);
+    ctx._now += 12_000;
+    assert.equal(ctx.evaluateOfflineEditModal({ fromMutation: false, now: ctx._now }), false);
+    assert.equal(modalShows, 0);
+
+    // 2. Reconnect resets outage; new outage of only 5s while editing -> does NOT open immediately, schedules remaining 5s.
+    ctx.markConnected();
+    assert.equal(modalCloses, 1);
+    ctx._now = 200_000;
+    ctx.markDisconnected(ctx._now);
+    ctx._now += 5_000;
+    assert.equal(ctx.evaluateOfflineEditModal({ fromMutation: true, now: ctx._now }), false);
+    assert.equal(modalShows, 0);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 5_000);
+
+    // 3. After timer reaches >= 10s while still editing/offline -> modal opens once.
+    ctx._now += 5_500;
+    scheduled[0].fn();
+    assert.equal(modalShows, 1);
+
+    // 4. Subsequent edits during same outage do NOT re-open modal.
+    ctx._now += 2_000;
+    assert.equal(ctx.evaluateOfflineEditModal({ fromMutation: true, now: ctx._now }), false);
+    assert.equal(modalShows, 1);
+
+    // 5. Reconnect closes modal and allows triggering again on a later >= 10s outage.
+    ctx.markConnected();
+    assert.equal(modalCloses, 2);
+    ctx._now = 300_000;
+    ctx.markDisconnected(ctx._now);
+    ctx._now += 10_500;
+    assert.equal(ctx.evaluateOfflineEditModal({ fromMutation: true, now: ctx._now }), true);
+    assert.equal(modalShows, 2);
+
+    // 6. No open plan -> never opens even after >10s offline.
+    ctx.markConnected();
+    ctx.window.projectWorkspace.active = null;
+    ctx._now = 400_000;
+    ctx.markDisconnected(ctx._now);
+    ctx._now += 20_000;
+    assert.equal(ctx.evaluateOfflineEditModal({ fromMutation: true, now: ctx._now }), false);
+    assert.equal(modalShows, 2);
+});
+
+test('buildOptimisticLiveResponse and rewriteTempMarkerIdInValue support all live plan edits', async () => {
+    const offlineSrc = fs.readFileSync(path.join(staticDir, 'pwa-offline.js'), 'utf8');
+    const respFn = extractFunction(offlineSrc, 'function buildOptimisticLiveResponse(');
+    const rewriteFn = extractFunction(offlineSrc, 'function rewriteTempMarkerIdInValue(');
+    const ctx = {
+        Response,
+        window: { workbookEditor: { metadata: { id: 7, revision: 4, name: 'Libro.xlsx', sheets: [] } } },
+        Array, Number, Boolean, String, JSON,
+    };
+    vm.runInNewContext(`${respFn}\n${rewriteFn}`, ctx);
+
+    const plan = {
+        id: 10,
+        name: 'Plano Original.pdf',
+        button_categories: [{ id: 3, name: 'Motores', maintenance_required: true }],
+        markers: [{ id: 5, page: 1, x: 0.2, y: 0.3, label: 'M1', button_color: '#111111', show_description: false }],
+        sectors: [{ id: 'sec-1', name: 'Norte' }],
+    };
+
+    const createdResp = ctx.buildOptimisticLiveResponse(
+        new URL('http://localhost/api/pdf/plans/10/markers/'),
+        plan,
+        { page: 1, x: 0.4, y: 0.5, label: 'Nuevo', category_id: 3, button_color: '#ff0000' },
+        { tempMarkerId: -999001 },
+    );
+    assert.equal(createdResp.status, 201);
+    const createdJson = await createdResp.json();
+    assert.equal(createdJson.marker.id, -999001);
+    assert.equal(createdJson.marker.category_name, 'Motores');
+    assert.equal(createdJson.marker._queued_offline, true);
+
+    const moveJson = await ctx.buildOptimisticLiveResponse(
+        new URL('http://localhost/api/pdf/markers/5/'),
+        plan,
+        { x: 0.8, y: 0.9 },
+        {},
+    ).json();
+    assert.equal(moveJson.marker.x, 0.8);
+    assert.equal(moveJson.marker.y, 0.9);
+    assert.equal(moveJson.marker._queued_offline, true);
+
+    const sectorJson = await ctx.buildOptimisticLiveResponse(
+        new URL('http://localhost/api/projects/pdf/10/sectors/'),
+        plan,
+        { action: 'save', sector: { id: 'sec-2', name: 'Sur' } },
+        {},
+    ).json();
+    assert.deepEqual(sectorJson.sectors.map(s => s.id), ['sec-1', 'sec-2']);
+
+    const detailsJson = await ctx.buildOptimisticLiveResponse(
+        new URL('http://localhost/api/buttons/pdf/5/details/'),
+        plan,
+        { name: 'Motor A', color: '#222222', show_description: true },
+        {},
+    ).json();
+    assert.equal(detailsJson.name, 'Motor A');
+    assert.equal(detailsJson.button.label, 'Motor A');
+    assert.equal(detailsJson.button._queued_offline, true);
+
+    const wbJson = await ctx.buildOptimisticLiveResponse(
+        new URL('http://localhost/api/pdf/workbooks/7/save/'),
+        plan,
+        { edits: [] },
+        {},
+    ).json();
+    assert.equal(wbJson.offline_pending, true);
+    assert.equal(wbJson.id, 7);
+
+    const renameJson = await ctx.buildOptimisticLiveResponse(
+        new URL('http://localhost/api/pdf/plans/10/update/'),
+        plan,
+        { name: 'Renombrado.pdf' },
+        {},
+    ).json();
+    assert.equal(renameJson.name, 'Renombrado.pdf');
+
+    assert.equal(ctx.rewriteTempMarkerIdInValue('/api/pdf/markers/-999001/', -999001, 42), '/api/pdf/markers/42/');
+    assert.equal(ctx.rewriteTempMarkerIdInValue('/api/buttons/pdf/-999001/details/', -999001, 42), '/api/buttons/pdf/42/details/');
+});
+
+test('workflow and workbook editors protect plans with queued background live ops', () => {
+    const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
+    const wbSrc = fs.readFileSync(path.join(staticDir, 'workbook-editor.js'), 'utf8');
+    const offlineSrc = fs.readFileSync(path.join(staticDir, 'pwa-offline.js'), 'utf8');
+
+    assert.ok(wfSrc.includes('window.relOffline?.hasPendingForPlan?.(plan)'));
+    assert.ok(wfSrc.includes('window.relOffline?.hasPendingForPlan?.(currentPlan)'));
+    assert.ok(wbSrc.includes('window.relOffline?.hasPendingForPlan?.(plan)'));
+    assert.ok(offlineSrc.includes("row.kind !== 'live-op'"));
+    assert.ok(offlineSrc.includes("dialog.id = 'offlineCloudLossDialog'"));
+    for (const forbidden of ['pwaSync', 'Sincronizar pendientes', 'btnPdfSavePlan', 'planUpdateDialog']) {
+        assert.ok(!offlineSrc.includes(forbidden), `Forbidden token leaked into pwa-offline.js: ${forbidden}`);
+    }
 });

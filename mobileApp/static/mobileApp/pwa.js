@@ -15,7 +15,7 @@
       <div id="pwaInstallHelp"><p>Instala la app para abrir tus planos desde la pantalla de inicio.</p><ol><li>Abre esta dirección en Safari.</li><li>Toca Compartir y luego <strong>Agregar a pantalla de inicio</strong>.</li><li>Activa <strong>Abrir como app</strong> si aparece y toca Agregar.</li></ol></div>
       <button type="button" id="pwaInstall" class="btn btn-primary" hidden>Instalar planimetry cl</button>
       <hr><h3>Sincronización en la nube</h3><p>Todos los planos usan autoguardado automático en la nube. Al abrir un plano o recuperar conexión, la aplicación actualiza automáticamente tus datos desde la nube.</p>
-      <p>Si el dispositivo pierde la conexión, puedes consultar la última copia descargada en modo lectura y los nuevos cambios volverán a guardarse en línea al recuperar señal.</p>
+      <p>Si el dispositivo pierde la conexión mientras editas un plano, los cambios se guardan en segundo plano en este dispositivo y se suben automáticamente al recuperar la señal.</p>
       <hr><div id="pwaUpdateArea" hidden><p>Hay una nueva versión disponible.</p><button type="button" id="pwaUpdate" class="btn btn-primary">Actualizar app</button></div>
       <p id="pwaMessage" role="status"></p>`;
     panel.querySelector('img').src=document.querySelector('link[rel="apple-touch-icon"]').href;
