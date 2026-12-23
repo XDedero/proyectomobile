@@ -316,6 +316,14 @@ class PlanIntegrityTests(TestCase):
         rev_after_add = after_resp['catalog_revision']
         self.assertNotEqual(rev_initial, rev_after_add)
 
+        SavedProject.objects.filter(pdf_plan=err_plan).update(cloud_status='synced')
+        rev_after_synced = cloud_projects.catalog_revision_token()
+        self.assertNotEqual(rev_after_add, rev_after_synced)
+
+        PdfPlan.objects.filter(pk=err_plan.pk).update(cloud_origin='drv_origin_linked')
+        rev_after_origin = cloud_projects.catalog_revision_token()
+        self.assertNotEqual(rev_after_synced, rev_after_origin)
+
         self.assertIsNone(cloud_projects.record_plan_deletion(
             cloud_key='project_deleted_one',
             cloud_origin='drv_deleted_one',

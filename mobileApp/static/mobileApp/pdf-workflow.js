@@ -595,6 +595,7 @@
             try {
                 imported = await upload('/api/pdf/plans/import/', file);
                 imported._localSourceFile = file;
+                window.relOffline?.notifyCatalogChanged?.({ action: 'created', cloud_key: imported.cloud_key || '' });
             } catch (error) {
                 if (!navigator.onLine) {
                     throw new Error('Sin conexión con la nube. Necesitas conexión para importar y guardar un plano en la nube.');

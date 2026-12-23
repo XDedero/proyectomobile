@@ -308,9 +308,12 @@ test('confirmPlanDeletion renders summary, duplicate warning, and handles accept
     assert.equal(await acceptPromise, true);
 });
 
-test('project-workflow polls every 4s when saved plans modal is open and uses confirmPlanDeletion', () => {
+test('project-workflow polls faster when saved plans modal is open and maintenance inbox polls every 4s', () => {
     const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
-    assert.ok(wfSrc.includes('showingLibrary ? 4000 : 15000'));
+    const inboxSrc = fs.readFileSync(path.join(staticDir, 'maintenance-inbox.js'), 'utf8');
+    assert.ok(wfSrc.includes('showingLibrary ? 2500 : 15000'));
+    assert.ok(wfSrc.includes('Date.now() - cloudCheckedAt > 5000'));
+    assert.ok(inboxSrc.includes('window.setInterval(refreshInbox, 4000)'));
     assert.ok(wfSrc.includes('window.confirmPlanDeletion'));
     assert.ok(wfSrc.includes('pwa-catalog-changed'));
     assert.ok(wfSrc.includes('purgeByTombstones'));

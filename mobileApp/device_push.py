@@ -28,7 +28,7 @@ from .models import DevicePushDelivery, DevicePushSubscription, MaintenanceNotif
 
 logger = logging.getLogger(__name__)
 DELIVERY_LIFETIME = timedelta(days=1)
-RETRY_DELAY = timedelta(minutes=5)
+RETRY_DELAY = timedelta(seconds=45)
 PUSH_BATCH_SIZE = 40
 PUSH_QUEUE_BATCH_SIZE = 200
 DIGEST_THRESHOLD = 3

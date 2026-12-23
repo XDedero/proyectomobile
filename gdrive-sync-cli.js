@@ -236,8 +236,12 @@ async function main() {
         return;
     }
 
+    const isReadCommand = Boolean(
+        args['list-projects'] || args['publish-target'] || args['read-project']
+        || args['read-workbook'] || args['read-pieces']
+    );
     let tokenInfo;
-    if ((process.env.PLANOS_COMPANY_DRIVE || args['fast-auth']) && !args['check-token']) {
+    if ((process.env.PLANOS_COMPANY_DRIVE || args['fast-auth'] || isReadCommand) && !args['check-token']) {
         try {
             await GoogleDriveAuth.getValidToken();
             tokenInfo = { valid: true, canWrite: true };
@@ -418,56 +422,60 @@ async function publishProjectBatch(spec, deps = {}) {
         }
     }
 
-    let pdfRec;
-    if (pdfAction === 'skip' && remote) {
-        pdfRec = {
+    if (pdfAction !== 'skip' && !spec.pdfBytes && !spec.pdfFile) {
+        const err = new Error('FALLBACK_PDF_UPLOAD_REQUIRED');
+        err.fallbackPdfRequired = true;
+        throw err;
+    }
+
+    const pdfTask = (pdfAction === 'skip' && remote)
+        ? Promise.resolve({
             drive_file_id: remote.id,
             name: remote.name,
             modified_time: remote.pdfVersion,
             drive_version: remote.pdfRevision,
             sha256_checksum: remote.pdfChecksum,
             action: 'reused',
-        };
-    } else {
-        if (!spec.pdfBytes && !spec.pdfFile) {
-            const err = new Error('FALLBACK_PDF_UPLOAD_REQUIRED');
-            err.fallbackPdfRequired = true;
-            throw err;
-        }
-        const pdfContent = spec.pdfBytes ? Buffer.from(spec.pdfBytes) : fs.readFileSync(spec.pdfFile);
-        pdfRec = await drive.upsertFileToProjectFolder({
-            fileName: spec.pdfName,
-            content: pdfContent,
-            associationKey,
-            localRecordKey: spec.pdfLocalKey || associationKey,
-            companyId: 1,
-            driveTarget: remote ? {
-                id: remote.id,
-                modifiedTime: remote.pdfVersion,
-                force: Boolean(spec.forceReplace),
-            } : undefined,
-        });
-    }
+        })
+        : (async () => {
+            const pdfContent = spec.pdfBytes ? Buffer.from(spec.pdfBytes) : fs.readFileSync(spec.pdfFile);
+            return drive.upsertFileToProjectFolder({
+                fileName: spec.pdfName,
+                content: pdfContent,
+                associationKey,
+                localRecordKey: spec.pdfLocalKey || associationKey,
+                companyId: 1,
+                driveTarget: remote ? {
+                    id: remote.id,
+                    modifiedTime: remote.pdfVersion,
+                    force: Boolean(spec.forceReplace),
+                } : undefined,
+            });
+        })();
 
-    let wbContent = spec.workbookBytes ? Buffer.from(spec.workbookBytes) : fs.readFileSync(spec.workbookFile);
-    if (spec.manifestData || spec.manifestFile) {
-        const manifestObj = spec.manifestData || JSON.parse(fs.readFileSync(spec.manifestFile, 'utf8'));
-        const pdfAuth = localPdfSha || (spec.pdfBytes ? Buffer.from(spec.pdfBytes) : fs.readFileSync(spec.pdfFile));
-        wbContent = await attach(wbContent, manifestObj, pdfAuth, associationKey);
-    }
-    const excelTarget = spec.shared && remote
-        ? (remote.excelId
-            ? { id: remote.excelId, modifiedTime: remote.date, force: Boolean(spec.forceReplace) }
-            : { missing: true, force: Boolean(spec.forceReplace) })
-        : undefined;
-    const workbookRec = await drive.upsertFileToProjectFolder({
-        fileName: spec.workbookName,
-        content: wbContent,
-        associationKey,
-        localRecordKey: spec.workbookLocalKey || `${associationKey}_xlsx`,
-        companyId: 1,
-        driveTarget: excelTarget,
-    });
+    const workbookTask = (async () => {
+        let wbContent = spec.workbookBytes ? Buffer.from(spec.workbookBytes) : fs.readFileSync(spec.workbookFile);
+        if (spec.manifestData || spec.manifestFile) {
+            const manifestObj = spec.manifestData || JSON.parse(fs.readFileSync(spec.manifestFile, 'utf8'));
+            const pdfAuth = localPdfSha || (spec.pdfBytes ? Buffer.from(spec.pdfBytes) : fs.readFileSync(spec.pdfFile));
+            wbContent = await attach(wbContent, manifestObj, pdfAuth, associationKey);
+        }
+        const excelTarget = spec.shared && remote
+            ? (remote.excelId
+                ? { id: remote.excelId, modifiedTime: remote.date, force: Boolean(spec.forceReplace) }
+                : { missing: true, force: Boolean(spec.forceReplace) })
+            : undefined;
+        return drive.upsertFileToProjectFolder({
+            fileName: spec.workbookName,
+            content: wbContent,
+            associationKey,
+            localRecordKey: spec.workbookLocalKey || `${associationKey}_xlsx`,
+            companyId: 1,
+            driveTarget: excelTarget,
+        });
+    })();
+
+    const [pdfRec, workbookRec] = await Promise.all([pdfTask, workbookTask]);
 
     return { remote, pdf: pdfRec, workbook: workbookRec };
 }

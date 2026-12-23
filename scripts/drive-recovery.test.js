@@ -270,3 +270,108 @@ test('deleteFileFromFolder never deletes by filename or mismatched projectKey', 
     assert.equal(calls.length, 1);
     assert.match(calls[0].url, /\/files\/drv-a$/);
 });
+
+test('publishProjectBatch uploads PDF and Excel concurrently for new plans', async () => {
+    const crypto = require('node:crypto');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { publishProjectBatch } = require('../gdrive-sync-cli');
+
+    const pdfBytes = Buffer.from('%PDF-parallel-test');
+    const pdfSha = crypto.createHash('sha256').update(pdfBytes).digest('hex');
+    const workbookBytes = fs.readFileSync(path.join(__dirname, '../mobileApp/data/motor-template.xlsx'));
+    const started = [];
+    let releaseBoth;
+    const gate = new Promise(resolve => { releaseBoth = resolve; });
+
+    const fakeDrive = {
+        upsertFileToProjectFolder: async (opts) => {
+            started.push(opts.fileName);
+            if (started.length === 2) releaseBoth();
+            await gate;
+            return {
+                drive_file_id: opts.fileName.endsWith('.pdf') ? 'new-pdf-id' : 'new-xlsx-id',
+                name: opts.fileName,
+                modified_time: '2026-12-23T05:00:00Z',
+                drive_version: '1',
+                sha256_checksum: crypto.createHash('sha256').update(opts.content).digest('hex'),
+                action: 'created',
+            };
+        },
+    };
+
+    const result = await Promise.race([
+        publishProjectBatch({
+            shared: false,
+            associationKey: 'project_' + 'c'.repeat(32),
+            pdfName: 'Nuevo.pdf',
+            workbookName: 'Nuevo.xlsx',
+            pdfBytes,
+            pdfSha256: pdfSha,
+            workbookBytes,
+            manifestData: { name: 'Nuevo', markers: [] },
+        }, { driveService: fakeDrive }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Uploads were sequential instead of concurrent')), 1500)),
+    ]);
+
+    assert.equal(started.length, 2);
+    assert.deepEqual(started.slice().sort(), ['Nuevo.pdf', 'Nuevo.xlsx']);
+    assert.equal(result.pdf.drive_file_id, 'new-pdf-id');
+    assert.equal(result.workbook.drive_file_id, 'new-xlsx-id');
+});
+
+test('upsertFileToProjectFolder scopes Drive lookup to project_<32hex> associationKey', async () => {
+    const projectKey = 'project_' + 'd'.repeat(32);
+    const seenKeys = [];
+    const service = {
+        ...GoogleDriveService,
+        listFilesInFolder: async (folderId, associationKey) => {
+            seenKeys.push(associationKey);
+            return [];
+        },
+        _fetchWithAuth: async () => ({
+            ok: true,
+            json: async () => ({ id: 'created-id', name: 'Plano.pdf', modifiedTime: 'v1' }),
+        }),
+    };
+    await service.upsertFileToProjectFolder({
+        fileName: 'Plano.pdf',
+        content: Buffer.from('%PDF-scoped'),
+        associationKey: projectKey,
+        localRecordKey: projectKey,
+    });
+    assert.deepEqual(seenKeys, [projectKey]);
+});
+
+test('GoogleDriveAuth.refreshAccessToken coalesces concurrent refreshes into one request', async () => {
+    const { GoogleDriveAuth } = require('../google-drive.js');
+    const oldFetch = global.fetch;
+    const oldLoad = GoogleDriveAuth._loadNodeTokenFile;
+    const oldSave = GoogleDriveAuth._saveNodeTokenFile;
+    const oldRefresh = GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN;
+    let fetchCount = 0;
+    try {
+        GoogleDriveAuth._loadNodeTokenFile = () => {};
+        GoogleDriveAuth._saveNodeTokenFile = () => {};
+        GoogleDriveAuth._refreshPromise = null;
+        GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN = 'test-refresh-token';
+        global.fetch = async () => {
+            fetchCount += 1;
+            await new Promise(resolve => setTimeout(resolve, 25));
+            return { ok: true, json: async () => ({ access_token: 'fresh-access-token' }) };
+        };
+        const [a, b] = await Promise.all([
+            GoogleDriveAuth.refreshAccessToken(),
+            GoogleDriveAuth.refreshAccessToken(),
+        ]);
+        assert.equal(a, 'fresh-access-token');
+        assert.equal(b, 'fresh-access-token');
+        assert.equal(fetchCount, 1);
+    } finally {
+        global.fetch = oldFetch;
+        GoogleDriveAuth._loadNodeTokenFile = oldLoad;
+        GoogleDriveAuth._saveNodeTokenFile = oldSave;
+        GoogleDriveAuth._refreshPromise = null;
+        GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN = oldRefresh;
+    }
+});

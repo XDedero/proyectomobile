@@ -144,30 +144,40 @@ const GoogleDriveAuth = {
     /**
      * Renueva automáticamente el Access Token usando el Refresh Token guardado
      */
+    _refreshPromise: null,
     refreshAccessToken: async function () {
-        this._loadNodeTokenFile();
-        if (!GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN) {
-            throw new Error('No hay Refresh Token configurado para renovar la sesión.');
+        if (this._refreshPromise) return this._refreshPromise;
+        const promise = (async () => {
+            this._loadNodeTokenFile();
+            if (!GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN) {
+                throw new Error('No hay Refresh Token configurado para renovar la sesión.');
+            }
+
+            const res = await fetch('https://oauth2.googleapis.com/token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({
+                    client_id: GOOGLE_DRIVE_CONFIG.CLIENT_ID,
+                    client_secret: GOOGLE_DRIVE_CONFIG.CLIENT_SECRET,
+                    refresh_token: GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN,
+                    grant_type: 'refresh_token'
+                })
+            });
+
+            const data = await res.json();
+            if (!res.ok || !data.access_token) {
+                throw new Error(data.error_description || 'Error al renovar el Access Token.');
+            }
+
+            this.setToken(data.access_token, data);
+            return data.access_token;
+        })();
+        this._refreshPromise = promise;
+        try {
+            return await promise;
+        } finally {
+            if (this._refreshPromise === promise) this._refreshPromise = null;
         }
-
-        const res = await fetch('https://oauth2.googleapis.com/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-                client_id: GOOGLE_DRIVE_CONFIG.CLIENT_ID,
-                client_secret: GOOGLE_DRIVE_CONFIG.CLIENT_SECRET,
-                refresh_token: GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN,
-                grant_type: 'refresh_token'
-            })
-        });
-
-        const data = await res.json();
-        if (!res.ok || !data.access_token) {
-            throw new Error(data.error_description || 'Error al renovar el Access Token.');
-        }
-
-        this.setToken(data.access_token, data);
-        return data.access_token;
     },
 
     /**
@@ -394,9 +404,15 @@ const GoogleDriveService = {
 
         const knownId = driveTarget?.id;
         const knownFile = knownId ? await this.fileMetadata(knownId) : null;
+        const scopedAssociationKey = driveTarget?.missing
+            ? assocKey
+            : (!knownId && /^project_[a-f0-9]{32}$/.test(assocKey)
+                && (!localRecordKey || String(localRecordKey).startsWith('project_')))
+                ? assocKey
+                : null;
         const existingFiles = knownId
             ? [knownFile].filter(file => file && !file.trashed && file.parents?.includes(target.folderId))
-            : await this.listFilesInFolder(target.folderId, driveTarget?.missing ? assocKey : null);
+            : await this.listFilesInFolder(target.folderId, scopedAssociationKey);
         let existing = null;
         if (driveTarget?.missing) {
             const matching = existingFiles.filter(file => file.appProperties?.associationKey === assocKey);

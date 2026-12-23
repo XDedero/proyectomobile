@@ -1459,11 +1459,11 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 _log_line(f"  [PROJECT PERF] kind={kind} state=superseded live={live} unchanged_files={unchanged} pdf_reused={pdf_reused} {' '.join(timings)}")
                 return
             _log_line(f"  [PROJECT PERF] kind={kind} state={state} live={live} unchanged_files={unchanged} pdf_reused={pdf_reused} {' '.join(timings)}")
-            SavedProject.objects.filter(**target).update(cloud_status=state, cloud_error=error,
-                cloud_stage='done' if state == 'synced' else state, cloud_progress=100 if state == 'synced' else completed)
             if state == 'synced':
                 from .cloud_projects import invalidate_cloud_projects_cache
                 invalidate_cloud_projects_cache()
+            SavedProject.objects.filter(**target).update(cloud_status=state, cloud_error=error,
+                cloud_stage='done' if state == 'synced' else state, cloud_progress=100 if state == 'synced' else completed)
 
     def publish_in_order():
         if not pinned_now[0] and pinned_refs:
@@ -1538,6 +1538,8 @@ def retry_cloud_registrations(project_ids=None):
         def resume(pk=saved.pk, stamp=saved.saved_at, sql=sql, receipt=saved.cloud_receipt):
             query = SavedProject.objects.filter(pk=pk, saved_at=stamp, cloud_status='uploaded')
             if query.exists() and run_supabase_sql_sync('Confirmación automática del guardado', sql, attempts=1):
+                from .cloud_projects import invalidate_cloud_projects_cache
+                invalidate_cloud_projects_cache()
                 query.update(cloud_status='synced', cloud_stage='done', cloud_progress=100, cloud_error='')
                 if (receipt.get('drive_pair') or receipt.get('drive_checksums') or receipt.get('synced_cloud')) and receipt.get('pdf_pk'):
                     updated_base = dict(receipt.get('base_state') or {})

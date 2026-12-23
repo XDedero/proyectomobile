@@ -83,7 +83,7 @@ def drive_command(*args):
     return result
 
 
-_CLOUD_PROJECTS_TTL = 15.0
+_CLOUD_PROJECTS_TTL = 5.0
 _CLOUD_PROJECTS_LOCK = Lock()
 _CLOUD_PROJECTS_CACHE = {}
 
@@ -107,12 +107,20 @@ def recent_deleted_plans(*, days=90, limit=200):
 
 
 def catalog_revision_token():
-    saved_agg = SavedProject.objects.aggregate(count=Count('id'), latest=Max('saved_at'))
-    plan_agg = PdfPlan.objects.filter(draft_of__isnull=True).aggregate(count=Count('id'), max_id=Max('id'))
+    saved_agg = SavedProject.objects.aggregate(
+        count=Count('id'),
+        latest=Max('saved_at'),
+        synced=Count('id', filter=Q(cloud_status='synced')),
+    )
+    plan_agg = PdfPlan.objects.filter(draft_of__isnull=True).aggregate(
+        count=Count('id'),
+        max_id=Max('id'),
+        linked=Count('id', filter=~Q(cloud_origin='')),
+    )
     latest_ts = saved_agg['latest'].isoformat() if saved_agg['latest'] else ''
     return (
-        f"{saved_agg['count']}:{latest_ts}:"
-        f"{plan_agg['count']}:{plan_agg['max_id'] or 0}"
+        f"{saved_agg['count']}:{saved_agg['synced']}:{latest_ts}:"
+        f"{plan_agg['count']}:{plan_agg['max_id'] or 0}:{plan_agg['linked']}"
     )
 
 

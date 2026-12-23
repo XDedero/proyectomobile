@@ -608,3 +608,71 @@ class DeviceNotificationTests(TestCase):
         with patch('mobileApp.device_push._send') as send:
             deliver_push_notifications()
             send.assert_not_called()
+
+    def test_notification_producers_wake_push_worker_and_intervals_are_low_latency(self):
+        from . import device_push, maintenance_alerts
+
+        self.assertLessEqual(maintenance_alerts.PUSH_POLL_INTERVAL, 15)
+        self.assertLessEqual(maintenance_alerts.MAINTENANCE_CHECK_INTERVAL, 60)
+        self.assertLessEqual(device_push.RETRY_DELAY, timedelta(seconds=60))
+
+        today = timezone.localdate()
+        plan = PdfPlan.objects.create(name='Compresores', size=0)
+        PdfMarker.objects.create(
+            plan=plan, label='Compresor 1', page=1, x=0.25, y=0.25, maintenance_key=uuid4(),
+            last_maintenance=today - timedelta(days=15), next_maintenance=today - timedelta(days=1),
+            maintenance_responsibles=[self.worker.username], maintenance_supervisors=[self.admin.username],
+        )
+
+        with patch('mobileApp.maintenance_alerts.push_worker_wakeup.set') as wake, \
+                self.captureOnCommitCallbacks(execute=True):
+            generate_alerts(today=today)
+        wake.assert_called()
+
+        alert = MaintenanceNotification.objects.get(
+            recipient=self.admin, kind=MaintenanceNotification.Kind.ALERT,
+        ) if MaintenanceNotification.objects.filter(
+            recipient=self.admin, kind=MaintenanceNotification.Kind.ALERT,
+        ).exists() else MaintenanceNotification.objects.create(
+            recipient=self.admin, kind=MaintenanceNotification.Kind.ALERT,
+            responsible=self.worker, responsible_name='worker',
+            maintenance_key=plan.markers.first().maintenance_key,
+            last_maintenance=today - timedelta(days=15), due_date=today - timedelta(days=1),
+            plan_name=plan.name, button_name='Compresor 1', day=today,
+        )
+        with patch('mobileApp.maintenance_views.push_worker_wakeup.set') as wake, \
+                self.captureOnCommitCallbacks(execute=True):
+            resp = self.client.post(reverse('reply_to_notification', args=[alert.pk]), {'message': 'Revisar hoy'})
+        self.assertEqual(resp.status_code, 302)
+        wake.assert_called()
+
+        with patch('mobileApp.notification_views.push_worker_wakeup.set') as wake, \
+                self.captureOnCommitCallbacks(execute=True):
+            resp = self.announce(recipients=[self.worker.pk])
+        self.assertEqual(resp.status_code, 302)
+        wake.assert_called()
+
+    def test_generate_all_workspaces_delivers_push_before_cleanup_and_can_skip_cleanup(self):
+        from . import maintenance_alerts
+
+        order = []
+        with (
+            patch('mobileApp.maintenance_alerts.prune_expired_notifications'),
+            patch('mobileApp.maintenance_alerts.generate_alerts'),
+            patch('mobileApp.maintenance_reports.restore_pending_review_notices'),
+            patch('mobileApp.maintenance_alerts.deliver_push_notifications', side_effect=lambda **kw: order.append('push')),
+            patch('mobileApp.maintenance_reports.cleanup_reports', side_effect=lambda: order.append('cleanup')),
+        ):
+            maintenance_alerts.generate_all_workspaces(check_maintenance=True)
+        self.assertEqual(order, ['push', 'cleanup'])
+
+        order.clear()
+        with (
+            patch('mobileApp.maintenance_alerts.prune_expired_notifications'),
+            patch('mobileApp.maintenance_alerts.generate_alerts'),
+            patch('mobileApp.maintenance_reports.restore_pending_review_notices'),
+            patch('mobileApp.maintenance_alerts.deliver_push_notifications', side_effect=lambda **kw: order.append('push')),
+            patch('mobileApp.maintenance_reports.cleanup_reports', side_effect=lambda: order.append('cleanup')),
+        ):
+            maintenance_alerts.generate_all_workspaces(check_maintenance=True, run_cleanup=False)
+        self.assertEqual(order, ['push'])
