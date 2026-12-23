@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 from unittest.mock import patch
+from uuid import UUID, uuid4
 from zipfile import ZipFile
 
 from django.contrib.auth import get_user_model
@@ -14,7 +15,16 @@ from django.urls import reverse
 from openpyxl import Workbook
 
 from . import cloud_projects, cloud_save, terminal_monitor as monitor
-from .models import LivePlanState, PdfMarker, PdfPlan, SavedProject, UserProfile, WorkbookDocument
+from .models import (
+    LivePlanState,
+    PdfMarker,
+    PdfPlan,
+    PlanEditGrant,
+    PlanRole,
+    SavedProject,
+    UserProfile,
+    WorkbookDocument,
+)
 from .plan_workbook import empty_workbook
 from .project_views import _cleanup_replaced_content, clear_plan_files
 from .test_pdf import pdf_upload
@@ -448,3 +458,165 @@ class DataSafetyTests(TestCase):
         )
         self.assertTrue(PdfMarker.objects.filter(pk=first['id']).exists())
         self.assertTrue(PdfMarker.objects.filter(pk=second['id']).exists())
+
+    def test_apk_stub_without_source_is_replaced_on_open_cloud_and_serves_pdf(self):
+        stub = PdfPlan.objects.create(
+            name='APK Plan.pdf',
+            size=0,
+            pages=[{'number': 1, 'width': 612, 'height': 792}],
+            imported_by=self.admin,
+            source='',
+            cloud_origin='',
+            cloud_key='project_apk_test',
+            cloud_base_state={
+                'mobile_workbook': {
+                    'excel_id': 'apk_xls_1',
+                    'sha256': 'a' * 64,
+                    'version': 'apk_xls_1:2026-12-23T00:00:00Z',
+                },
+            },
+            cloud_workbook_version='apk_xls_1:2026-12-23T00:00:00Z',
+        )
+        old_stub_id = stub.pk
+        role = PlanRole.objects.create(name='APK Viewers', can_view=True, all_plans=False)
+        role.pdf_plans.add(stub)
+        PlanEditGrant.objects.create(
+            cloud_key='project_apk_test',
+            user=self.owner,
+            level=PlanEditGrant.Level.FULL,
+        )
+
+        self.assertFalse(SavedProject.objects.filter(pdf_plan=stub).exists())
+        self.assertFalse(cloud_projects._plan_has_protected_local_data(stub))
+
+        # Edge case: mobile bumps LivePlanState revision ahead of archived_revision on publish.
+        LivePlanState.objects.create(pdf_plan=stub, revision=2, archived_revision=1)
+        self.assertFalse(cloud_projects._plan_has_protected_local_data(stub))
+
+        source = pdf_upload('apk.pdf').read()
+        workbook = self._workbook_bytes('Motor 1', 'Datos APK')
+        maintenance_key = str(uuid4())
+        manifest = {
+            'name': 'APK Plan.pdf',
+            'workbook': 'w1',
+            'workbook_mode': 'imported',
+            'display_settings': {},
+            'sectors': [],
+            'sheets': [
+                {'name': 'Motor 1', 'is_listing': False, 'is_primary': False, 'listing_order': 0},
+            ],
+            'markers': [
+                {
+                    'page': 1,
+                    'x': 0.5,
+                    'y': 0.5,
+                    'label': 'Bomba APK',
+                    'sheet': 'Motor 1',
+                    'workbook': 'w1',
+                    'has_area': False,
+                    'maintenance_key': maintenance_key,
+                },
+            ],
+        }
+        project = {
+            'id': 'apk-pdf-1',
+            'excelId': 'apk_xls_1',
+            'projectKey': 'project_apk_test',
+            'name': 'APK Plan.pdf',
+            'excelName': 'APK Plan.xlsx',
+            'date': '2026-12-23T00:00:00Z',
+            'pdfVersion': 'v1',
+            'pdfRevision': '1',
+            'excelRevision': '1',
+            'pdfChecksum': hashlib.sha256(source).hexdigest(),
+            'excelChecksum': hashlib.sha256(workbook).hexdigest(),
+        }
+        snapshot = (project, source, workbook, cloud_projects.manifest_metadata(manifest), manifest, '')
+
+        with (
+            patch.object(cloud_projects, 'cloud_project_reference', return_value=None),
+            patch.object(cloud_projects, 'read_cloud_snapshot', return_value=snapshot) as mock_read,
+        ):
+            resp = self.post(reverse('open_cloud_project', args=['apk-pdf-1']) + '?cloud_key=project_apk_test')
+
+        self.assertEqual(resp.status_code, 200, resp.content[:400])
+        mock_read.assert_called_once_with('apk-pdf-1')
+        new_id = resp.json()['plan']['id']
+        self.assertNotEqual(new_id, old_stub_id)
+        self.assertFalse(PdfPlan.objects.filter(pk=old_stub_id).exists())
+
+        new_plan = PdfPlan.objects.get(pk=new_id)
+        self.assertEqual(new_plan.cloud_key, 'project_apk_test')
+        self.assertEqual(new_plan.cloud_origin, 'apk-pdf-1')
+        self.assertTrue(bool(new_plan.source))
+        self.assertTrue(role.pdf_plans.filter(pk=new_plan.pk).exists())
+        self.assertTrue(
+            PlanEditGrant.objects.filter(
+                cloud_key='project_apk_test',
+                user=self.owner,
+                level=PlanEditGrant.Level.FULL,
+            ).exists()
+        )
+        marker = PdfMarker.objects.get(plan=new_plan, label='Bomba APK')
+        self.assertEqual(marker.maintenance_key, UUID(maintenance_key))
+
+        pdf_resp = self.client.get(reverse('source_pdf', args=[new_plan.pk]))
+        self.assertEqual(pdf_resp.status_code, 200)
+        body = b''.join(pdf_resp.streaming_content)
+        self.assertTrue(body.startswith(b'%PDF-'))
+
+    def test_real_local_unsynced_plan_with_source_remains_protected(self):
+        data = self.create_plan(saved=False)
+        plan = PdfPlan.objects.get(pk=data['id'])
+        self.assertTrue(bool(plan.source))
+        self.assertFalse(plan.cloud_origin)
+        self.assertTrue(cloud_projects._plan_has_protected_local_data(plan))
+
+        source = pdf_upload('remote.pdf').read()
+        workbook = self._workbook_bytes('Hoja 1', 'Remoto')
+        manifest = {
+            'name': 'Remote.pdf',
+            'workbook': 'w1',
+            'workbook_mode': 'imported',
+            'display_settings': {},
+            'sectors': [],
+            'sheets': [
+                {'name': 'Hoja 1', 'is_listing': False, 'is_primary': False, 'listing_order': 0},
+            ],
+            'markers': [],
+        }
+        project = {
+            'id': 'remote-pdf-x',
+            'excelId': 'remote_xls_x',
+            'projectKey': 'project_remote_x',
+            'name': 'Remote.pdf',
+            'excelName': 'Remote.xlsx',
+            'date': '2026-12-23T01:00:00Z',
+            'pdfVersion': 'v1',
+            'pdfRevision': '1',
+            'excelRevision': '1',
+            'pdfChecksum': hashlib.sha256(source).hexdigest(),
+            'excelChecksum': hashlib.sha256(workbook).hexdigest(),
+        }
+        snapshot = (project, source, workbook, cloud_projects.manifest_metadata(manifest), manifest, '')
+
+        with (
+            patch.object(cloud_projects, 'cloud_project_reference', return_value=None),
+            patch.object(cloud_projects, 'read_cloud_snapshot', return_value=snapshot),
+        ):
+            result, warning = cloud_projects.open_cloud_project('remote-pdf-x', self.admin, replace_plan=plan)
+
+        self.assertEqual(result.pk, plan.pk)
+        self.assertEqual(warning, '')
+        self.assertTrue(PdfPlan.objects.filter(pk=plan.pk).exists())
+
+        local_saved = PdfPlan.objects.create(
+            name='LocalSavedOnly.pdf',
+            size=0,
+            imported_by=self.admin,
+            source='',
+            cloud_origin='',
+            cloud_key='project_local_saved_only',
+        )
+        SavedProject.objects.create(pdf_plan=local_saved, name='LocalSavedOnly.pdf', cloud_status='local')
+        self.assertTrue(cloud_projects._plan_has_protected_local_data(local_saved))

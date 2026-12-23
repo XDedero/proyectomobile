@@ -536,12 +536,25 @@ def has_unsynced_local_changes(plan):
     )
 
 
+def _is_empty_cloud_stub(plan):
+    """Metadata-only cloud stub (e.g. created by the APK) with no local PDF, SavedProject, or dirty drafts."""
+    return (
+        not plan.cloud_origin
+        and not plan.source
+        and not SavedProject.objects.filter(pdf_plan=plan).exists()
+        and not plan.drafts.filter(draft_dirty=True).exists()
+    )
+
+
 def _plan_has_protected_local_data(plan):
-    if has_unsynced_local_changes(plan):
-        return True
     if plan.drafts.filter(draft_dirty=True).exists():
         return True
-    if not plan.cloud_origin and not SavedProject.objects.filter(pdf_plan=plan, cloud_status='synced').exists():
+    if _is_empty_cloud_stub(plan):
+        return False
+    if has_unsynced_local_changes(plan):
+        return True
+    has_local_artifact = bool(plan.source) or SavedProject.objects.filter(pdf_plan=plan).exists()
+    if not plan.cloud_origin and has_local_artifact and not SavedProject.objects.filter(pdf_plan=plan, cloud_status='synced').exists():
         return True
     return False
 

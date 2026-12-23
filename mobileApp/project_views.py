@@ -527,23 +527,32 @@ def open_cloud_project(request, pdf_id):
                 cached = next((p for p in PdfPlan.objects.filter(cloud_key=requested_key, draft_of__isnull=True)
                                if can_access_plan(request.user, p)), None)
         if cached:
-            from .cloud_projects import cloud_project_reference, drive_pair_matches, has_unsynced_local_changes, sync_mobile_workbook
-            pending_upload = has_unsynced_local_changes(cached)
-            if pending_upload:
-                plan, warning = cached, ''
-            elif cached.cloud_origin == pdf_id and not cached.cloud_snapshot and (
-                (cached.cloud_base_state or {}).get('drive_checksums')
-                or (cached.cloud_base_state or {}).get('drive_pair')
-                or cached.cloud_workbook_version
-            ):
-                remote = cloud_project_reference(pdf_id)
-                if remote and remote.get('excelId') and drive_pair_matches(cached, remote):
-                    sync_mobile_workbook(cached, request.user)
+            from .cloud_projects import (
+                _is_empty_cloud_stub,
+                cloud_project_reference,
+                drive_pair_matches,
+                has_unsynced_local_changes,
+                sync_mobile_workbook,
+            )
+            if _is_empty_cloud_stub(cached):
+                plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
+            else:
+                pending_upload = has_unsynced_local_changes(cached)
+                if pending_upload:
                     plan, warning = cached, ''
+                elif cached.cloud_origin == pdf_id and not cached.cloud_snapshot and (
+                    (cached.cloud_base_state or {}).get('drive_checksums')
+                    or (cached.cloud_base_state or {}).get('drive_pair')
+                    or cached.cloud_workbook_version
+                ):
+                    remote = cloud_project_reference(pdf_id)
+                    if remote and remote.get('excelId') and drive_pair_matches(cached, remote):
+                        sync_mobile_workbook(cached, request.user)
+                        plan, warning = cached, ''
+                    else:
+                        plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
                 else:
                     plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
-            else:
-                plan, warning = restore(pdf_id, request.user, replace_plan=cached, merge_duplicates=True)
         else:
             plan, warning = restore(pdf_id, request.user, merge_duplicates=True)
         if not plan.auto_save:
