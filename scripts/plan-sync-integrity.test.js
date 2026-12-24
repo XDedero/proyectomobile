@@ -428,3 +428,40 @@ test('libraryRows keeps unsynced error plans without cloud_origin visible and re
     assert.ok(!rows.some(r => r.name === 'Deleted Cloud'));
     assert.match(wfSrc, /if \(response\.status === 404\)\s*\{\s*if \(\['pending', 'error'\]\.includes\(plan\.cloud_status\)\s*\|\| window\.relOffline\?\.liveSending \|\| plan\._fromOfflineCache\)/);
 });
+
+test('pdf-workflow sorts button list numerically ascending then natural text and omits sheet name', () => {
+    const pdfWfSrc = fs.readFileSync(path.join(staticDir, 'pdf-workflow.js'), 'utf8');
+    const normSrc = extractFunction(pdfWfSrc, 'function normalizeSearchText(');
+    const parseSrc = extractFunction(pdfWfSrc, 'function parseNumericLabel(');
+    const compareSrc = extractFunction(pdfWfSrc, 'function compareMarkers(');
+    const renderSrc = extractFunction(pdfWfSrc, 'function renderMarkerList(');
+    const ctx = { Number, String };
+    vm.runInNewContext(`${normSrc}\n${parseSrc}\n${compareSrc}`, ctx);
+    const sample = [
+        { id: 1, label: '30' },
+        { id: 2, label: '' },
+        { id: 3, label: 'Bomba 10' },
+        { id: 4, label: '48' },
+        { id: 5, label: '24' },
+        { id: 6, label: 'Bomba 2' },
+        { id: 7, label: '100' },
+        { id: 8, label: '5' },
+        { id: 9, label: '' },
+    ];
+    const sorted = [...sample].sort(ctx.compareMarkers).map(m => `${m.id}:${m.label}`);
+    assert.deepEqual(sorted, [
+        '8:5',
+        '5:24',
+        '1:30',
+        '4:48',
+        '7:100',
+        '6:Bomba 2',
+        '3:Bomba 10',
+        '2:',
+        '9:',
+    ]);
+    assert.doesNotMatch(renderSrc, /Sin hoja/);
+    assert.doesNotMatch(renderSrc, /sheet_name/);
+    assert.doesNotMatch(renderSrc, /source_sheet/);
+    assert.match(renderSrc, /pdf-marker-item-category/);
+});
