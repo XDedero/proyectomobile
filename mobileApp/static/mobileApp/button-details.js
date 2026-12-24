@@ -442,23 +442,10 @@
         try {
             const result = await request(context.button.details_url, data);
             if (!isCurrent(context)) return;
-            if (result._queued_offline && context.data) {
-                context.data = {
-                    ...context.data,
-                    ...result,
-                    descriptions: result.descriptions ?? context.data.descriptions,
-                    maintenance_defects: result.maintenance_defects ?? context.data.maintenance_defects,
-                    defect_recipient_options: context.data.defect_recipient_options || result.defect_recipient_options || [],
-                    locked_repairs: context.data.locked_repairs || result.locked_repairs || [],
-                };
-            } else {
-                context.data = result;
-            }
+            context.data = result;
             context.editing = !finish;
             context.options.onSaved(result.button);
-            status(result._queued_offline
-                ? 'Cambios guardados en segundo plano · Se subirán automáticamente al recuperar conexión.'
-                : isLiveAutoSave() ? 'Cambios guardados.' : 'Cambios guardados. Pulsa «Guardar plano» para publicarlos.');
+            status(isLiveAutoSave() ? 'Cambios guardados.' : 'Cambios guardados. Pulsa «Guardar plano» para publicarlos.');
         } catch (error) { if (isCurrent(context)) status(error.message, true); }
         finally {
             context.saving = false;

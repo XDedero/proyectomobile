@@ -395,7 +395,7 @@
             positionAutoSaveBar();
             if (wasOffline || window.relOffline?.offline) {
                 finishAutoSaveBar(jobId, 'offline', {
-                    detail: 'Guardado en segundo plano · Se subirá al recuperar señal',
+                    detail: 'Sin conexión · Pendiente de subir a la nube',
                     elapsedMs: performance.now() - startedAt,
                     hideAfterMs: 4000,
                 });
@@ -514,7 +514,6 @@
         renderUploadProgress();
         if (!active) return;
         const saveState = saving ? 'Guardando…'
-            : window.relOffline?.hasPendingForPlan?.(active.plan) ? 'Cambios guardados en segundo plano · Esperando conexión'
             : active.plan._saveRequestError ? 'Error al guardar en la nube'
             : active.plan.cloud_status === 'pending' ? 'Subiendo a la nube…'
             : active.plan.cloud_status === 'synced' ? 'Auto guardado · En la nube'
@@ -676,8 +675,7 @@
             const plan = current?.plan;
             if (!plan || !plan.auto_save || plan.is_draft || document.hidden || !navigator.onLine
                 || current.isBusy?.() || saving || deleting
-                || window.relOffline?.liveSending || window.relOffline?.hasPendingForPlan?.(plan)
-                || window.planSectors?.editing
+                || window.relOffline?.liveSending || window.planSectors?.editing
                 || current.viewer?.pointers?.size || (current.areaPanel && !current.areaPanel.hidden)) return;
             const epoch = editEpoch;
             const known = plan._liveRevision ?? plan.live_revision ?? '';
@@ -743,11 +741,7 @@
         }
         const current = active;
         const plan = current?.plan;
-        if (window.relOffline?.hasPending?.()) {
-            await window.relOffline.flushPending().catch(() => {});
-        }
-        if (!plan || plan.is_draft || saving || deleting || current.isBusy?.() || window.planSectors?.editing
-                || window.relOffline?.hasPendingForPlan?.(plan)) {
+        if (!plan || plan.is_draft || saving || deleting || current.isBusy?.() || window.planSectors?.editing) {
             cloudSyncing = false;
             return;
         }
@@ -808,14 +802,10 @@
     });
     window.addEventListener('live-plan-synced', ({ detail }) => {
         const plan = active?.plan;
-        if (!plan) return;
-        const matches = typeof detail === 'string'
-            ? plan.detail_url === detail
-            : Boolean(detail && ((detail.cloudKey && plan.cloud_key === detail.cloudKey) || (detail.detailUrl && plan.detail_url === detail.detailUrl)));
-        if (!matches) return;
+        if (!plan || plan.detail_url !== detail) return;
         editEpoch++;
         if (active) active.plan._liveRevision = null;
-        status('Cambios subidos a la nube · Auto guardado');
+        status('Auto guardado');
         update();
         receiveChanges();
     });
@@ -1197,7 +1187,6 @@
         if (Boolean(plan._projectDirty)) return true;
         if (Boolean(plan._fromOfflineCache)) return true;
         if (Boolean(window.relOffline?.liveSending)) return true;
-        if (Boolean(window.relOffline?.hasPendingForPlan?.(plan))) return true;
         const offlineState = await window.relOffline?.state?.().catch(() => null);
         const rows = Array.isArray(offlineState?.rows) ? offlineState.rows : [];
         const planKey = plan.cloud_key || '';
@@ -1288,7 +1277,7 @@
                     }
                     if (!currentPlan.saved_at && !currentPlan.cloud_origin) continue;
                     if (['pending', 'error'].includes(currentPlan.cloud_status)) continue;
-                    if (window.relOffline?.liveSending || currentPlan._fromOfflineCache || window.relOffline?.hasPendingForPlan?.(currentPlan)) continue;
+                    if (window.relOffline?.liveSending || currentPlan._fromOfflineCache) continue;
                     await removeMatchingDownloads(copy => matchesDevice({
                         kind: 'pdf',
                         plan_id: currentPlan.original_plan_id || currentPlan.id,

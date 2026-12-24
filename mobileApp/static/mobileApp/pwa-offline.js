@@ -1,25 +1,10 @@
-/* Account-scoped offline read-only cache, persistent live outbox, and 10s edit-outage dialog. */
+/* Account-scoped offline read-only cache and direct cloud mutation transport. */
 (() => {
     const nativeFetch = window.fetch.bind(window), DB = 'reloncavi-offline-v1';
     const MiB = 1024 * 1024, maxFile = 40 * MiB, maxDownloads = 240 * MiB;
     const OFFLINE_ERROR = 'Sin conexión con la nube. Verifica tu señal e intenta nuevamente.';
-    const OFFLINE_MODAL_THRESHOLD_MS = 10_000;
-    const LIVE_JSON_TIMEOUT_MS = 12_000;
-    const LIVE_UPLOAD_TIMEOUT_MS = 45_000;
-    const REPLAY_JSON_TIMEOUT_MS = 30_000;
-    const REPLAY_UPLOAD_TIMEOUT_MS = 60_000;
-    const OUTBOX_RETRY_MS = 5_000;
     const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('reloncavi-account') : null;
     let account = null, unavailable = false, disconnected = !navigator.onLine, liveSending = 0;
-    let offlineSince = navigator.onLine ? null : Date.now();
-    let outageModalShown = false;
-    let offlineEditTimer = null;
-    let lastPlanEditAt = 0;
-    let pendingOpsCache = [];
-    let flushingOutbox = false;
-    let outboxFlushTimer = null;
-    let outboxSeq = 0;
-    let tempMarkerCounter = 0;
     const emit = () => window.dispatchEvent(new Event('pwa-state-changed'));
     const opening = new Promise((resolve, reject) => {
         const request = indexedDB.open(DB, 3);
@@ -81,77 +66,12 @@
         });
     }
 
-    function summarizeOutboxRow(row) {
-        return {
-            key: row.key,
-            seq: row.seq || 0,
-            user: row.user,
-            kind: row.kind,
-            token: row.token,
-            entity: row.entity || row.cloud_key || '',
-            cloud_key: row.cloud_key || '',
-            cloud_origin: row.cloud_origin || '',
-            plan_id: row.plan_id ?? null,
-            original_plan_id: row.original_plan_id ?? row.plan_id ?? null,
-            detail_url: row.detail_url || '',
-            workbook_id: row.workbook_id ?? null,
-            tempMarkerId: row.tempMarkerId ?? null,
-            edits: Array.isArray(row.edits) ? row.edits : null,
-            operations: Array.isArray(row.operations) ? row.operations : null,
-            state: row.state || 'pending',
-            createdAt: row.createdAt || 0,
-        };
-    }
-
-    async function refreshPendingOpsCache() {
-        const db = await opening;
-        if (!db || !db.objectStoreNames.contains('outbox')) {
-            pendingOpsCache = [];
-            return pendingOpsCache;
-        }
-        try {
-            const rows = await all('outbox');
-            const live = (Array.isArray(rows) ? rows : [])
-                .filter(row => row && row.kind === 'live-op' && row.state !== 'done')
-                .sort((a, b) => (a.seq || 0) - (b.seq || 0));
-            outboxSeq = live.reduce((max, row) => Math.max(max, Number(row.seq) || 0), outboxSeq);
-            pendingOpsCache = live.map(summarizeOutboxRow);
-        } catch (_) {
-            // Preserve the last known pending operations on transient IndexedDB errors.
-        }
-        return pendingOpsCache;
-    }
-
-    function hasPendingForAccount() {
-        return Boolean(account && pendingOpsCache.some(op => op.user === account.id && op.state !== 'done'));
-    }
-
-    function hasPendingForPlan(plan) {
-        if (!plan || !account) return false;
-        const planKey = plan.cloud_key || '';
-        const planId = plan.original_plan_id ?? plan.id;
-        return pendingOpsCache.some(op => {
-            if (op.user !== account.id || op.state === 'done') return false;
-            if (planKey && op.cloud_key && op.cloud_key === planKey) return true;
-            if (!planKey && planId != null && op.original_plan_id != null && String(op.original_plan_id) === String(planId)) return true;
-            return false;
-        });
-    }
-
     async function purgeLegacyOutbox() {
         const db = await opening;
         if (!db || !db.objectStoreNames.contains('outbox')) return;
-        const rows = await all('outbox').catch(() => []);
-        const staleKeys = (Array.isArray(rows) ? rows : [])
-            .filter(row => row && row.kind !== 'live-op')
-            .map(row => row.key);
-        if (staleKeys.length) {
-            await updateStores(['outbox'], tx => {
-                const store = tx.objectStore('outbox');
-                for (const rowKey of staleKeys) store.delete(rowKey);
-            }).catch(() => {});
-        }
-        await refreshPendingOpsCache();
+        await updateStores(['outbox'], tx => {
+            tx.objectStore('outbox').clear();
+        }).catch(() => {});
     }
 
     async function purgeTransientCaches(owner) {
@@ -199,23 +119,13 @@
         await purgeLegacyOutbox();
         await purgeTransientCaches(account?.id);
         emit();
-        if (navigator.onLine && hasPendingForAccount()) scheduleOutboxFlush(500);
     }).catch(() => {});
 
     channel?.addEventListener('message', event => {
         if (event.data === 'downloads') window.dispatchEvent(new Event('pwa-downloads-changed'));
-        else if (event.data === 'outbox') {
-            refreshPendingOpsCache().then(() => {
-                emit();
-                if (navigator.onLine && hasPendingForAccount()) scheduleOutboxFlush(800);
-            }).catch(() => {});
-        } else if (event.data && typeof event.data === 'object' && event.data.type === 'catalog-changed') {
+        else if (event.data && typeof event.data === 'object' && event.data.type === 'catalog-changed') {
             window.dispatchEvent(new CustomEvent('pwa-catalog-changed', { detail: event.data }));
-        } else get('meta', 'session').then(async row => {
-            account = row?.user || null;
-            await refreshPendingOpsCache();
-            emit();
-        }).catch(() => {});
+        } else get('meta', 'session').then(row => { account = row?.user || null; emit(); }).catch(() => {});
     });
 
     function samePlanIdentity(a, b) {
@@ -418,20 +328,16 @@
         const data = await response.clone().json();
         const previous = account?.id;
         account = data.user || null;
-        const resetUser = !account || (previous && previous !== account.id);
-        const stores = resetUser ? ['meta', 'reads', 'readinfo', 'downloads', 'downloadFiles', 'outbox'] : ['meta'];
-        await updateStores(stores, tx => {
-            if (resetUser) tx.objectStore('outbox').clear();
+        await updateStores(['meta', 'reads', 'readinfo', 'downloads', 'downloadFiles', 'outbox'], tx => {
+            tx.objectStore('outbox').clear();
             if (account) tx.objectStore('meta').put({ key: 'session', user: account });
             else tx.objectStore('meta').delete('session');
-            if (resetUser) {
+            if (!account || (previous && previous !== account.id)) {
                 for (const store of ['reads', 'readinfo', 'downloads', 'downloadFiles']) tx.objectStore(store).clear();
             }
         });
-        await refreshPendingOpsCache();
         channel?.postMessage('session');
         emit();
-        if (account && navigator.onLine && hasPendingForAccount()) scheduleOutboxFlush(400);
     }
 
     async function remember(url, response, owner) {
@@ -465,7 +371,7 @@
                 if (btn) {
                     return offlineResponse({
                         name: btn.label || '', color: btn.button_color || '',
-                        can_edit: Boolean(btn.can_edit && activePlan.permissions?.can_change_plan && !activePlan._fromOfflineCache),
+                        can_edit: false,
                         show_description: Boolean(btn.show_description),
                         maintenance: btn.maintenance || null, maintenance_required: Boolean(btn.maintenance_required),
                         descriptions: btn.descriptions || [], latest_maintenance: null,
@@ -517,480 +423,18 @@
         return false;
     }
 
-    function ensureOfflineModal() {
-        let dialog = document.getElementById('offlineCloudLossDialog');
-        if (dialog) return dialog;
-        dialog = document.createElement('dialog');
-        dialog.id = 'offlineCloudLossDialog';
-        dialog.className = 'app-confirm offline-cloud-loss-dialog';
-        dialog.setAttribute('aria-labelledby', 'offlineCloudLossTitle');
-        dialog.setAttribute('aria-describedby', 'offlineCloudLossBody');
-        dialog.innerHTML = `<h2 id="offlineCloudLossTitle">Sin conexión con la nube</h2>
-            <div id="offlineCloudLossBody">
-                <p>La aplicación lleva más de 10 segundos sin conexión con el servidor. Los cambios que estás realizando en este plano se guardarán en segundo plano en este dispositivo y se subirán automáticamente a la nube apenas se recupere la señal.</p>
-                <p class="small text-secondary mb-0">Mantén esta pestaña o vuelve a abrir la app cuando tengas señal para completar el envío.</p>
-            </div>
-            <form method="dialog" class="app-confirm-actions">
-                <button type="submit" class="btn btn-primary" value="ok" autofocus>Entendido</button>
-            </form>`;
-        dialog.addEventListener('close', () => {
-            dialog.remove();
-        });
-        return dialog;
-    }
-
-    function showOfflineModal() {
-        const dialog = ensureOfflineModal();
-        const parent = document.querySelector('.modal.show') || document.body;
-        if (dialog.parentElement !== parent) parent.append(dialog);
-        if (!dialog.open) dialog.showModal();
-    }
-
-    function closeOfflineModal() {
-        const dialog = document.getElementById('offlineCloudLossDialog');
-        if (dialog?.open) dialog.close('reconnected');
-    }
-
-    function isActivelyEditingPlan(now = Date.now()) {
-        const active = window.projectWorkspace?.active;
-        if (!active?.plan) return false;
-        if (now - lastPlanEditAt <= 15_000) return true;
-        if (liveSending > 0) return true;
-        if (active.viewer?.placing || active.viewer?.moving) return true;
-        if (window.planSectors?.editing) return true;
-        const editor = window.workbookEditor;
-        if (editor?.visible && editor?.canEdit && (editor.hasUnsavedChanges || editor.activeEdit || editor.formulaDirty)) return true;
-        const detailsModal = document.getElementById('buttonDetailsModal');
-        const detailsSave = document.getElementById('buttonDetailsSave');
-        if (detailsModal?.classList?.contains('show') && detailsSave && !detailsSave.hidden) return true;
-        const newBtnModal = document.getElementById('newPlanButtonModal');
-        if (newBtnModal?.classList?.contains('show')) return true;
-        return false;
-    }
-
-    function evaluateOfflineEditModal({ fromMutation = false, now = Date.now() } = {}) {
-        if (fromMutation) lastPlanEditAt = now;
-        if (outageModalShown || offlineSince === null) return false;
-        const activePlan = window.projectWorkspace?.active?.plan;
-        if (!activePlan) return false;
-        if (!fromMutation && !isActivelyEditingPlan(now)) return false;
-        const elapsed = now - offlineSince;
-        if (elapsed >= OFFLINE_MODAL_THRESHOLD_MS) {
-            if (offlineEditTimer) { clearTimeout(offlineEditTimer); offlineEditTimer = null; }
-            outageModalShown = true;
-            showOfflineModal();
-            return true;
-        }
-        if (!offlineEditTimer) {
-            const waitMs = Math.max(0, OFFLINE_MODAL_THRESHOLD_MS - elapsed);
-            offlineEditTimer = setTimeout(() => {
-                offlineEditTimer = null;
-                const currentPlan = window.projectWorkspace?.active?.plan;
-                if (offlineSince !== null && (Date.now() - offlineSince) >= OFFLINE_MODAL_THRESHOLD_MS
-                        && !outageModalShown && currentPlan
-                        && (isActivelyEditingPlan(Date.now()) || hasPendingForPlan(currentPlan))) {
-                    outageModalShown = true;
-                    showOfflineModal();
-                }
-            }, waitMs);
-        }
-        return false;
-    }
-
-    function markDisconnected(sinceTs = Date.now()) {
-        disconnected = true;
-        offlineSince = offlineSince === null ? sinceTs : Math.min(offlineSince, sinceTs);
-        emit();
-        evaluateOfflineEditModal({ fromMutation: false });
-    }
-
-    function markConnected() {
-        disconnected = false;
-        offlineSince = null;
-        outageModalShown = false;
-        if (offlineEditTimer) { clearTimeout(offlineEditTimer); offlineEditTimer = null; }
-        closeOfflineModal();
-        emit();
-    }
-
-    function parseMutationPayload(body, contentType) {
-        if (!body) return null;
-        if (typeof body === 'string') {
-            if (contentType.includes('application/json') || /^[\s]*[\[{]/.test(body)) {
-                try { return JSON.parse(body); } catch (_) { return null; }
-            }
-            return null;
-        }
-        if (typeof FormData !== 'undefined' && body instanceof FormData) {
-            const placement = body.get('placement');
-            if (typeof placement === 'string') {
-                try { return JSON.parse(placement); } catch (_) { return null; }
-            }
-            const obj = {};
-            for (const [k, v] of body.entries()) {
-                if (typeof v === 'string') obj[k] = v;
-            }
-            return obj;
-        }
-        return null;
-    }
-
-    function nextTempMarkerId() {
-        return -(Date.now() * 1000 + (++tempMarkerCounter % 1000));
-    }
-
-    function buildOptimisticLiveResponse(url, plan, payload, op) {
-        const pathname = url.pathname;
-        let match;
-        if ((match = /^\/api\/pdf\/plans\/(\d+)\/markers\/$/.exec(pathname))) {
-            const tempId = op.tempMarkerId;
-            const categoryId = payload?.category_id ? Number(payload.category_id) : null;
-            const category = (plan.button_categories || []).find(item => String(item.id) === String(payload?.category_id));
-            const marker = {
-                id: tempId,
-                page: Number(payload?.page) || 1,
-                x: Number(payload?.x) || 0.5,
-                y: Number(payload?.y) || 0.5,
-                label: payload?.label || payload?.name || '',
-                sector_id: payload?.sector_id ?? '',
-                category_id: categoryId || null,
-                category_name: category?.name || '',
-                button_color: payload?.button_color || '',
-                button_scale: 1,
-                show_description: Boolean(payload?.show_description),
-                descriptions: Array.isArray(payload?.descriptions) ? payload.descriptions : null,
-                maintenance: payload?.maintenance || null,
-                maintenance_required: Boolean(category?.maintenance_required),
-                has_maintenance_defects: Boolean(payload?.maintenance_defects?.length),
-                has_unscheduled_maintenance_result: false,
-                has_area: false,
-                area_shape: 'ellipse',
-                area_radius_x: null,
-                area_radius_y: null,
-                area_color: 'rgba(59, 130, 246, 0.25)',
-                sheet_name: payload?.sheet || '',
-                source_sheet: payload?.source_sheet || '',
-                workbook: null,
-                can_edit: true,
-                details_url: `/api/buttons/pdf/${tempId}/details/`,
-                update_url: `/api/pdf/markers/${tempId}/`,
-                delete_url: `/api/pdf/markers/${tempId}/delete/`,
-                assign_url: `/api/pdf/markers/${tempId}/workbook/`,
-                _queued_offline: true,
-            };
-            return new Response(JSON.stringify({ marker, _queued_offline: true }), {
-                status: 201,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        if ((match = /^\/api\/pdf\/markers\/(-?\d+)\/$/.exec(pathname))) {
-            const id = Number(match[1]);
-            const existing = (plan.markers || []).find(item => item.id === id) || { id };
-            const merged = { ...existing, ...(payload || {}), id, _queued_offline: true };
-            return new Response(JSON.stringify({ marker: merged, _queued_offline: true }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        if (/^\/api\/pdf\/markers\/(-?\d+)\/delete\/$/.test(pathname)) {
-            return new Response(JSON.stringify({ deleted: true, _queued_offline: true }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        if ((match = /^\/api\/pdf\/markers\/(-?\d+)\/workbook\/$/.exec(pathname))) {
-            const id = Number(match[1]);
-            const existing = (plan.markers || []).find(item => item.id === id) || { id };
-            return new Response(JSON.stringify({ marker: { ...existing, _queued_offline: true }, _queued_offline: true }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        if ((match = /^\/api\/buttons\/pdf\/(-?\d+)\/details\/$/.exec(pathname))) {
-            const id = Number(match[1]);
-            const existing = (plan.markers || []).find(item => item.id === id) || { id };
-            const merged = { ...existing, id, _queued_offline: true };
-            if (payload && 'name' in payload) merged.label = String(payload.name ?? '').trim();
-            if (payload && 'color' in payload) merged.button_color = payload.color || '';
-            if (payload && 'show_description' in payload) merged.show_description = Boolean(payload.show_description);
-            if (payload && 'descriptions' in payload) merged.descriptions = payload.descriptions;
-            if (payload && 'maintenance' in payload) merged.maintenance = payload.maintenance;
-            if (payload && 'maintenance_defects' in payload) {
-                merged.has_maintenance_defects = Boolean(payload.maintenance_defects?.length);
-            }
-            return new Response(JSON.stringify({
-                name: merged.label || '',
-                color: merged.button_color || '',
-                can_edit: true,
-                show_description: Boolean(merged.show_description),
-                maintenance: merged.maintenance ?? null,
-                maintenance_required: Boolean(merged.maintenance_required),
-                descriptions: Array.isArray(merged.descriptions) ? merged.descriptions : existing.descriptions || [],
-                latest_maintenance: null,
-                maintenance_defects: Array.isArray(payload?.maintenance_defects) ? payload.maintenance_defects : (existing.maintenance_defects || []),
-                locked_repairs: [],
-                defect_recipient_options: [],
-                button: merged,
-                _queued_offline: true,
-            }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        if (/^\/api\/projects\/pdf\/\d+\/sectors\/$/.test(pathname)) {
-            const current = Array.isArray(plan.sectors) ? [...plan.sectors] : [];
-            let nextSectors = current;
-            if (payload?.action === 'save' && payload.sector) {
-                const idx = current.findIndex(item => item.id === payload.sector.id);
-                if (idx >= 0) nextSectors[idx] = payload.sector;
-                else nextSectors.push(payload.sector);
-            } else if (payload?.action === 'delete' && payload.id) {
-                nextSectors = current.filter(item => item.id !== payload.id);
-            }
-            return new Response(JSON.stringify({ sectors: nextSectors, _queued_offline: true }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        if (/^\/api\/projects\/pdf\/\d+\/display\/$/.test(pathname)) {
-            return new Response(JSON.stringify({
-                display_settings: payload?.display_settings || plan.display_settings || {},
-                ...(payload && 'button_scale' in payload ? { button_scale: payload.button_scale } : {}),
-                _queued_offline: true,
-            }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        if (/^\/api\/pdf\/plans\/\d+\/update\/$/.test(pathname)) {
-            return new Response(JSON.stringify({
-                name: String(payload?.name ?? plan.name ?? '').trim(),
-                _queued_offline: true,
-            }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        if ((match = /^\/api\/pdf\/workbooks\/(\d+)\/save\/$/.exec(pathname))) {
-            const workbookId = Number(match[1]);
-            const meta = window.workbookEditor?.metadata || {};
-            return new Response(JSON.stringify({
-                ...meta,
-                id: workbookId,
-                offline_pending: true,
-                _queued_offline: true,
-            }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-            });
-        }
-        return new Response(JSON.stringify({
-            workbook: plan.workbook || null,
-            workbook_mode: plan.workbook_mode || '',
-            sheet_options: plan.sheet_options || [],
-            button_categories: plan.button_categories || [],
-            listings: plan.listings || [],
-            listing: plan.listing || null,
-            binding_counts: plan.binding_counts || {},
-            _queued_offline: true,
-        }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json', 'X-Reloncavi-Offline-Queued': '1' },
-        });
-    }
-
-    async function enqueueLiveOp({ url, bodyBlob, contentType, plan, token, payload }) {
-        const owner = appState.user?.id || account?.id;
+    async function sendLive(url, request, plan) {
+        const owner = appState.user?.id;
         if (!owner) throw new Error('Inicia sesión para guardar los cambios en la nube.');
-        const isCreateMarker = /^\/api\/pdf\/plans\/\d+\/markers\/$/.test(url.pathname);
-        const wbMatch = /^\/api\/pdf\/workbooks\/(\d+)\/save\/$/.exec(url.pathname);
-        const seq = ++outboxSeq;
-        const tempMarkerId = isCreateMarker ? nextTempMarkerId() : null;
-        const op = {
-            key: `live|${owner}|${seq}|${token}`,
-            seq,
-            kind: 'live-op',
-            user: owner,
-            token,
-            url: url.pathname + url.search,
-            contentType: contentType || '',
-            body: bodyBlob,
-            live_plan: `${plan.kind}/${plan.cloud_key}`,
-            entity: plan.cloud_key,
-            cloud_key: plan.cloud_key,
-            cloud_origin: plan.cloud_origin || '',
-            plan_id: plan.id,
-            original_plan_id: plan.original_plan_id || plan.id,
-            detail_url: plan.published_detail_url || plan.detail_url || '',
-            workbook_id: wbMatch ? Number(wbMatch[1]) : null,
-            tempMarkerId,
-            edits: wbMatch && Array.isArray(payload?.edits) ? payload.edits : null,
-            operations: wbMatch && Array.isArray(payload?.operations) ? payload.operations : null,
-            markerHint: isCreateMarker && payload ? {
-                page: Number(payload.page) || 1,
-                x: Number(payload.x) || 0,
-                y: Number(payload.y) || 0,
-            } : null,
-            state: 'pending',
-            createdAt: Date.now(),
-        };
-        await storage('outbox', 'readwrite', store => store.put(op));
-        pendingOpsCache.push(summarizeOutboxRow(op));
-        channel?.postMessage('outbox');
-        emit();
-        return op;
-    }
-
-    async function removeOutboxOp(opKey) {
-        await storage('outbox', 'readwrite', store => store.delete(opKey)).catch(() => {});
-        pendingOpsCache = pendingOpsCache.filter(item => item.key !== opKey);
-        channel?.postMessage('outbox');
-        emit();
-    }
-
-    function rewriteTempMarkerIdInValue(value, oldId, newId) {
-        if (typeof value === 'string') {
-            return value
-                .replaceAll(`/markers/${oldId}/`, `/markers/${newId}/`)
-                .replaceAll(`/buttons/pdf/${oldId}/details/`, `/buttons/pdf/${newId}/details/`);
-        }
-        return value;
-    }
-
-    function rewriteTempMarkerInLivePlan(cloudKey, oldId, newId, serverMarker = null) {
-        const activePlan = window.projectWorkspace?.active?.plan;
-        if (!activePlan || activePlan.cloud_key !== cloudKey) return;
-        const marker = (activePlan.markers || []).find(item => item.id === oldId);
-        if (!marker) return;
-        if (serverMarker && typeof serverMarker === 'object') {
-            Object.assign(marker, serverMarker, { _queued_offline: false });
-        } else {
-            marker.id = newId;
-            marker.details_url = `/api/buttons/pdf/${newId}/details/`;
-            marker.update_url = `/api/pdf/markers/${newId}/`;
-            marker.delete_url = `/api/pdf/markers/${newId}/delete/`;
-            marker.assign_url = `/api/pdf/markers/${newId}/workbook/`;
-            marker._queued_offline = false;
-        }
-        window.projectWorkspace?.active?.refresh?.();
-    }
-
-    async function rewriteTempMarkerInOutbox(cloudKey, oldId, newId, serverMarker = null) {
-        const db = await opening;
-        if (!db || !oldId || !newId || oldId === newId) return;
-        const rows = (await all('outbox').catch(() => []))
-            .filter(row => row && row.kind === 'live-op' && row.cloud_key === cloudKey);
-        const updatedRows = [];
-        for (const row of rows) {
-            let changed = false;
-            const nextUrl = rewriteTempMarkerIdInValue(row.url, oldId, newId);
-            if (nextUrl !== row.url) { row.url = nextUrl; changed = true; }
-            if (row.body instanceof Blob && (row.contentType || '').includes('application/json')) {
-                try {
-                    const text = await row.body.text();
-                    const parsed = JSON.parse(text);
-                    if (parsed && Number(parsed.button_id) === Number(oldId)) {
-                        parsed.button_id = newId;
-                        row.body = new Blob([JSON.stringify(parsed)], { type: row.contentType });
-                        changed = true;
-                    }
-                } catch (_) {}
-            }
-            if (changed) updatedRows.push(row);
-        }
-        if (updatedRows.length) {
-            await updateStores(['outbox'], tx => {
-                const store = tx.objectStore('outbox');
-                for (const row of updatedRows) store.put(row);
-            }).catch(() => {});
-            await refreshPendingOpsCache();
-        }
-        rewriteTempMarkerInLivePlan(cloudKey, oldId, newId, serverMarker);
-    }
-
-    async function rewriteWorkbookRevisionInOutbox(workbookId, nextRevision) {
-        if (!workbookId || typeof nextRevision !== 'number') return;
-        const rows = (await all('outbox').catch(() => []))
-            .filter(row => row && row.kind === 'live-op' && row.workbook_id === workbookId);
-        const changed = [];
-        for (const row of rows) {
-            if (!(row.body instanceof Blob)) continue;
-            try {
-                const parsed = JSON.parse(await row.body.text());
-                if (parsed && typeof parsed.revision === 'number' && parsed.revision !== nextRevision) {
-                    parsed.revision = nextRevision;
-                    row.body = new Blob([JSON.stringify(parsed)], { type: row.contentType || 'application/json' });
-                    changed.push(row);
-                }
-            } catch (_) {}
-        }
-        if (changed.length) {
-            await updateStores(['outbox'], tx => {
-                const store = tx.objectStore('outbox');
-                for (const row of changed) store.put(row);
-            }).catch(() => {});
-        }
-    }
-
-    async function rewritePlanIdInOutbox(cloudKey, oldPlanId, newPlanId, newWorkbookId = null) {
-        const rows = (await all('outbox').catch(() => []))
-            .filter(row => row && row.kind === 'live-op' && row.cloud_key === cloudKey);
-        const changed = [];
-        for (const row of rows) {
-            let dirty = false;
-            if (oldPlanId && newPlanId && oldPlanId !== newPlanId) {
-                const nextUrl = row.url
-                    .replace(`/api/pdf/plans/${oldPlanId}/`, `/api/pdf/plans/${newPlanId}/`)
-                    .replace(`/api/projects/pdf/${oldPlanId}/`, `/api/projects/pdf/${newPlanId}/`);
-                if (nextUrl !== row.url) { row.url = nextUrl; dirty = true; }
-                row.plan_id = newPlanId;
-                row.original_plan_id = newPlanId;
-                row.detail_url = `/api/pdf/plans/${newPlanId}/`;
-                dirty = true;
-            }
-            if (newWorkbookId && row.workbook_id && row.workbook_id !== newWorkbookId) {
-                const nextUrl = row.url.replace(`/api/pdf/workbooks/${row.workbook_id}/`, `/api/pdf/workbooks/${newWorkbookId}/`);
-                if (nextUrl !== row.url) {
-                    row.url = nextUrl;
-                    row.workbook_id = newWorkbookId;
-                    dirty = true;
-                }
-            }
-            if (dirty) changed.push(row);
-        }
-        if (changed.length) {
-            await updateStores(['outbox'], tx => {
-                const store = tx.objectStore('outbox');
-                for (const row of changed) store.put(row);
-            }).catch(() => {});
-            await refreshPendingOpsCache();
-        }
-    }
-
-    function scheduleOutboxFlush(delayMs = OUTBOX_RETRY_MS) {
-        if (outboxFlushTimer || !hasPendingForAccount()) return;
-        outboxFlushTimer = setTimeout(() => {
-            outboxFlushTimer = null;
-            if (navigator.onLine && hasPendingForAccount()) flushOutbox().catch(() => {});
-        }, delayMs);
-    }
-
-    async function ensureCsrfCookie() {
-        if (typeof csrfToken === 'function' && csrfToken()) return;
-        await nativeFetch('/api/auth/session/', { credentials: 'same-origin', cache: 'no-store' }).catch(() => null);
-    }
-
-    async function sendLive(url, bodyBlob, contentType, livePlan, token, { timeoutMs = LIVE_JSON_TIMEOUT_MS, extraHeaders = null } = {}) {
-        const owner = appState.user?.id || account?.id;
-        if (!owner) throw new Error('Inicia sesión para guardar los cambios en la nube.');
-        const headers = new Headers(extraHeaders || undefined);
-        if (contentType) headers.set('Content-Type', contentType);
-        headers.set('X-CSRFToken', typeof csrfToken === 'function' ? csrfToken() : '');
+        const token = newToken();
+        const headers = new Headers(request.headers);
+        headers.set('X-CSRFToken', csrfToken());
         headers.set('X-Reloncavi-Expected-User', String(owner));
-        headers.set('X-Live-Plan', livePlan);
+        headers.set('X-Live-Plan', `${plan.kind}/${plan.cloud_key}`);
         headers.set('X-Live-Token', token);
+        const bodyBlob = request.body ? await request.blob() : null;
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const timer = setTimeout(() => controller.abort(), 45_000);
         try {
             const response = await nativeFetch(url.pathname + url.search, {
                 method: 'POST', credentials: 'same-origin', headers,
@@ -1000,170 +444,26 @@
                 throw Object.assign(new Error(OFFLINE_ERROR), { isNetworkError: true });
             }
             if (response.ok && response.headers.get('X-Live-Applied') !== token) {
-                throw Object.assign(new Error('No se recibió la confirmación del guardado en la nube.'), { isNetworkError: true });
+                throw new Error('No se recibió la confirmación del guardado en la nube.');
             }
             return response;
         } finally { clearTimeout(timer); }
     }
 
-    async function flushOutbox() {
-        await ready;
-        if (flushingOutbox || !account || !navigator.onLine) return;
-        const rows = (await all('outbox').catch(() => []))
-            .filter(row => row && row.kind === 'live-op' && row.user === account.id && row.state !== 'done')
-            .sort((a, b) => (a.seq || 0) - (b.seq || 0));
-        if (!rows.length) {
-            await refreshPendingOpsCache();
-            return;
-        }
-        flushingOutbox = true;
-        emit();
-        const syncedPlans = new Map();
-        const failedPlanKeys = new Set();
-        try {
-            await ensureCsrfCookie();
-            for (const op of rows) {
-                if (!account || op.user !== account.id || !navigator.onLine) break;
-                if (failedPlanKeys.has(op.cloud_key)) continue;
-                const latest = await get('outbox', op.key).catch(() => null);
-                if (!latest || latest.state === 'done') continue;
-                const targetUrl = new URL(latest.url, location.href);
-                const isMultipart = String(latest.contentType || '').startsWith('multipart/form-data');
-                const timeoutMs = isMultipart ? REPLAY_UPLOAD_TIMEOUT_MS : REPLAY_JSON_TIMEOUT_MS;
-                let response;
-                try {
-                    const started = performance.now();
-                    response = await sendLive(targetUrl, latest.body, latest.contentType, latest.live_plan, latest.token, { timeoutMs });
-                    if (response.status === 403) {
-                        const errJson = await response.clone().json().catch(() => null);
-                        if (!errJson?.error) {
-                            await nativeFetch('/api/auth/session/', { credentials: 'same-origin', cache: 'no-store' }).catch(() => null);
-                            response = await sendLive(targetUrl, latest.body, latest.contentType, latest.live_plan, latest.token, { timeoutMs });
-                        }
-                    }
-                    if (response.status === 404 || response.status === 409) {
-                        const params = new URLSearchParams({
-                            status: '1',
-                            pdf: String(latest.original_plan_id || latest.plan_id || ''),
-                            pdf_key: latest.cloud_key || '',
-                            pdf_origin: latest.cloud_origin || '',
-                        });
-                        const check = await nativeFetch(`/api/projects/?${params}`, { credentials: 'same-origin', cache: 'no-store' }).catch(() => null);
-                        const info = check?.ok ? await check.json().catch(() => null) : null;
-                        const replacedBy = info?.availability?.pdf?.replaced_by;
-                        if (replacedBy) {
-                            let newWbId = null;
-                            if (latest.workbook_id && info.availability.pdf.detail_url) {
-                                const detResp = await nativeFetch(info.availability.pdf.detail_url, { credentials: 'same-origin', cache: 'no-store' }).catch(() => null);
-                                const detJson = detResp?.ok ? await detResp.json().catch(() => null) : null;
-                                newWbId = detJson?.workbook?.id || null;
-                            }
-                            await rewritePlanIdInOutbox(latest.cloud_key, latest.original_plan_id || latest.plan_id, replacedBy, newWbId);
-                            const updatedOp = await get('outbox', latest.key).catch(() => latest);
-                            response = await sendLive(
-                                new URL(updatedOp.url, location.href),
-                                updatedOp.body, updatedOp.contentType, updatedOp.live_plan, updatedOp.token, { timeoutMs },
-                            );
-                        }
-                    }
-                    if (response.status === 401 || response.status >= 500) {
-                        failedPlanKeys.add(latest.cloud_key);
-                        if (response.status >= 500) markDisconnected(Date.now());
-                        continue;
-                    }
-                    const latencyMs = Math.round(performance.now() - started);
-                    markConnected();
-                    window.dispatchEvent(new CustomEvent('app-server-reachable', {
-                        detail: { latencyMs, status: response.status },
-                    }));
-                    if (response.ok) {
-                        const data = await response.clone().json().catch(() => ({}));
-                        await removeOutboxOp(latest.key);
-                        if (latest.tempMarkerId) {
-                            if (data?.marker?.id > 0) {
-                                await rewriteTempMarkerInOutbox(latest.cloud_key, latest.tempMarkerId, data.marker.id, data.marker);
-                            } else if (data?.already_applied && latest.markerHint) {
-                                const detResp = await nativeFetch(latest.detail_url || `/api/pdf/plans/${latest.original_plan_id || latest.plan_id}/`, { credentials: 'same-origin', cache: 'no-store' }).catch(() => null);
-                                const detJson = detResp?.ok ? await detResp.json().catch(() => null) : null;
-                                const match = (detJson?.markers || []).find(m =>
-                                    m.page === latest.markerHint.page
-                                    && Math.abs(m.x - latest.markerHint.x) < 1e-4
-                                    && Math.abs(m.y - latest.markerHint.y) < 1e-4
-                                );
-                                if (match?.id > 0) await rewriteTempMarkerInOutbox(latest.cloud_key, latest.tempMarkerId, match.id, match);
-                            }
-                        }
-                        if (latest.workbook_id && typeof data?.revision === 'number') {
-                            await rewriteWorkbookRevisionInOutbox(latest.workbook_id, data.revision);
-                        }
-                        syncedPlans.set(latest.cloud_key, {
-                            detailUrl: latest.detail_url,
-                            cloudKey: latest.cloud_key,
-                            planId: latest.original_plan_id || latest.plan_id,
-                        });
-                    } else {
-                        console.warn('Operación en cola rechazada por el servidor:', latest.url, response.status);
-                        await removeOutboxOp(latest.key);
-                    }
-                } catch (error) {
-                    if (transportFailure(error)) {
-                        markDisconnected(Date.now());
-                        break;
-                    }
-                    failedPlanKeys.add(latest.cloud_key);
-                }
-            }
-        } finally {
-            flushingOutbox = false;
-            await refreshPendingOpsCache();
-            emit();
-            for (const info of syncedPlans.values()) {
-                if (!hasPendingForPlan({ cloud_key: info.cloudKey })) {
-                    window.dispatchEvent(new CustomEvent('live-plan-synced', { detail: info }));
-                    notifyCatalogChanged({ action: 'synced', cloud_key: info.cloudKey });
-                }
-            }
-            if (hasPendingForAccount()) scheduleOutboxFlush(OUTBOX_RETRY_MS);
-        }
-    }
-
     async function liveRequest(url, options, plan) {
         await ready;
-        const request = new Request(url, options);
-        const contentType = request.headers.get('Content-Type') || '';
-        const parsedPayload = parseMutationPayload(options.body, contentType);
-        const bodyBlob = request.body ? await request.blob() : null;
-        const token = newToken();
-        const livePlan = `${plan.kind}/${plan.cloud_key}`;
-        const isMultipart = contentType.startsWith('multipart/form-data');
-        const timeoutMs = isMultipart ? LIVE_UPLOAD_TIMEOUT_MS : LIVE_JSON_TIMEOUT_MS;
-        const extraHeaders = new Headers();
-        const accept = request.headers.get('Accept');
-        if (accept) extraHeaders.set('Accept', accept);
-
-        const queueAndRespond = async (outageStartedAt = null) => {
-            if (outageStartedAt !== null) markDisconnected(outageStartedAt);
-            else if (!navigator.onLine) markDisconnected(Date.now());
-            const op = await enqueueLiveOp({ url, bodyBlob, contentType, plan, token, payload: parsedPayload });
-            evaluateOfflineEditModal({ fromMutation: true });
-            window.dispatchEvent(new CustomEvent('live-operation-response', {
-                detail: { url: url.pathname, revision: 0, offline: true, queued: true, ok: true },
-            }));
-            if (navigator.onLine) scheduleOutboxFlush(500);
-            else scheduleOutboxFlush(OUTBOX_RETRY_MS);
-            return buildOptimisticLiveResponse(url, plan, parsedPayload, op);
-        };
-
-        if (!navigator.onLine || disconnected || hasPendingForPlan(plan)) {
-            return queueAndRespond();
+        if (!navigator.onLine) {
+            disconnected = true;
+            emit();
+            throw new Error(OFFLINE_ERROR);
         }
+        const request = new Request(url, options);
         liveSending++;
         emit();
-        const attemptStartedAt = Date.now();
         const started = performance.now();
         try {
-            const response = await sendLive(url, bodyBlob, contentType, livePlan, token, { timeoutMs, extraHeaders });
-            markConnected();
+            const response = await sendLive(url, request, plan);
+            disconnected = false;
             plan._queuedOfflineSave = false;
             const latencyMs = Math.round(performance.now() - started);
             window.dispatchEvent(new CustomEvent('app-server-reachable', {
@@ -1180,8 +480,9 @@
             }));
             return response;
         } catch (error) {
-            if (transportFailure(error)) {
-                return await queueAndRespond(attemptStartedAt);
+            if (error instanceof TypeError || error?.name === 'AbortError' || error?.name === 'NetworkError' || error?.isNetworkError || !navigator.onLine) {
+                disconnected = true;
+                throw new Error(OFFLINE_ERROR);
             }
             throw error;
         } finally {
@@ -1208,7 +509,7 @@
         const plan = window.projectWorkspace?.active?.plan;
         const editor = window.workbookEditor;
         const standaloneBook = url.pathname.includes('/workbooks/') && (editor?.pieceEdit || editor?.context === 'piece-import');
-        if (method === 'POST' && plan?.auto_save === true && plan.cloud_key && !plan.is_draft && !plan._fromOfflineCache && !standaloneBook
+        if (method === 'POST' && plan?.auto_save === true && plan.cloud_key && !plan.is_draft && !standaloneBook
                 && !isInspectRequest(options) && livePaths.test(url.pathname)) {
             return liveRequest(url, options, plan);
         }
@@ -1230,8 +531,8 @@
             try {
                 const response = await send();
                 if (url.pathname.startsWith('/api/')) {
-                    if (proxyUnavailable(response)) markDisconnected(Date.now());
-                    else { disconnected = false; emit(); }
+                    disconnected = proxyUnavailable(response);
+                    emit();
                 }
                 if (url.pathname !== '/healthz/' && !proxyUnavailable(response) && response.status < 500 && !response.headers.get('X-Reloncavi-Offline')) {
                     disconnected = false;
@@ -1242,7 +543,8 @@
                 return response;
             } catch (error) {
                 if (error.name !== 'AbortError' && !error.status && url.pathname.startsWith('/api/')) {
-                    markDisconnected(Date.now());
+                    disconnected = true;
+                    emit();
                 }
                 throw error;
             }
@@ -1259,7 +561,8 @@
             if (proxyUnavailable(response)) throw new TypeError(OFFLINE_ERROR);
         } catch (error) {
             if (error.name === 'AbortError' || error.status) throw error;
-            markDisconnected(Date.now());
+            disconnected = true;
+            emit();
             if (auth && url.pathname === '/api/auth/session/' && account) return offlineResponse({ user: account, csrf_token: '', offline: true });
             if (method === 'GET' && owner && account?.id === owner && eligible(url.pathname)) {
                 const cached = await offlineRead(owner, url);
@@ -1289,13 +592,8 @@
         return response;
     };
 
-    function isLivePlanActive() {
-        const plan = window.projectWorkspace?.active?.plan;
-        return Boolean(plan?.auto_save === true && plan.cloud_key && !plan.is_draft && !plan._fromOfflineCache);
-    }
-
     async function sectorRequest(context, body, send) {
-        if (!navigator.onLine && !isLivePlanActive()) throw new Error(OFFLINE_ERROR);
+        if (!navigator.onLine) throw new Error(OFFLINE_ERROR);
         try { return await send(); }
         catch (error) {
             if (transportFailure(error)) throw new Error(OFFLINE_ERROR);
@@ -1304,7 +602,7 @@
     }
 
     async function workbookRequest(metadata, body, send) {
-        if (!navigator.onLine && !isLivePlanActive()) throw new Error(OFFLINE_ERROR);
+        if (!navigator.onLine) throw new Error(OFFLINE_ERROR);
         try { return await send(); }
         catch (error) {
             if (transportFailure(error)) throw new Error(OFFLINE_ERROR);
@@ -1493,29 +791,10 @@
 
     window.relOffline = {
         nativeFetch, sectorRequest, workbookRequest,
-        async draftsFor(metadata) {
-            await ready;
-            if (!account || !metadata?.id) return null;
-            const rows = pendingOpsCache.filter(op =>
-                op.user === account.id && op.state !== 'done'
-                && op.workbook_id === Number(metadata.id) && Array.isArray(op.edits)
-            );
-            if (!rows.length) return null;
-            const merged = new Map();
-            for (const row of rows) {
-                for (const edit of row.edits) {
-                    merged.set(`${edit.sheet}:${edit.row}:${edit.col}`, edit);
-                }
-            }
-            return { body: { edits: [...merged.values()] } };
-        },
+        draftsFor: async () => null,
         planSource, keepPlan, downloadedPlans, clearDownloadedPlan,
         samePlanIdentity, purgeByTombstones, notifyCatalogChanged,
         purgeLegacyOutbox,
-        hasPending: hasPendingForAccount,
-        hasPendingForPlan,
-        flushPending: () => flushOutbox(),
-        notifyPlanEditActivity: () => evaluateOfflineEditModal({ fromMutation: true }),
         createProjectDraft: async () => { throw new Error(OFFLINE_ERROR); },
         updateProjectDraft: async () => { throw new Error(OFFLINE_ERROR); },
         queuePlanMutation: async () => { throw new Error(OFFLINE_ERROR); },
@@ -1527,65 +806,34 @@
         get liveSending() { return liveSending > 0; },
         get offline() { return disconnected || !navigator.onLine; },
         get unavailable() { return unavailable; },
-        get syncing() { return flushingOutbox; },
+        get syncing() { return false; },
         async state() {
             await ready;
-            const rows = await refreshPendingOpsCache();
-            const userRows = account ? rows.filter(row => row.user === account.id) : [];
-            return { user: account, count: userRows.length, rows: userRows, syncing: flushingOutbox, unavailable };
+            return { user: account, count: 0, rows: [], syncing: false, unavailable };
         },
         async sync() {
             if (!navigator.onLine) return;
             await ready;
-            await flushOutbox();
             await window.projectWorkspace?.syncFromCloud?.({ reason: 'sync' });
         },
-        async exportDrafts() {
-            await ready;
-            const rows = await refreshPendingOpsCache();
-            return JSON.stringify({
-                app: 'Reloncaví',
-                exported: new Date().toISOString(),
-                changes: rows.filter(row => row.user === account?.id),
-            }, null, 2);
-        },
-        async discard() {
-            await updateStores(['outbox'], tx => tx.objectStore('outbox').clear()).catch(() => {});
-            pendingOpsCache = [];
-            emit();
-        },
+        async exportDrafts() { return JSON.stringify({ app: 'Reloncaví', exported: new Date().toISOString(), changes: [] }, null, 2); },
+        async discard() { await purgeLegacyOutbox(); emit(); },
         async canLogout() { return true; },
     };
 
     window.addEventListener('online', () => {
-        flushOutbox().catch(() => {});
-        window.appSignalMeter?.probe?.();
+        disconnected = false;
+        emit();
         window.projectWorkspace?.syncFromCloud?.({ reason: 'online' });
     });
     window.addEventListener('offline', () => {
-        markDisconnected(Date.now());
-    });
-    window.addEventListener('app-signal-changed', ({ detail }) => {
-        if (detail?.level === 0) markDisconnected(Date.now());
-        else if (detail?.level > 0) {
-            markConnected();
-            if (hasPendingForAccount()) flushOutbox().catch(() => {});
-        }
-    });
-    window.addEventListener('app-server-reachable', () => {
-        markConnected();
-        if (hasPendingForAccount()) flushOutbox().catch(() => {});
+        disconnected = true;
+        emit();
     });
     window.addEventListener('focus', () => {
-        if (navigator.onLine) {
-            if (hasPendingForAccount()) flushOutbox().catch(() => {});
-            window.projectWorkspace?.syncFromCloud?.({ reason: 'focus' });
-        }
+        if (navigator.onLine) window.projectWorkspace?.syncFromCloud?.({ reason: 'focus' });
     });
     document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && navigator.onLine) {
-            if (hasPendingForAccount()) flushOutbox().catch(() => {});
-            window.projectWorkspace?.syncFromCloud?.({ reason: 'visibility' });
-        }
+        if (!document.hidden && navigator.onLine) window.projectWorkspace?.syncFromCloud?.({ reason: 'visibility' });
     });
 })();

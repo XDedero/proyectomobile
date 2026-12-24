@@ -120,7 +120,6 @@
             placementOptions = null;
         }
         window.projectWorkspace?.modeChanged(next, placement?.origin === 'copy');
-        if (next === 'add' || next === 'move') window.relOffline?.notifyPlanEditActivity?.();
         mode = next;
         viewer.setPlacing(next === 'add');
         viewer.setMoving(next === 'move');
@@ -474,14 +473,8 @@
             target.markers.push(marker);
             selectedId = marker.id;
             updateMarkers();
-            status(marker._queued_offline
-                ? 'Botón guardado en segundo plano · Se subirá automáticamente al recuperar conexión.'
-                : 'Botón creado y seleccionado. Pulse de nuevo para abrir su ficha.');
-            if (window.projectWorkspace?.full) {
-                window.projectWorkspace.reportStatus(marker._queued_offline
-                    ? 'Botón guardado en segundo plano.'
-                    : 'Botón creado y seleccionado.');
-            }
+            status('Botón creado y seleccionado. Pulse de nuevo para abrir su ficha.');
+            if (window.projectWorkspace?.full) window.projectWorkspace.reportStatus('Botón creado y seleccionado.');
             window.projectWorkspace?.dirty();
             if (options?.origin === 'piece' && marker.page === page) pieceWorkbook = marker.workbook;
         } catch (error) {
