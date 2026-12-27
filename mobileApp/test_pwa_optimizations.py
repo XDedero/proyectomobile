@@ -598,3 +598,172 @@ assert.equal(viewerEvents.includes('plan-view-changed'), false);
 """
         done = subprocess.run([node, '-e', script], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
+
+    def test_unused_excel_sheets_and_listing_buttons_are_removed_from_ui(self):
+        root = Path(__file__).resolve().parent
+        index_html = (root / 'templates' / 'mobileApp' / 'index.html').read_text(encoding='utf-8')
+        project_wf = (root / 'static' / 'mobileApp' / 'project-workflow.js').read_text(encoding='utf-8')
+        plan_excel = (root / 'static' / 'mobileApp' / 'plan-excel.js').read_text(encoding='utf-8')
+        for forbidden in ('btnPdfAssignListing', 'btnPdfOpenListing', 'fullscreenOpenListing', 'btnPdfWorkbookSheets', 'Ver hojas de Excel'):
+            self.assertNotIn(forbidden, index_html)
+            self.assertNotIn(forbidden, project_wf)
+            self.assertNotIn(forbidden, plan_excel)
+        self.assertNotIn('data-project-action="assign-listing"', project_wf)
+        self.assertNotIn('data-project-action="open-listing"', project_wf)
+
+
+class ButtonPlacementSpeedOptimizationTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = get_user_model().objects.create_superuser('speed_admin', password='clave')
+        cls.category = ButtonCategory.objects.first() or ButtonCategory.objects.create(name='Motores')
+        cls.category.maintenance_required = False
+        cls.category.save(update_fields=['maintenance_required'])
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='pwa-speed-')
+        self.addCleanup(directory.cleanup)
+        self.enterContext(override_settings(MEDIA_ROOT=directory.name))
+        self.client.force_login(self.user)
+        monitor._ACTIVE_PUBLISH_KEYS.clear()
+        monitor._REGISTRATION_RETRIES.clear()
+
+    def test_live_sync_skips_sheet_hashes_and_reuses_single_node_batch_process(self):
+        from . import cloud_save
+
+        upload = pdf_upload()
+        pdf_bytes = upload.read()
+        pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+        plan_data = plan_fixture(self.client, 'pdf', SimpleUploadedFile('Rapido.pdf', pdf_bytes, content_type='application/pdf')).json()
+        plan = PdfPlan.objects.get(pk=plan_data['id'])
+        plan.cloud_origin = 'drv-pdf-speed'
+        plan.cloud_workbook_version = 'drv-xlsx-speed:2026-12-27T10:00:00Z'
+        plan.cloud_base_state = {
+            'name': plan.name,
+            'source': pdf_sha,
+            'drive_checksums': [plan.cloud_key, 'drv-pdf-speed', pdf_sha, 'drv-xlsx-speed', '0' * 64],
+        }
+        plan.save(update_fields=['cloud_origin', 'cloud_workbook_version', 'cloud_base_state'])
+        saved, _ = SavedProject.objects.update_or_create(
+            pdf_plan=plan,
+            defaults={'name': plan.name, 'saved_by': self.user, 'content': b''},
+        )
+
+        commands = []
+
+        def fake_subprocess(cmd, **kwargs):
+            args = list(cmd)
+            commands.append(args)
+            if '--publish-project' not in args:
+                raise AssertionError(f'Unexpected extra subprocess: {args}')
+            spec_path = Path(args[args.index('--spec') + 1])
+            spec = json.loads(spec_path.read_text(encoding='utf-8'))
+            self.assertIn('--fast-auth', args)
+            self.assertIsNone(spec.get('remote'))
+            self.assertNotIn('pdfFile', spec)
+            wb_raw = Path(spec['workbookFile']).read_bytes()
+            result = {
+                'ok': True,
+                'remote': {
+                    'id': 'drv-pdf-speed',
+                    'name': spec['pdfName'],
+                    'projectKey': spec['associationKey'],
+                    'pdfVersion': '2026-12-27T10:00:00Z',
+                    'excelId': 'drv-xlsx-speed',
+                    'excelName': spec['workbookName'],
+                    'date': '2026-12-27T10:05:00Z',
+                    'pdfRevision': '1',
+                    'excelRevision': '2',
+                    'pdfChecksum': pdf_sha,
+                    'excelChecksum': hashlib.sha256(wb_raw).hexdigest(),
+                },
+                'pdf': {
+                    'drive_file_id': 'drv-pdf-speed',
+                    'name': spec['pdfName'],
+                    'modified_time': '2026-12-27T10:00:00Z',
+                    'drive_version': '1',
+                    'sha256_checksum': pdf_sha,
+                    'action': 'reused',
+                },
+                'workbook': {
+                    'drive_file_id': 'drv-xlsx-speed',
+                    'name': spec['workbookName'],
+                    'modified_time': '2026-12-27T10:05:00Z',
+                    'drive_version': '2',
+                    'sha256_checksum': hashlib.sha256(wb_raw).hexdigest(),
+                    'action': 'updated',
+                },
+            }
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(result) + '\n', stderr='')
+
+        with (
+            patch.object(cloud_save, '_sheet_hashes', side_effect=AssertionError('_sheet_hashes must not run on live=True')),
+            patch('mobileApp.tenant_runtime.drive_environment', return_value={'PLANOS_COMPANY_DRIVE': '{}'}),
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()),
+            patch.object(cloud_projects, 'supabase_query', return_value={'rows': [{'saved': True}]}),
+            patch.object(cloud_projects, 'subprocess') as cloud_sub,
+            patch.object(monitor, 'subprocess') as mon_sub,
+        ):
+            cloud_sub.run.side_effect = fake_subprocess
+            mon_sub.run.side_effect = fake_subprocess
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference='', live=True)
+
+        self.assertEqual(len(commands), 1)
+        self.assertIn('--publish-project', commands[0])
+        plan.refresh_from_db()
+        self.assertIsNone(plan.cloud_base_state.get('sheets'))
+        self.assertEqual(cloud_save.added_buttons(plan.cloud_base_state, plan.cloud_base_state), [])
+
+    def test_template_reader_caches_unchanged_sheets_across_appends(self):
+        from . import button_descriptions
+        from .plan_workbook import empty_workbook, template_bytes
+        from .xlsx_package import append_sheet, sheet_names
+
+        button_descriptions._TEMPLATE_VALUES_CACHE.clear()
+        tpl = template_bytes()
+        tpl_sheet = sheet_names(tpl)[0]
+        wb1, name1 = append_sheet(empty_workbook(), tpl, tpl_sheet, 'Motor 1')
+        doc1 = WorkbookDocument.objects.create(name='Plano.xlsx', content=wb1, plan_mode='template', updated_by=self.user)
+        with button_descriptions.TemplateReader(doc1) as reader:
+            val1 = reader.read(doc1.pk, name1)
+        self.assertTrue(val1)
+
+        wb2, name2 = append_sheet(wb1, tpl, tpl_sheet, 'Motor 2')
+        doc2 = WorkbookDocument.objects.create(name='Plano2.xlsx', content=wb2, plan_mode='template', updated_by=self.user)
+        with patch.object(button_descriptions, 'load_document', side_effect=AssertionError('Unchanged sheet should hit per-sheet cache')):
+            with button_descriptions.TemplateReader(doc2) as reader:
+                self.assertEqual(reader.read(doc2.pk, name1), val1)
+                self.assertEqual(reader.read(doc2.pk, name2), val1)
+
+    def test_create_marker_skips_eligible_users_for_future_maintenance_and_notifies_when_due(self):
+        from datetime import date, timedelta
+        from .models import MaintenanceNotification
+
+        plan = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        with patch('mobileApp.maintenance_reports.eligible_users', side_effect=AssertionError('Future new button should not sync eligible_users')):
+            res_future = self.client.post(
+                plan['markers_url'],
+                json.dumps({
+                    'page': 1, 'x': 0.2, 'y': 0.2, 'label': 'Futuro',
+                    'origin': 'blank', 'category_id': str(self.category.pk),
+                    'maintenance': {'last_date': date.today().isoformat(), 'interval': 30, 'unit': 'days'},
+                }),
+                content_type='application/json',
+            )
+        self.assertEqual(res_future.status_code, 201, res_future.content)
+
+        overdue_date = (date.today() - timedelta(days=40)).isoformat()
+        res_due = self.client.post(
+            plan['markers_url'],
+            json.dumps({
+                'page': 1, 'x': 0.4, 'y': 0.4, 'label': 'Vencido',
+                'origin': 'blank', 'category_id': str(self.category.pk),
+                'maintenance': {'last_date': overdue_date, 'interval': 10, 'unit': 'days'},
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_due.status_code, 201, res_due.content)
+        self.assertTrue(MaintenanceNotification.objects.filter(button_name='Vencido').exists())

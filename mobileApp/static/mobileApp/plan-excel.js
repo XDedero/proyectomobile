@@ -701,7 +701,7 @@
                     anchor: () => {
                         const markerId = context.marker?.id;
                         const pin = markerId && document.querySelector(`#pdfViewport .pdf-plan-marker[data-pdf-marker-id="${markerId}"]`);
-                        return pin || document.getElementById('btnPdfAssignDevice') || document.getElementById('btnPdfAssignListing');
+                        return pin || document.getElementById('btnPdfAssignDevice') || document.getElementById('btnPdfExportProject');
                     },
                 }, () => request(context.marker.assign_url, values, file))
                 : request(context.marker.assign_url, values, file));
@@ -1089,17 +1089,6 @@
         delete byId('planListingRename').dataset.listingId;
         message(listingsModal, '');
     };
-    const viewSheetsBtn = document.createElement('button');
-    viewSheetsBtn.type = 'button'; viewSheetsBtn.className = 'btn btn-outline-success btn-sm';
-    viewSheetsBtn.id = 'btnPdfWorkbookSheets';
-    viewSheetsBtn.textContent = 'Ver hojas de Excel'; viewSheetsBtn.onclick = openWorkbook;
-    byId('btnPdfExportProject').before(viewSheetsBtn);
-    byId('btnPdfAssignListing').textContent = 'Añadir listado';
-    byId('btnPdfOpenListing').textContent = 'Ver listados';
-    const fullSheets = document.createElement('button');
-    fullSheets.type = 'button'; fullSheets.textContent = 'Ver hojas de Excel';
-    fullSheets.onclick = () => { byId('btnPlanFullscreenMenu').click(); openWorkbook(); };
-    byId('fullscreenPlanMenu').prepend(fullSheets);
     window.planExcel = { manage, assign, listings, openListings, newButtonOptions, sourceSelected, copySelectedButton,
         handlePickedMarker, clearMinimizedDraft, syncResumePill,
         get pickingColor() { return Boolean(colorPickState); },

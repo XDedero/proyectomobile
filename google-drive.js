@@ -403,7 +403,7 @@ const GoogleDriveService = {
         const assocKey = associationKey || this.generateAssociationKey(fileName);
 
         const knownId = driveTarget?.id;
-        const knownFile = knownId ? await this.fileMetadata(knownId) : null;
+        const knownFile = knownId ? (driveTarget?.knownFile || await this.fileMetadata(knownId)) : null;
         const scopedAssociationKey = driveTarget?.missing
             ? assocKey
             : (!knownId && /^project_[a-f0-9]{32}$/.test(assocKey)

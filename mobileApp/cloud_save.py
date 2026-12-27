@@ -150,7 +150,7 @@ def workbook_digest(document):
     return _digest(bytes(document.content))
 
 
-def capture_base_state(plan, content=None, *, source=None, manifest=None, document=None, marker_pks=None, previous_base=None):
+def capture_base_state(plan, content=None, *, source=None, manifest=None, document=None, marker_pks=None, previous_base=None, include_sheet_hashes=True):
     """Describe the last shared state.
 
     Without ``content`` nothing is zipped: the manifest is read straight from the
@@ -195,8 +195,11 @@ def capture_base_state(plan, content=None, *, source=None, manifest=None, docume
     included = [row for row in rows if row.name != 'Sin fichas' or row.is_listing or row.name in used]
     names = [row.name for row in rows]
     known = previous.get('sheets') or {}
-    if (previous.get('workbook_sha256') == workbook_sha256 and previous.get('sheet_names') == names
-            and all(str(row.pk) in known and known[str(row.pk)].get('hash') for row in included)):
+    if not include_sheet_hashes:
+        hashes = None
+    elif (previous.get('workbook_sha256') == workbook_sha256 and previous.get('sheet_names') == names
+            and isinstance(known, dict)
+            and all(str(row.pk) in known and isinstance(known[str(row.pk)], dict) and known[str(row.pk)].get('hash') for row in included)):
         hashes = {str(row.pk): known[str(row.pk)]['hash'] for row in included}
     else:
         if workbook is None:
@@ -208,16 +211,19 @@ def capture_base_state(plan, content=None, *, source=None, manifest=None, docume
         item.pop('workbook', None)
         item['sheet'] = by_name.get(item['sheet'])
         buttons[str(pk)] = item
+    sheets_state = None if hashes is None else {str(row.pk): {
+        'hash': hashes[str(row.pk)], 'listing': row.is_listing, 'primary': row.is_primary,
+        'protected': row.is_protected, 'order': row.listing_order, 'origin': str(row.origin_uuid or ''),
+    } for row in included}
     return {'name': manifest['name'], 'mode': manifest['workbook_mode'], 'source': source_hash, 'display': manifest.get('display_settings', {}), 'sectors': manifest.get('sectors', []),
             'source_name': source_name, 'source_size': plan.size, 'workbook_sha256': workbook_sha256, 'sheet_names': names,
-            'buttons': buttons, 'sheets': {str(row.pk): {
-                'hash': hashes[str(row.pk)], 'listing': row.is_listing, 'primary': row.is_primary,
-                'protected': row.is_protected, 'order': row.listing_order, 'origin': str(row.origin_uuid or ''),
-            } for row in included}}
+            'buttons': buttons, 'sheets': sheets_state}
 
 
 def added_buttons(base, current):
-    if not base or any(base.get(key, [] if key == 'sectors' else None) != current.get(key) for key in ('name', 'mode', 'source', 'sectors')):
+    if not base or not current or not isinstance(base.get('sheets'), dict) or not isinstance(current.get('sheets'), dict):
+        return []
+    if any(base.get(key, [] if key == 'sectors' else None) != current.get(key) for key in ('name', 'mode', 'source', 'sectors')):
         return []
     for group in ('buttons', 'sheets'):
         if any(current[group].get(key) != value for key, value in base[group].items()):

@@ -210,6 +210,7 @@ def run_gdrive_upload_sync(file_path, file_name, assoc_key, local_key, extra_arg
         proc = subprocess.run(
             [
                 'node', GDRIVE_CLI,
+                '--fast-auth',
                 '--upload',
                 '--file', file_path,
                 '--name', file_name,
@@ -993,7 +994,7 @@ def _run_gdrive_publish_batch(spec):
         spec_path = temp_dir / 'spec.json'
         spec_path.write_text(json.dumps(payload), encoding='utf-8')
         proc = subprocess.run(
-            ['node', GDRIVE_CLI, '--publish-project', '--spec', str(spec_path)],
+            ['node', GDRIVE_CLI, '--fast-auth', '--publish-project', '--spec', str(spec_path)],
             capture_output=True, text=True, encoding='utf-8', errors='replace',
             timeout=120,
             env=drive_environment(),
@@ -1074,7 +1075,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         base_state = prefetched_base_state
     else:
         base_state = capture_base_state(plan, manifest=manifest, document=document, marker_pks=marker_pks,
-                                        previous_base=plan.cloud_base_state)
+                                        previous_base=plan.cloud_base_state, include_sheet_hashes=not live)
     zip_bytes = None
     source_sha256, workbook_sha256 = base_state['source'], base_state['workbook_sha256']
     workbook_ref = document.__dict__.get('content')
@@ -1255,32 +1256,50 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             key = assoc_key
             pdf_options, workbook_options = {}, {}
             remote = None
-            if current_shared:
-                if not current_pdf_id:
-                    raise CloudUnavailable('Vuelve a abrir la versión de la nube para vincular el Excel original.')
-                remote = prefetched_remote if prefetched_remote is not None else shared_publish_target(plan_pk, current_pdf_id)
-                key = remote['projectKey']
-                if not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', key):
-                    raise CloudUnavailable('El proyecto original tiene una asociación no válida en la nube.')
-                pdf_options['drive_target'] = {'id': current_pdf_id, 'modifiedTime': remote['pdfVersion'], 'force': True}
-                if remote.get('excelId'):
-                    workbook_options['drive_target'] = {'id': remote['excelId'], 'modifiedTime': remote['date'], 'force': True}
-                else:
-                    workbook_options['drive_target'] = {
-                        'missing': True, 'previous_id': current_previous_workbook_version.partition(':')[0], 'force': True,
-                    }
-            actual_workbook_sha256 = hashlib.sha256(workbook_content).hexdigest()
-            can_reuse_pdf = bool(
-                current_shared
-                and remote
-                and remote.get('id')
-                and remote.get('pdfChecksum')
-                and str(remote['pdfChecksum']).lower() == source_sha256
-                and project_title(remote.get('name', '')).casefold() == title.casefold()
-            )
             use_batched = (
                 _sync_pdf_plan_worker is _ORIGINAL_SYNC_PDF_WORKER
                 and _sync_workbook_worker is _ORIGINAL_SYNC_WORKBOOK_WORKER
+            )
+            known_key = (
+                (prev_cloud.get('key') if prev_cloud else '')
+                or ((prev_base.get('drive_checksums') or [None])[0])
+                or ((prev_base.get('drive_pair') or [None])[0])
+                or ''
+            )
+            known_pdf_sha = (
+                (prev_cloud.get('source_sha256') if prev_cloud else '')
+                or ((prev_base.get('drive_checksums') or [None, None, None])[2])
+                or prev_base.get('source')
+                or ''
+            )
+            known_title = (prev_cloud.get('title') if prev_cloud else '') or prev_base.get('name') or ''
+            if current_shared:
+                if not current_pdf_id:
+                    raise CloudUnavailable('Vuelve a abrir la versión de la nube para vincular el Excel original.')
+                if use_batched and prefetched_remote is None and re.fullmatch(r'[A-Za-z0-9_-]{1,120}', str(known_key)) and known_pdf_sha:
+                    remote = None
+                    key = str(known_key)
+                else:
+                    remote = prefetched_remote if prefetched_remote is not None else shared_publish_target(plan_pk, current_pdf_id)
+                    key = remote['projectKey']
+                    if not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', key):
+                        raise CloudUnavailable('El proyecto original tiene una asociación no válida en la nube.')
+                    pdf_options['drive_target'] = {'id': current_pdf_id, 'modifiedTime': remote['pdfVersion'], 'force': True}
+                    if remote.get('excelId'):
+                        workbook_options['drive_target'] = {'id': remote['excelId'], 'modifiedTime': remote['date'], 'force': True}
+                    else:
+                        workbook_options['drive_target'] = {
+                            'missing': True, 'previous_id': current_previous_workbook_version.partition(':')[0], 'force': True,
+                        }
+            actual_workbook_sha256 = hashlib.sha256(workbook_content).hexdigest()
+            can_reuse_pdf = bool(
+                current_shared and (
+                    (remote and remote.get('id') and remote.get('pdfChecksum')
+                     and str(remote['pdfChecksum']).lower() == source_sha256
+                     and project_title(remote.get('name', '')).casefold() == title.casefold())
+                    or (remote is None and known_pdf_sha and str(known_pdf_sha).lower() == source_sha256
+                        and (not known_title or project_title(str(known_title)).casefold() == title.casefold()))
+                )
             )
             if is_superseded():
                 superseded = True

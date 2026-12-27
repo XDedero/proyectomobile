@@ -38,8 +38,6 @@
           <button type="button" data-project-action="add">Agregar botón</button>
           <button type="button" data-project-action="move" id="fullscreenMoveMarker">Mover botón</button>
           <button type="button" data-project-action="saved-motors">Importar pieza guardada</button>
-          <button type="button" data-project-action="assign-listing">Añadir listado</button>
-          <button type="button" data-project-action="open-listing" id="fullscreenOpenListing">Ver listados</button>
           <button type="button" data-project-action="export">Exportar proyecto</button>
           <button type="button" data-project-action="absolute" id="fullscreenAbsolute">Plano absoluto</button>
           <button type="button" data-project-action="permissions" id="fullscreenPermissions" hidden>Permisos de edición</button>
@@ -303,7 +301,7 @@
         appendPlanIdentity(params, plan);
         const statusUrl = `/api/projects/?${params}`;
         const deadline = Date.now() + 120_000;
-        const pollDelays = [150, 150, 200, 250, 400];
+        const pollDelays = [250, 400, 650, 950, 1300];
         let uploadedSince = 0, pollIndex = 0;
         while (autoSaveJobId === jobId && Date.now() < deadline) {
             const delayMs = pollDelays[Math.min(pollIndex++, pollDelays.length - 1)];
@@ -491,8 +489,6 @@
         window.planSectors?.render(active);
         window.planDisplay?.render(active, selectedActions);
         for (const button of byId('savedPlansContainer').querySelectorAll('[data-delete-plan]')) button.disabled = isBusy();
-        const listing = active?.kind === 'pdf' ? active.plan.listing : null;
-        if (active?.kind === 'pdf') byId('btnPdfOpenListing').hidden = !listing;
         const copy = byId('btnPdfCopyButton');
         copy.hidden = rights('pdf').can_copy_button !== true;
         copy.disabled = copy.hidden || !selectedActions || isBusy();
@@ -501,8 +497,7 @@
         byId('fullscreenAddMarker').hidden = !editable;
         fullMenu.querySelector('[data-project-action="export"]').hidden = rights().can_export === false;
         fullMenu.querySelector('[data-project-action="add"]').hidden = !editable;
-        for (const action of ['saved-motors', 'assign-listing']) fullMenu.querySelector(`[data-project-action="${action}"]`).hidden = !rights().can_change_plan;
-        byId('btnPdfAssignListing').hidden = !rights('pdf').can_change_plan;
+        fullMenu.querySelector('[data-project-action="saved-motors"]').hidden = !rights().can_change_plan;
         byId('btnPdfExportProject').hidden = rights('pdf').can_export === false;
         byId('btnDeletePdfPlan').hidden = !active || !canDelete();
         byId('fullscreenDeletePlan').hidden = !active || !canDelete();
@@ -529,7 +524,6 @@
         const owner = active.plan.owner_name || 'Sin información';
         byId('pdfPlanOwner').textContent = owner;
         byId('fullscreenPlanOwner').textContent = owner;
-        byId('fullscreenOpenListing').hidden = !active.plan.listing;
         byId('fullscreenMoveMarker').hidden = !canMove();
         const pageSelect = byId('fullscreenPage');
         pageSelect.hidden = false;
@@ -1776,9 +1770,7 @@
             if (action === 'move' && !canMove()) return;
             active.setMode(action);
             status(action === 'add' ? 'Toque el plano donde desea agregar el botón.' : action === 'move' ? 'Arrastre el botón que desea mover.' : 'Arrastre para recorrer el plano.');
-        } else if (action === 'assign-listing') configureListing();
-        else if (action === 'saved-motors') window.pieceLibrary?.chooseForTarget();
-        else if (action === 'open-listing') openListing();
+        } else if (action === 'saved-motors') window.pieceLibrary?.chooseForTarget();
         else if (action === 'export') exportActive();
         else if (action === 'absolute') enterAbsolute();
         else if (action === 'permissions') managePermissions();
@@ -1814,8 +1806,6 @@
     byId('btnPdfFullscreen').addEventListener('click', enterFullscreen);
     byId('btnDeletePdfPlan').addEventListener('click', () => deletePlan());
     byId('btnPdfExportProject').addEventListener('click', exportActive);
-    byId('btnPdfAssignListing').addEventListener('click', configureListing);
-    byId('btnPdfOpenListing').addEventListener('click', openListing);
     byId('btnSavedPlans').addEventListener('click', showSaved);
     byId('btnImportProject').addEventListener('click', () => byId('projectFileInput').click());
     byId('projectFileInput').addEventListener('change', async (event) => {

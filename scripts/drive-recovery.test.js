@@ -375,3 +375,41 @@ test('GoogleDriveAuth.refreshAccessToken coalesces concurrent refreshes into one
         GOOGLE_DRIVE_CONFIG.REFRESH_TOKEN = oldRefresh;
     }
 });
+
+test('upsertFileToProjectFolder reuses driveTarget.knownFile without calling fileMetadata again', async () => {
+    const file = {
+        id: 'known-xlsx-1',
+        name: 'Plano.xlsx',
+        modifiedTime: 'v1',
+        parents: [GOOGLE_DRIVE_CONFIG.FOLDERS.EXCEL_CSV],
+        appProperties: { associationKey: 'project_one' },
+    };
+    let metadataCalls = 0;
+    const service = {
+        ...GoogleDriveService,
+        fileMetadata: async () => {
+            metadataCalls += 1;
+            return file;
+        },
+        _fetchWithAuth: async () => ({
+            ok: true,
+            json: async () => ({ ...file, modifiedTime: 'v2' }),
+        }),
+    };
+    const reused = await service.upsertFileToProjectFolder({
+        fileName: 'Plano.xlsx',
+        content: Buffer.from('updated-xlsx'),
+        associationKey: 'project_one',
+        driveTarget: { id: file.id, modifiedTime: 'v1', force: true, knownFile: file },
+    });
+    assert.equal(reused.action, 'updated');
+    assert.equal(metadataCalls, 0);
+
+    await service.upsertFileToProjectFolder({
+        fileName: 'Plano.xlsx',
+        content: Buffer.from('updated-xlsx-2'),
+        associationKey: 'project_one',
+        driveTarget: { id: file.id, modifiedTime: 'v1', force: true },
+    });
+    assert.equal(metadataCalls, 1);
+});

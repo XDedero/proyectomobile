@@ -235,8 +235,9 @@ def saved_projects(request):
     resume_backups([target_pdf_id] if (status_only and target_pdf_id is not None) else None)
     retry_cloud_registrations(projects.values('pk') if status_only else None)
     from .authorization import prefetch_plan_edit_keys
-    prefetch_plan_edit_keys(request.user)
     project_list = list(projects)
+    if not status_only or project_list:
+        prefetch_plan_edit_keys(request.user)
     pdf_ids = [item.pdf_plan_id for item in project_list if item.pdf_plan_id]
     live_states = {}
     marker_counts = {}
@@ -245,18 +246,19 @@ def saved_projects(request):
         from .models import LivePlanState, PdfMarker
         for st in LivePlanState.objects.filter(pdf_plan_id__in=pdf_ids).values('pdf_plan_id', 'revision', 'archived_revision'):
             live_states[st['pdf_plan_id']] = (st['revision'], st['archived_revision'])
-        for row in PdfMarker.objects.filter(plan_id__in=pdf_ids).values('plan_id').annotate(c=Count('id')):
-            marker_counts[row['plan_id']] = row['c']
+        if not status_only:
+            for row in PdfMarker.objects.filter(plan_id__in=pdf_ids).values('plan_id').annotate(c=Count('id')):
+                marker_counts[row['plan_id']] = row['c']
     # Check working plans as well as saved copies: a newly imported plan is
     # intentionally absent from the library until the user saves it.
     return JsonResponse({'plans': [saved_data(saved, request.user, live_states, marker_counts) for saved in project_list
                                   if can_access_plan(request.user, saved.pdf_plan)],
                          'cached': [] if mine or status_only else cached_projects(request.user),
                          'availability': availability,
-                         'deleted': recent_deleted_plans(),
-                         'can_delete_plans': user_can_delete_plans(request.user),
+                         'deleted': [] if status_only else recent_deleted_plans(),
+                         'can_delete_plans': False if status_only else user_can_delete_plans(request.user),
                          'cloud_mode': bool(settings.PLANOS_CLOUD_MODE),
-                         'catalog_revision': catalog_revision_token()})
+                         'catalog_revision': '' if status_only else catalog_revision_token()})
 
 
 def cached_projects(user):

@@ -258,7 +258,10 @@ class PwaResourcesTests(TestCase):
                 self.assertTrue(ver['auto_save'])
                 self.assertIn('live_revision', ver)
 
-            with patch('mobileApp.cloud_projects.open_cloud_project', return_value=(plan, '')) as mock_restore:
+            with (
+                patch('mobileApp.cloud_projects.cloud_project_reference', return_value=remote_changed),
+                patch('mobileApp.cloud_projects.open_cloud_project', return_value=(plan, '')) as mock_restore,
+            ):
                 opened = self.client.post(reverse('open_cloud_project', args=['drive-pdf-1']))
                 self.assertEqual(opened.status_code, 200)
                 mock_restore.assert_called_once()

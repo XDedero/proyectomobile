@@ -4,9 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
-from .cloud_projects import company_sql
+from .cloud_projects import CloudUnavailable, company_sql
+from .models import Company, RELONCAVI_COMPANY_ID
 from .piece_service import catalog_state
 from .tenant_runtime import (Workspace, capture_workspace, drive_environment, load_drive, offline_user_id, resolve_workspace,
                              schema_name, workspace)
@@ -88,7 +89,28 @@ class TenantIsolationTests(SimpleTestCase):
     @override_settings(PLANOS_CLOUD_MODE=True)
     def test_legacy_company_reads_vault_without_returning_secrets_to_browser(self):
         creds = {'client_id': 'client', 'client_secret': 'secret', 'refresh_token': 'token'}
-        with patch('mobileApp.drive_credentials.registered_credentials', return_value=creds):
+        with (patch('mobileApp.tenant_runtime.legacy_workspace_disabled', return_value=False),
+              patch('mobileApp.drive_credentials.registered_credentials', return_value=creds)):
             data = json.loads(drive_environment()['PLANOS_COMPANY_DRIVE'])
             self.assertTrue(data['legacy'])
             self.assertEqual(data['credentials'], creds)
+
+
+@override_settings(PLANOS_CLOUD_MODE=True)
+class LegacyRemovalTests(TestCase):
+    def test_archived_legacy_workspace_disables_its_drive_even_with_registered_credentials(self):
+        Company.objects.filter(pk=RELONCAVI_COMPANY_ID).update(status=Company.Status.ARCHIVED)
+        with patch('mobileApp.drive_credentials.registered_credentials') as registry:
+            with self.assertRaises(CloudUnavailable):
+                drive_environment()
+            registry.assert_not_called()
+
+    def test_archived_legacy_workspace_closes_active_web_sessions(self):
+        from django.contrib.auth import get_user_model
+
+        user = get_user_model().objects.create_user(username='legacy-removal-test')
+        self.client.force_login(user)
+        Company.objects.filter(pk=RELONCAVI_COMPANY_ID).update(status=Company.Status.ARCHIVED)
+        result = self.client.get('/api/auth/session/')
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn('_auth_user_id', self.client.session)

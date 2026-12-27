@@ -102,10 +102,21 @@ def schema_name(company_id):
     return 'tenant_' + company_id.hex
 
 
+def legacy_workspace_disabled():
+    """The legacy Django workspace has no company session of its own."""
+    if not settings.PLANOS_CLOUD_MODE:
+        return False
+    from .models import Company, RELONCAVI_COMPANY_ID
+    return Company.objects.filter(pk=RELONCAVI_COMPANY_ID, status=Company.Status.ARCHIVED).exists()
+
+
 def drive_environment():
     use_cache = bool(settings.PLANOS_CLOUD_MODE and 'test' not in sys.argv)
     company = workspace.get()
     if company is None:
+        if legacy_workspace_disabled():
+            from .cloud_projects import CloudUnavailable
+            raise CloudUnavailable('El almacenamiento de Reloncav? fue desvinculado.')
         if settings.PLANOS_CLOUD_MODE:
             from .drive_credentials import registered_credentials
             from .models import RELONCAVI_COMPANY_ID
@@ -341,8 +352,12 @@ class CompanyWorkspaceMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        from django.contrib.auth import logout
         from .company_access import SESSION_KEY, current_account
 
+        if (request.user.is_authenticated and SESSION_KEY not in request.session
+                and not request.path.startswith('/admin/') and legacy_workspace_disabled()):
+            logout(request)
         if (request.path in self.central_paths or request.path.startswith(('/marca/icono/', '/admin/'))
                 or SESSION_KEY not in request.session):
             return self.get_response(request)

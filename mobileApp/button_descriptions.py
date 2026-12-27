@@ -1,17 +1,19 @@
 """Optional button notes. Template values follow the last edit of the linked cell or note."""
 from collections import OrderedDict
 from hashlib import blake2b
+from io import BytesIO
 from pathlib import Path
 import re
 from threading import Lock
 import unicodedata
 from uuid import uuid4
+from zipfile import BadZipFile, ZipFile
 
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 
 from .models import PdfMarker, WorkbookDocument
-from .workbook_service import extract_single_sheet_zip, formatted_value, load_document
+from .workbook_service import _sheet_paths, extract_single_sheet_zip, formatted_value, load_document
 
 
 # The location is relative to the matching label on the standard motor form.
@@ -48,6 +50,7 @@ class TemplateReader:
     def __init__(self, document=None):
         self.documents = {document.pk: document} if document is not None else {}
         self.books = {}
+        self.packages = {}
         self.values = {}
 
     def __enter__(self):
@@ -56,11 +59,28 @@ class TemplateReader:
     def __exit__(self, *args):
         for book in self.books.values():
             book.close()
+        for entry in self.packages.values():
+            entry[1].close()
+        self.packages.clear()
 
     def document(self, identifier):
         if identifier not in self.documents:
             self.documents[identifier] = WorkbookDocument.objects.get(pk=identifier)
         return self.documents[identifier]
+
+    def _package(self, identifier):
+        if identifier not in self.packages:
+            doc = self.document(identifier)
+            raw = bytes(doc.content)
+            archive = ZipFile(BytesIO(raw))
+            names = set(archive.namelist())
+            paths = _sheet_paths(archive)
+            strings_digest = blake2b(archive.read('xl/sharedStrings.xml'), digest_size=8).digest() if 'xl/sharedStrings.xml' in names else b''
+            styles_bytes = archive.read('xl/styles.xml') if 'xl/styles.xml' in names else b''
+            epoch_flag = b'\x01' if ('xl/workbook.xml' in names and b'date1904' in archive.read('xl/workbook.xml')) else b'\x00'
+            styles_digest = blake2b(styles_bytes + epoch_flag, digest_size=8).digest()
+            self.packages[identifier] = (raw, archive, paths, names, strings_digest, styles_digest)
+        return self.packages[identifier]
 
     def read(self, identifier, name):
         if not identifier or not name:
@@ -68,15 +88,13 @@ class TemplateReader:
         key = (identifier, name)
         if key not in self.values:
             try:
-                doc = self.document(identifier)
-                ref = doc.__dict__.get('content')
-                raw = None
-                if isinstance(ref, str) and ref:
-                    content_key = ref
-                else:
-                    raw = bytes(doc.content)
-                    content_key = blake2b(raw, digest_size=16).digest()
-                cache_key = (content_key, name)
+                raw, archive, paths, names, strings_digest, styles_digest = self._package(identifier)
+                xml_path = paths.get(name)
+                if not xml_path or xml_path not in names:
+                    self.values[key] = {}
+                    return {}
+                sheet_digest = blake2b(archive.read(xml_path), digest_size=16).digest()
+                cache_key = (sheet_digest, strings_digest, styles_digest)
                 with _TEMPLATE_VALUES_LOCK:
                     cached = _TEMPLATE_VALUES_CACHE.get(cache_key)
                     if cached is not None:
@@ -84,8 +102,6 @@ class TemplateReader:
                         self.values[key] = dict(cached)
                         return self.values[key]
 
-                if raw is None:
-                    raw = bytes(doc.content)
                 single = extract_single_sheet_zip(raw, name)
                 if single is None:
                     extracted = {}
@@ -101,7 +117,7 @@ class TemplateReader:
                     if len(_TEMPLATE_VALUES_CACHE) > _MAX_TEMPLATE_CACHE:
                         _TEMPLATE_VALUES_CACHE.popitem(last=False)
                 self.values[key] = dict(extracted)
-            except (WorkbookDocument.DoesNotExist, ValidationError, OSError):
+            except (WorkbookDocument.DoesNotExist, ValidationError, OSError, KeyError, BadZipFile):
                 self.values[key] = {}
         return self.values[key]
 

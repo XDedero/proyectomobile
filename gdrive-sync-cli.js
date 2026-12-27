@@ -66,12 +66,15 @@ async function cloudPublishTarget(pdfId, knownExcelId = '') {
             && knownExcel.parents?.includes(GOOGLE_DRIVE_CONFIG.FOLDERS.EXCEL_CSV)
             && /\.xlsx$/i.test(knownExcel.name)
             && knownExcel.appProperties?.associationKey === key) {
-        return {
+        const targetObj = {
             id: file.id, name: file.name, projectKey: key, pdfVersion: file.modifiedTime,
             excelId: knownExcel.id, excelName: knownExcel.name, date: knownExcel.modifiedTime || file.modifiedTime,
             pdfRevision: file.version, excelRevision: knownExcel.version,
             pdfChecksum: file.sha256Checksum, excelChecksum: knownExcel.sha256Checksum,
         };
+        Object.defineProperty(targetObj, '_knownPdfFile', { value: file, enumerable: false });
+        Object.defineProperty(targetObj, '_knownExcelFile', { value: knownExcel, enumerable: false });
+        return targetObj;
     }
     const [pdfs, books] = await Promise.all([
         GoogleDriveService.listFilesInFolder(GOOGLE_DRIVE_CONFIG.FOLDERS.PDF, key),
@@ -87,6 +90,8 @@ async function cloudPublishTarget(pdfId, knownExcelId = '') {
         excelId: excel?.id || null, excelName: excel?.name || '', date: excel?.modifiedTime || pdf.modifiedTime,
         pdfRevision: pdf.version, excelRevision: excel?.version,
         pdfChecksum: pdf.sha256Checksum, excelChecksum: excel?.sha256Checksum };
+    Object.defineProperty(project, '_knownPdfFile', { value: pdf, enumerable: false });
+    if (excel) Object.defineProperty(project, '_knownExcelFile', { value: excel, enumerable: false });
     return project;
 }
 
@@ -236,12 +241,12 @@ async function main() {
         return;
     }
 
-    const isReadCommand = Boolean(
+    const isFastAuthCommand = Boolean(
         args['list-projects'] || args['publish-target'] || args['read-project']
-        || args['read-workbook'] || args['read-pieces']
+        || args['read-workbook'] || args['read-pieces'] || args['publish-project'] || args.upload
     );
     let tokenInfo;
-    if ((process.env.PLANOS_COMPANY_DRIVE || args['fast-auth'] || isReadCommand) && !args['check-token']) {
+    if ((process.env.PLANOS_COMPANY_DRIVE || args['fast-auth'] || isFastAuthCommand) && !args['check-token']) {
         try {
             await GoogleDriveAuth.getValidToken();
             tokenInfo = { valid: true, canWrite: true };
@@ -449,6 +454,7 @@ async function publishProjectBatch(spec, deps = {}) {
                     id: remote.id,
                     modifiedTime: remote.pdfVersion,
                     force: Boolean(spec.forceReplace),
+                    knownFile: remote._knownPdfFile || undefined,
                 } : undefined,
             });
         })();
@@ -462,7 +468,12 @@ async function publishProjectBatch(spec, deps = {}) {
         }
         const excelTarget = spec.shared && remote
             ? (remote.excelId
-                ? { id: remote.excelId, modifiedTime: remote.date, force: Boolean(spec.forceReplace) }
+                ? {
+                    id: remote.excelId,
+                    modifiedTime: remote.date,
+                    force: Boolean(spec.forceReplace),
+                    knownFile: remote._knownExcelFile || undefined,
+                }
                 : { missing: true, force: Boolean(spec.forceReplace) })
             : undefined;
         return drive.upsertFileToProjectFolder({
