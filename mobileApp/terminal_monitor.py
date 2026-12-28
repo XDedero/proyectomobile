@@ -722,18 +722,48 @@ def _sql_value(value):
     return _sql_text(value)
 
 
-def _mobile_project_manifest_sql(company_uuid, key, plan_name, manifest, *, files_update_sql=''):
-    if not company_uuid or not key:
+def _has_mobile_file_integrity(meta):
+    return bool(
+        meta
+        and re.fullmatch(r'[a-f0-9]{32}', str(meta.get('md5Checksum') or ''))
+        and str(meta.get('size') or '').isdigit()
+        and int(meta['size']) > 0
+    )
+
+
+def _mobile_project_manifest_sql(company_uuid, key, plan_name, manifest, *, files_update_sql='', insert_meta=None):
+    if not re.fullmatch(r'[0-9a-fA-F-]{36}', str(company_uuid or '')) or not key:
         return ''
     manifest_json = _sql_text(json.dumps(manifest, ensure_ascii=False))
+    if insert_meta is not None:
+        owner = str(insert_meta.get('owner_username') or '')
+        files_json = _sql_text(json.dumps({'source': insert_meta['source'], 'workbook': insert_meta['workbook']}))
+        statement = (
+            "INSERT INTO app_mobile.projects("
+            "company_id, project_key, revision, name, kind, owner_username, manifest, files, updated_at, deleted_at"
+            ") VALUES ("
+            f"{_sql_text(company_uuid)}::uuid, {_sql_text(key)}, gen_random_uuid(), "
+            f"{_sql_text(plan_name)}, 'pdf', {_sql_text(owner)}, {manifest_json}::jsonb, "
+            f"{files_json}::jsonb, now(), NULL"
+            ") ON CONFLICT (company_id, project_key) DO UPDATE SET "
+            "revision = EXCLUDED.revision, name = EXCLUDED.name, owner_username = EXCLUDED.owner_username, "
+            "manifest = EXCLUDED.manifest, "
+            "files = (COALESCE(app_mobile.projects.files, '{}'::jsonb) - 'workbook_sheet_cache') || EXCLUDED.files, "
+            "updated_at = now() "
+            "WHERE app_mobile.projects.deleted_at IS NULL;"
+        )
+    else:
+        statement = (
+            "UPDATE app_mobile.projects "
+            f"SET revision = gen_random_uuid(), name = {_sql_text(plan_name)}, "
+            f"manifest = {manifest_json}::jsonb{files_update_sql}, updated_at = now() "
+            f"WHERE company_id = {_sql_text(company_uuid)}::uuid "
+            f"AND project_key = {_sql_text(key)} AND deleted_at IS NULL;"
+        )
     inner = (
         "BEGIN "
         "IF to_regclass('app_mobile.projects') IS NOT NULL THEN "
-        "UPDATE app_mobile.projects "
-        f"SET revision = gen_random_uuid(), name = {_sql_text(plan_name)}, "
-        f"manifest = {manifest_json}::jsonb{files_update_sql}, updated_at = now() "
-        f"WHERE company_id = {_sql_text(company_uuid)}::uuid "
-        f"AND project_key = {_sql_text(key)} AND deleted_at IS NULL; "
+        f"{statement} "
         "END IF; "
         "END;"
     )
@@ -780,18 +810,28 @@ def _manifest_extra_sha256(manifest):
         descriptions = item.get('descriptions') or []
         maintenance = item.get('maintenance') or {}
         defects = item.get('maintenance_defects') or []
-        if sector_id or descriptions or maintenance or defects:
+        maintenance_key = item.get('maintenance_key') or ''
+        responsibles = item.get('maintenance_responsibles')
+        supervisors = item.get('maintenance_supervisors')
+        creator = item.get('button_creator') or ''
+        if (sector_id or descriptions or maintenance or defects or maintenance_key
+                or responsibles is not None or supervisors is not None or creator):
             marker_extras.append([
                 item.get('page'), item.get('label', ''), item.get('sheet', ''),
                 sector_id, descriptions, maintenance, defects,
+                maintenance_key, responsibles, supervisors, creator,
             ])
     marker_extras.sort(key=lambda row: json.dumps(row, sort_keys=True, ensure_ascii=False))
     payload = {
         'sectors': manifest.get('sectors') or [],
         'marker_extras': marker_extras,
-        'listing_sheets': [
-            [row.get('name'), bool(row.get('is_listing')), bool(row.get('is_primary'))]
-            for row in (manifest.get('sheets') or []) if row.get('is_listing')
+        'sheets_meta': [
+            [
+                row.get('name'), bool(row.get('is_listing')), bool(row.get('is_primary')),
+                bool(row.get('is_protected')), int(row.get('listing_order') or 0),
+                row.get('origin_uuid') or None,
+            ]
+            for row in (manifest.get('sheets') or [])
         ],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
@@ -1560,6 +1600,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     'modified_time': remote['pdfVersion'],
                     'drive_version': remote.get('pdfRevision'),
                     'sha256_checksum': remote['pdfChecksum'],
+                    'md5_checksum': remote.get('pdfMd5'),
+                    'size_bytes': int(remote['pdfSize']) if remote.get('pdfSize') else None,
                     'action': 'reused',
                 }
                 pdf_reused = True
@@ -1631,14 +1673,25 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             display_json = json.dumps(display).replace("'", "''")
             display_sql = f"UPDATE public.pdf_plans SET display_settings='{display_json}'::jsonb WHERE drive_file_id='{pdf_drive_id}';"
             files_update_sql = ''
-            wb_file_meta = _mobile_file_json(book, f'{basename}.xlsx', fallback_size=len(workbook_content))
-            if wb_file_meta:
-                files_expr = f"jsonb_set(COALESCE(files, '{{}}'::jsonb), '{{workbook}}', {_sql_text(json.dumps(wb_file_meta))}::jsonb, true)"
-                src_file_meta = _mobile_file_json(pdf, pdf_name, fallback_size=src_size, fallback_sha=actual_source_sha256)
-                if src_file_meta and src_file_meta.get('md5Checksum'):
-                    files_expr = f"jsonb_set({files_expr}, '{{source}}', {_sql_text(json.dumps(src_file_meta))}::jsonb, true)"
+            insert_meta = None
+            wb_file_meta = _mobile_file_json(book, f'{basename}.xlsx')
+            src_file_meta = _mobile_file_json(pdf, pdf_name, fallback_sha=actual_source_sha256)
+            if _has_mobile_file_integrity(wb_file_meta) and _has_mobile_file_integrity(src_file_meta):
+                insert_meta = {
+                    'owner_username': manifest.get('owner_username') or '',
+                    'source': src_file_meta,
+                    'workbook': wb_file_meta,
+                }
+            elif _has_mobile_file_integrity(wb_file_meta):
+                files_expr = (
+                    "jsonb_set(COALESCE(files, '{}'::jsonb) - 'workbook_sheet_cache', "
+                    f"'{{workbook}}', {_sql_text(json.dumps(wb_file_meta))}::jsonb, true)"
+                )
                 files_update_sql = f", files = {files_expr}"
-            mobile_sql = _mobile_project_manifest_sql(company_uuid, key, plan_name, manifest, files_update_sql=files_update_sql)
+            mobile_sql = _mobile_project_manifest_sql(
+                company_uuid, key, plan_name, manifest,
+                files_update_sql=files_update_sql, insert_meta=insert_meta,
+            )
             full_script = wrap(body + snapshot_markers + display_sql + mobile_sql, pdf_drive_id, True)
             delta = None
             known_ids = {}

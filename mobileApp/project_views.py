@@ -901,8 +901,8 @@ def download_project(request, kind, plan_id):
     plan = get_plan(kind, plan_id)
     try:
         archive = export_project(kind, plan)
-        if not getattr(settings, 'PLANOS_CLOUD_MODE', False):
-            target = {'pdf_plan': plan.draft_of_id or plan.pk}
+        if not getattr(settings, 'PLANOS_CLOUD_MODE', False) and not getattr(plan, 'draft_of_id', None):
+            target = {'pdf_plan': plan.pk}
             existing = SavedProject.objects.filter(**target).values_list('pk', 'content').first()
             if existing:
                 from .file_content import write_content

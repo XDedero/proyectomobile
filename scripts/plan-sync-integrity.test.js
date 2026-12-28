@@ -649,4 +649,48 @@ test('exportProjectWithProgress shows #planExportProgressBar, guards double clic
     assert.equal(detail.textContent, 'Fallo al empaquetar');
     assert.equal(ctx.exporting, false);
     assert.equal(statusMessages[0].err, true);
+
+    // Session-expiry redirect returning HTTP 200 HTML must never download a fake .planproj.
+    clicked.length = 0;
+    fetchMode = 'pending';
+    const htmlExport = ctx.exportProjectWithProgress('/api/projects/pdf/1/download/', 'Planta: Norte/Sur.pdf');
+    resolveFetch({
+        ok: true,
+        redirected: true,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : '') },
+        blob: async () => ({ size: 500 }),
+    });
+    await htmlExport;
+    assert.equal(bar.dataset.state, 'error');
+    assert.match(detail.textContent, /sesión expiró/i);
+    assert.equal(clicked.length, 0);
+    assert.equal(ctx.exporting, false);
+
+    // Non-ZIP 200 response (without redirect flag) must also fail cleanly.
+    fetchMode = 'pending';
+    const badMimeExport = ctx.exportProjectWithProgress('/api/projects/pdf/1/download/', 'Planta.pdf');
+    resolveFetch({
+        ok: true,
+        redirected: false,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : '') },
+        blob: async () => ({ size: 20 }),
+    });
+    await badMimeExport;
+    assert.equal(bar.dataset.state, 'error');
+    assert.match(detail.textContent, /no corresponde a un archivo \.planproj/i);
+    assert.equal(clicked.length, 0);
+    assert.equal(ctx.exporting, false);
+
+    // Filename sanitizes reserved filesystem characters and accepts application/zip.
+    fetchMode = 'pending';
+    const zipExport = ctx.exportProjectWithProgress('/api/projects/pdf/1/download/', 'Planta: Norte/Sur*?.pdf');
+    resolveFetch({
+        ok: true,
+        redirected: false,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/zip' : '') },
+        blob: async () => ({ size: 12 }),
+    });
+    await zipExport;
+    assert.equal(bar.dataset.state, 'done');
+    assert.deepEqual(clicked, [{ href: 'blob:test', download: 'Planta Norte Sur.planproj' }]);
 });

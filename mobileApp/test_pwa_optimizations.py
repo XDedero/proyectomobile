@@ -1154,7 +1154,13 @@ class AutosaveDecouplingAndMetadataOnlyTests(TestCase):
         original_pair = list(plan.cloud_base_state['drive_pair'])
         self.assertEqual(original_version, 'drv-xlsx-meta:2026-12-28T01:00:05Z')
         self.assertEqual(plan.cloud_base_state['synced_cloud']['remote_workbook_sha256'], remote_wb_sha)
-        self.assertTrue(any('UPDATE app_mobile.projects' in s and 'files = jsonb_set' in s for s in sql_log))
+        self.assertTrue(any(
+            'INSERT INTO app_mobile.projects' in s
+            and 'ON CONFLICT (company_id, project_key) DO UPDATE' in s
+            and "workbook_sheet_cache" in s
+            and 'deleted_at IS NULL' in s
+            for s in sql_log
+        ))
 
         # 2) Creating a sector + renaming/recoloring button + changing opacity/display_settings:
         #    ZERO Drive uploads, ZERO Node processes, ZERO sheet re-hashing, ONLY metadata SQL + app_mobile.projects.
@@ -1208,13 +1214,79 @@ class AutosaveDecouplingAndMetadataOnlyTests(TestCase):
         plan.refresh_from_db()
         self.assertNotIn('mobile_workbook', plan.cloud_base_state)
 
-        # 4) read_cloud_snapshot overlays latest manifest from app_mobile.projects when Drive workbook matches.
+        # 4) Editing only maintenance_responsibles still triggers metadata-only app_mobile.projects update.
+        from .models import PdfMarker
         from .project_service import build_project_manifest
+        plan.refresh_from_db()
+        base_resp = dict(plan.cloud_base_state)
+        base_resp['synced_cloud'] = {
+            **base_resp['synced_cloud'],
+            'manifest_extra_sha256': monitor._manifest_extra_sha256(build_project_manifest(plan)[0]),
+        }
+        plan.cloud_base_state = base_resp
+        plan.save(update_fields=['cloud_base_state'])
+        PdfMarker.objects.filter(pk=marker['id']).update(maintenance_responsibles=['operador_test'])
+        plan.refresh_from_db()
+        saved, _ = SavedProject.objects.update_or_create(pdf_plan=plan, defaults={'name': plan.name, 'saved_by': self.user, 'content': b''})
+        sql_log.clear()
+        with (
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()),
+            patch.object(monitor, '_run_gdrive_publish_batch', side_effect=AssertionError('Must not spawn Drive batch')),
+            patch.object(monitor, '_sync_pdf_plan_worker', side_effect=AssertionError('Must not upload PDF')),
+            patch.object(monitor, '_sync_workbook_worker', side_effect=AssertionError('Must not upload Excel')),
+            patch.object(cloud_projects, 'supabase_query', side_effect=fake_sql),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference='', live=True)
+        self.assertEqual(len(sql_log), 1)
+        self.assertIn('UPDATE app_mobile.projects', sql_log[0])
+        self.assertIn('operador_test', sql_log[0])
+
+        # 5) read_cloud_snapshot overlays latest manifest from app_mobile.projects when Drive workbook matches.
         wb_bytes = bytes(plan.workbook.content)
         wb_sha_actual = hashlib.sha256(wb_bytes).hexdigest()
         stale_manifest, _, _ = build_project_manifest(plan)
         stale_manifest['sectors'] = []
         fresh_manifest, _, _ = build_project_manifest(plan)
+
+        # 5b) _latest_mobile_manifest ignores corrupt rows missing name/markers list.
+        corrupt_manifest = {**fresh_manifest, 'markers': 'not-a-list'}
+        expected_sheets = [row['name'] for row in fresh_manifest['sheets']]
+        with patch.object(cloud_projects, 'supabase_query', return_value={'rows': [{'manifest': corrupt_manifest}]}):
+            self.assertIsNone(cloud_projects._latest_mobile_manifest(plan.cloud_key, 'drv-xlsx-meta', wb_sha_actual, expected_sheets))
+        unnamed_manifest = {**fresh_manifest, 'name': '   '}
+        with patch.object(cloud_projects, 'supabase_query', return_value={'rows': [{'manifest': unnamed_manifest}]}):
+            self.assertIsNone(cloud_projects._latest_mobile_manifest(plan.cloud_key, 'drv-xlsx-meta', wb_sha_actual, expected_sheets))
+
+        # 5c) Missing md5_checksum on workbook upload must never write an invalid files.workbook entry.
+        sql_log.clear()
+        incomplete_wb_plan = PdfPlan.objects.get(pk=plan_data['id'])
+        incomplete_wb_plan.cloud_base_state = {}
+        incomplete_wb_plan.save(update_fields=['cloud_base_state'])
+        with (
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()),
+            patch.object(cloud_projects, 'shared_publish_target', return_value={
+                'id': 'drv-pdf-meta', 'projectKey': incomplete_wb_plan.cloud_key, 'name': incomplete_wb_plan.name,
+                'pdfVersion': '2026-12-28T01:00:00Z', 'pdfChecksum': pdf_sha,
+                'excelId': 'drv-xlsx-meta', 'date': '2026-12-28T01:00:05Z',
+            }),
+            patch.object(cloud_projects, 'supabase_query', side_effect=fake_sql),
+            patch.object(monitor, '_sync_pdf_plan_worker', return_value={
+                'drive_file_id': 'drv-pdf-meta', 'modified_time': '2026-12-28T01:05:00Z',
+                'drive_version': '2', 'sha256_checksum': pdf_sha,
+            }),
+            patch.object(monitor, '_sync_workbook_worker', return_value={
+                'drive_file_id': 'drv-xlsx-meta', 'modified_time': '2026-12-28T01:05:05Z',
+                'drive_version': '4', 'sha256_checksum': 'c' * 64,
+            }),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', incomplete_wb_plan, None, saved.saved_at, content_reference='', live=True)
+        self.assertTrue(any('UPDATE app_mobile.projects' in s and 'files =' not in s for s in sql_log))
 
         def fake_read_drive(*args):
             out_dir = Path(args[args.index('--output') + 1])
@@ -1310,6 +1382,23 @@ class AutosaveDecouplingAndMetadataOnlyTests(TestCase):
             self.assertEqual([item['label'] for item in m3['markers']], ['Motor Fresco', 'Motor Dos'])
             self.assertEqual(SavedProject.objects.filter(pk=saved.pk).values_list('content', flat=True).get(), '')
             self.assertEqual(signals_fired, [])
+
+            # Exporting a private draft must never overwrite the parent plan's SavedProject.content.
+            from .models import PdfMarker
+            SavedProject.objects.filter(pk=saved.pk).update(content='documents/parent-sentinel.planproj')
+            draft = PdfPlan.objects.create(
+                name='Borrador Privado', source=plan.source, size=plan.size, pages=plan.pages,
+                workbook=plan.workbook, listing=plan.listing, imported_by=self.user,
+                draft_of=plan, draft_user=self.user,
+            )
+            PdfMarker.objects.create(plan=draft, page=1, x=0.1, y=0.1, label='Solo Borrador')
+            r_draft = self.client.get(reverse('download_project', args=['pdf', draft.pk]))
+            self.assertEqual(r_draft.status_code, 200)
+            r_draft.close()
+            self.assertEqual(
+                SavedProject.objects.filter(pk=saved.pk).values_list('content', flat=True).get(),
+                'documents/parent-sentinel.planproj',
+            )
 
     def test_create_marker_skips_eligible_users_for_future_maintenance_and_notifies_when_due(self):
         from datetime import date, timedelta

@@ -519,7 +519,11 @@ def _latest_mobile_manifest(project_key, excel_id, excel_sha256, expected_sheets
     if (not isinstance(manifest, dict)
             or manifest.get('format') != 'motor-plan-project'
             or manifest.get('version') != 3
-            or manifest.get('kind') != 'pdf'):
+            or manifest.get('kind') != 'pdf'
+            or not isinstance(manifest.get('name'), str)
+            or not manifest['name'].strip()
+            or not isinstance(manifest.get('markers'), list)
+            or not isinstance(manifest.get('sectors', []), list)):
         return None
     manifest_sheets = manifest.get('sheets')
     if not isinstance(manifest_sheets, list) or not manifest_sheets:

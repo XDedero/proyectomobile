@@ -893,13 +893,24 @@
                 planExportProgressEl.value = pct;
             }
         }, 100);
-        const stem = String(planName || active?.plan?.name || 'proyecto').replace(/\.[^.]+$/, '').trim() || 'proyecto';
+        const stem = String(planName || active?.plan?.name || 'proyecto')
+            .replace(/\.[^.]+$/, '')
+            .replace(/[\\/:*?"<>|]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim() || 'proyecto';
         const filename = `${stem}.planproj`;
         try {
             const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
             if (!response.ok) {
                 const data = await response.json().catch(() => ({}));
                 throw new Error(data.error || 'No se pudo generar el archivo .planproj.');
+            }
+            const contentType = String(response.headers?.get?.('content-type') || '');
+            if (response.redirected || /text\/html/i.test(contentType)) {
+                throw new Error('Tu sesión expiró. Inicia sesión nuevamente para exportar el plano.');
+            }
+            if (contentType && !/(?:zip|octet-stream)/i.test(contentType)) {
+                throw new Error('La respuesta del servidor no corresponde a un archivo .planproj válido.');
             }
             const blob = await response.blob();
             const blobUrl = URL.createObjectURL(blob);
