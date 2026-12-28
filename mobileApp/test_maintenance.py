@@ -1199,6 +1199,9 @@ class MaintenanceTests(TestCase):
             page = client.get(inbox_url)
             self.assertContains(page, 'Mantención hecha en APK')
             self.assertContains(page, 'data-inbox-empty hidden')
+            self.assertContains(page, 'data-inbox-sync-indicator')
+            self.assertContains(page, 'data-action-progress-label="Confirmando mantención…"')
+            self.assertContains(page, 'data-action-progress-label="Rechazando mantención…"')
 
 
 class OverdueNotificationMigrationTests(TransactionTestCase):

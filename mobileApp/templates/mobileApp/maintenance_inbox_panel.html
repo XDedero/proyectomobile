@@ -8,7 +8,13 @@
           <a class="back-link" href="{% url 'management_panel' %}" data-inbox-admin hidden>Administración</a>
         {% endif %}
       </nav>
-      <h1 id="inboxTitle">Buzón de notificaciones</h1>
+      <div class="inbox-heading-row">
+        <h1 id="inboxTitle">Buzón de notificaciones</h1>
+        <div class="inbox-sync-spinner" data-inbox-sync-indicator role="status" aria-live="polite" title="Buscando notificaciones recientes…" hidden>
+          <span class="inbox-spinner-ring" aria-hidden="true"></span>
+          <span class="visually-hidden">Buscando notificaciones recientes…</span>
+        </div>
+      </div>
     </header>
     <p class="text-secondary mt-3" data-inbox-status role="status" hidden></p>
     <button class="btn btn-outline-primary btn-sm" type="button" data-inbox-retry hidden>Reintentar</button>

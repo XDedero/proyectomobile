@@ -5,6 +5,7 @@
     const body = inbox.querySelector('[data-inbox-body]');
     const error = inbox.querySelector('[data-inbox-error]');
     const status = inbox.querySelector('[data-inbox-status]');
+    const syncIndicator = inbox.querySelector('[data-inbox-sync-indicator]');
     const retry = inbox.querySelector('[data-inbox-retry]');
     const back = inbox.querySelector('[data-inbox-back]');
     const adminLink = inbox.querySelector('[data-inbox-admin]');
@@ -21,6 +22,10 @@
     let version = 0;
     let reading;
     let lightboxOpener = null;
+    let actionProgressTimer = null;
+    let activeActionDisableTimer = null;
+    let activeActionProgress = null;
+    let activeActionForm = null;
 
     const lightbox = document.createElement('dialog');
     lightbox.className = 'evidence-lightbox';
@@ -104,6 +109,100 @@
         retry.hidden = !failed;
     }
 
+    function setSyncing(active) {
+        if (syncIndicator) syncIndicator.hidden = !active;
+    }
+
+    function progressLabelFor(form, submitter) {
+        if (submitter?.dataset?.actionProgressLabel) {
+            return submitter.dataset.actionProgressLabel;
+        }
+        const repairDecision = form.elements?.repair_decision?.value || '';
+        const maintenanceDecision = form.elements?.maintenance_decision?.value || '';
+        if (repairDecision) {
+            if (repairDecision === 'accept' && maintenanceDecision === 'accept') return 'Confirmando arreglo y mantención…';
+            if (repairDecision === 'accept' && maintenanceDecision === 'reject') return 'Confirmando revisión del arreglo…';
+            if (repairDecision === 'accept') return 'Confirmando arreglo…';
+            if (repairDecision === 'reject' && maintenanceDecision === 'accept') return 'Confirmando revisión del arreglo…';
+            if (repairDecision === 'reject') return 'Rechazando arreglo…';
+        }
+        return form.dataset.actionProgressLabel || 'Procesando…';
+    }
+
+    function clearActionProgress() {
+        if (actionProgressTimer !== null) {
+            window.clearInterval(actionProgressTimer);
+            actionProgressTimer = null;
+        }
+        if (activeActionDisableTimer !== null) {
+            window.clearTimeout(activeActionDisableTimer);
+            activeActionDisableTimer = null;
+        }
+        if (activeActionProgress) {
+            activeActionProgress.remove();
+            activeActionProgress = null;
+        }
+        if (activeActionForm) {
+            for (const btn of activeActionForm.querySelectorAll('button[type="submit"], [data-close-dialog]')) {
+                btn.disabled = false;
+                if (btn.dataset.originalLabel !== undefined) {
+                    btn.textContent = btn.dataset.originalLabel;
+                    delete btn.dataset.originalLabel;
+                }
+            }
+            activeActionForm = null;
+        }
+    }
+
+    function showActionProgress(form, submitter) {
+        clearActionProgress();
+        const bar = document.createElement('div');
+        bar.className = 'inbox-action-progress';
+        bar.dataset.actionProgress = '';
+        bar.setAttribute('role', 'status');
+        bar.setAttribute('aria-live', 'polite');
+
+        const head = document.createElement('div');
+        head.className = 'inbox-action-progress-head';
+
+        const label = document.createElement('span');
+        label.className = 'inbox-action-progress-label';
+        label.textContent = progressLabelFor(form, submitter);
+
+        const timer = document.createElement('span');
+        timer.className = 'inbox-action-progress-timer';
+        timer.textContent = '0,0 s';
+
+        const track = document.createElement('div');
+        track.className = 'inbox-action-progress-track';
+        track.setAttribute('aria-hidden', 'true');
+
+        const fill = document.createElement('span');
+        fill.className = 'inbox-action-progress-fill';
+
+        track.append(fill);
+        head.append(label, timer);
+        bar.append(head, track);
+        form.append(bar);
+
+        const startedAt = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+        const updateTimer = () => {
+            const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+            const seconds = Math.max(0, (now - startedAt) / 1000);
+            timer.textContent = `${seconds.toFixed(1).replace('.', ',')} s`;
+        };
+        actionProgressTimer = window.setInterval(updateTimer, 100);
+        activeActionProgress = bar;
+        activeActionForm = form;
+        // Defer disabling so the clicked submit button's name/value is still sent in the POST body.
+        activeActionDisableTimer = window.setTimeout(() => {
+            activeActionDisableTimer = null;
+            for (const btn of form.querySelectorAll('button[type="submit"], [data-close-dialog]')) {
+                btn.disabled = true;
+            }
+        }, 0);
+    }
+
     function prepareDevice() {
         document.dispatchEvent(new CustomEvent('inbox-device-ready', {
             detail: body.querySelector('#deviceNotifications'),
@@ -125,6 +224,7 @@
         const current = () => version === originalVersion && userId() === user;
         const options = { cache: 'no-store', credentials: 'same-origin', signal: request.signal };
         if (!content) showStatus('Cargando notificaciones…');
+        setSyncing(true);
         try {
             if (content && !force) {
                 const changesUrl = new URL(inbox.dataset.changesUrl, location.origin);
@@ -161,7 +261,10 @@
         } catch {
             if (current() && !content) showStatus('No se pudo cargar el buzón.', true);
         } finally {
-            if (reading === request) reading = null;
+            if (reading === request) {
+                reading = null;
+                setSyncing(false);
+            }
         }
     }
 
@@ -215,8 +318,13 @@
         } else {
             submitting = true;
             if (form.matches('[data-maintenance-submit]') && event.submitter) {
-                event.submitter.disabled = true;
+                if (event.submitter.dataset.originalLabel === undefined) {
+                    event.submitter.dataset.originalLabel = event.submitter.textContent;
+                }
                 event.submitter.textContent = 'Enviando…';
+            }
+            if (form.matches('[data-action-progress-form]')) {
+                showActionProgress(form, event.submitter);
             }
         }
     });
@@ -230,9 +338,12 @@
 
     function resetInbox() {
         if (lightbox.open) lightbox.close();
+        clearActionProgress();
+        submitting = false;
         version += 1;
         reading?.abort();
         reading = null;
+        setSyncing(false);
         body.replaceChildren();
         if (!panel) {
             location.replace(inbox.querySelector('nav a').href);
@@ -282,6 +393,7 @@
         window.addEventListener('app-user-changed', resetInbox);
     } else {
         prepareDevice();
+        refreshInbox();
     }
 
     const channel = window.appStartupSession?.channel ||
@@ -293,6 +405,7 @@
     window.addEventListener('pageshow', event => {
         if (!event.persisted) return;
         submitting = false;
+        clearActionProgress();
         refreshInbox();
     });
     document.addEventListener('visibilitychange', refreshInbox);

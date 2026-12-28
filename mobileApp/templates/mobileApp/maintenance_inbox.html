@@ -19,7 +19,13 @@
       <a class="back-link" href="{% url 'index' %}">← Volver a los planos</a>
       {% if can_reply %}<a class="back-link" href="{% url 'management_panel' %}">Administración</a>{% endif %}
     </nav>
-    <h1>Buzón de notificaciones</h1>
+    <div class="inbox-heading-row">
+      <h1>Buzón de notificaciones</h1>
+      <div class="inbox-sync-spinner" data-inbox-sync-indicator role="status" aria-live="polite" title="Buscando notificaciones recientes…" hidden>
+        <span class="inbox-spinner-ring" aria-hidden="true"></span>
+        <span class="visually-hidden">Buscando notificaciones recientes…</span>
+      </div>
+    </div>
   </header>
   {% for message in messages %}
     <div class="alert {% if message.tags == 'error' %}alert-danger{% else %}alert-success{% endif %}" role="status">{{ message }}</div>

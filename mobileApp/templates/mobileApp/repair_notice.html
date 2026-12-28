@@ -12,7 +12,7 @@
     <button type="button" class="btn btn-primary btn-sm" data-open-dialog="report-{{ item.pk }}">Informar arreglo</button>
     <dialog id="report-{{ item.pk }}" class="repair-dialog" aria-labelledby="report-heading-{{ item.pk }}">
       <h3 id="report-heading-{{ item.pk }}" class="h5">Informar arreglo de {{ task.piece }}</h3>
-      <form method="post" enctype="multipart/form-data" action="{% url 'submit_repair' task.pk %}">
+      <form method="post" enctype="multipart/form-data" action="{% url 'submit_repair' task.pk %}" data-action-progress-form data-action-progress-label="Enviando arreglo a revisión…">
         {% csrf_token %}<input type="hidden" name="attempt" value="{{ task.attempt }}">
         <label class="d-block mb-2">Título del arreglo<input class="form-control" name="title" maxlength="120" required></label>
         {% now 'Y-m-d' as today %}
@@ -34,7 +34,7 @@
     </dialog>
   {% endif %}
   {% if item.can_decline_repair %}
-    <form class="d-inline" method="post" action="{% url 'decline_repair' task.pk %}">
+    <form class="d-inline" method="post" action="{% url 'decline_repair' task.pk %}" data-action-progress-form data-action-progress-label="Eliminando solicitud de arreglo…">
       {% csrf_token %}<button type="submit" class="btn btn-outline-danger btn-sm">Eliminar solicitud de arreglo</button>
     </form>
   {% endif %}
@@ -43,7 +43,7 @@
   <dialog id="review-{{ item.pk }}" class="repair-dialog" aria-labelledby="review-heading-{{ item.pk }}">
     <h3 id="review-heading-{{ item.pk }}" class="h5">Revisar arreglo de {{ task.piece }}</h3>
     <p class="small">{{ task.assignee_name }} · {{ task.performed_on|date:'d-m-Y' }}</p>
-    <form method="post" action="{% url 'review_repair' task.pk %}">
+    <form method="post" action="{% url 'review_repair' task.pk %}" data-action-progress-form data-action-progress-label="Confirmando revisión…">
       {% csrf_token %}<input type="hidden" name="attempt" value="{{ task.attempt }}">
       <fieldset class="mb-3">
         <legend class="h6">Arreglo · {{ task.title }}</legend>

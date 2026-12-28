@@ -30,10 +30,10 @@
                 {% endfor %}
               </div>
             {% endif %}
-            <form method="post" action="{% url 'decide_maintenance' report.pk %}" class="d-flex flex-wrap gap-2">
+            <form method="post" action="{% url 'decide_maintenance' report.pk %}" class="d-flex flex-wrap gap-2" data-action-progress-form data-action-progress-label="Procesando mantención…">
               {% csrf_token %}
-              <button type="submit" name="decision" value="accept" class="btn btn-primary btn-sm">Aceptar mantención</button>
-              <button type="submit" name="decision" value="reject" class="btn btn-outline-danger btn-sm">Rechazar y volver a avisar</button>
+              <button type="submit" name="decision" value="accept" class="btn btn-primary btn-sm" data-action-progress-label="Confirmando mantención…">Aceptar mantención</button>
+              <button type="submit" name="decision" value="reject" class="btn btn-outline-danger btn-sm" data-action-progress-label="Rechazando mantención…">Rechazar y volver a avisar</button>
             </form>
           </article>
         {% endfor %}
@@ -80,7 +80,7 @@
         <p class="fw-semibold mb-1">{{ item.message }}</p>
         <p class="mb-0" style="white-space: pre-wrap">{{ item.description }}</p>
         {% if item.can_confirm_defect %}
-          <form method="post" action="{% url 'confirm_defect_notification' item.pk %}" class="mt-2">
+          <form method="post" action="{% url 'confirm_defect_notification' item.pk %}" class="mt-2" data-action-progress-form data-action-progress-label="Confirmando desperfecto…">
             {% csrf_token %}
             <button type="submit" class="btn btn-primary btn-sm">Confirmar desperfecto</button>
           </form>
@@ -111,7 +111,7 @@
           {% elif item.can_submit %}
             <details class="mt-3">
               <summary>{% if item.kind == 'retry' %}Volver a enviar mantención{% else %}Informar mantención realizada{% endif %}</summary>
-              <form class="mt-2" method="post" enctype="multipart/form-data" action="{% url 'submit_maintenance' item.pk %}" data-maintenance-submit>
+              <form class="mt-2" method="post" enctype="multipart/form-data" action="{% url 'submit_maintenance' item.pk %}" data-maintenance-submit data-action-progress-form data-action-progress-label="Enviando mantención a revisión…">
                 {% csrf_token %}
                 <label for="title-{{ item.pk }}" class="form-label">Título</label>
                 <input id="title-{{ item.pk }}" class="form-control mb-2" name="title" maxlength="120" required>
