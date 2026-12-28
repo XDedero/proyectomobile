@@ -465,3 +465,98 @@ test('pdf-workflow sorts button list numerically ascending then natural text and
     assert.doesNotMatch(renderSrc, /source_sheet/);
     assert.match(renderSrc, /pdf-marker-item-category/);
 });
+
+test('listSaved statusOnly never overwrites global can_delete_pdf_plan with false or null', async () => {
+    const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
+    const helperSrc = extractFunction(wfSrc, 'async function isOpenPlanProtectedFromDeletion(');
+    const listStart = wfSrc.indexOf('async function listSaved({ quiet = false, statusOnly = false } = {}) {');
+    assert.ok(listStart >= 0, 'listSaved should exist');
+    const bodyStart = wfSrc.indexOf(') {', listStart) + 2;
+    let depth = 0;
+    let listEnd = -1;
+    for (let i = bodyStart - 1; i < wfSrc.length; i++) {
+        if (wfSrc[i] === '{') depth++;
+        else if (wfSrc[i] === '}') {
+            depth--;
+            if (depth === 0) { listEnd = i + 1; break; }
+        }
+    }
+    const listSavedSrc = wfSrc.slice(listStart, listEnd);
+    const syncFnSrc = extractFunction(wfSrc, 'function syncUserDeletePermission(');
+
+    async function run({ statusOnly, response }) {
+        const appState = { user: { id: 1, permissions: { can_delete_plan: true, can_delete_pdf_plan: true } } };
+        const active = {
+            kind: 'pdf',
+            plan: { id: 10, original_plan_id: 10, saved_at: '2026-12-27T10:00:00Z', permissions: { can_delete_plan: true, can_delete_pdf_plan: true }, markers: [] },
+            refresh() {},
+        };
+        const badge = { textContent: '' };
+        const ctx = {
+            appState,
+            active,
+            saving: false,
+            deleting: false,
+            ownHistory: false,
+            libraryRequestVersion: 0,
+            libraryLoading: false,
+            librarySignature: null,
+            localRows: [],
+            cloudRows: [],
+            deviceRows: [],
+            lastCatalogRevision: '',
+            serverCloudMode: true,
+            cloudLoaded: false,
+            cloudFailed: false,
+            navigator: { onLine: true },
+            window: { pdfWorkflow: { currentPlan: active.plan, permissionsChanged() {} }, relOffline: {} },
+            byId: (id) => (id === 'savedCountBadge' ? badge : { textContent: '', classList: { contains: () => false } }),
+            appendPlanIdentity: () => {},
+            request: async () => response,
+            canApplyReplacement: () => false,
+            refreshReplacedPlan: async () => false,
+            applyCloudState: () => {},
+            update: () => {},
+            renderLibrary: () => {},
+            showCloudProjects: () => {},
+            libraryRows: () => [],
+            isBusy: () => false,
+            writeCachedCloudRows: () => {},
+            status: () => {},
+            removeMatchingDownloads: async () => {},
+            matchesDevice: () => false,
+            URLSearchParams, Array, Set, String, Boolean, Object, Date, Promise,
+        };
+        vm.runInNewContext(`${syncFnSrc}\n${helperSrc}\n${listSavedSrc}`, ctx);
+        await ctx.listSaved({ quiet: true, statusOnly });
+        return { appState, active };
+    }
+
+    // statusOnly with null or false must NOT revoke global or active delete permission.
+    for (const badVal of [null, false]) {
+        const res = await run({
+            statusOnly: true,
+            response: { plans: [], cached: [], availability: {}, deleted: [], can_delete_plans: badVal, catalog_revision: '' },
+        });
+        assert.equal(res.appState.user.permissions.can_delete_pdf_plan, true);
+        assert.equal(res.active.plan.permissions.can_delete_pdf_plan, true);
+    }
+
+    // statusOnly with currentSaved.permissions propagates an actual revocation cleanly.
+    const revoked = await run({
+        statusOnly: true,
+        response: {
+            plans: [{ kind: 'pdf', plan_id: 10, date: '2026-12-27T10:05:00Z', cloud_status: 'synced', permissions: { can_delete_plan: false, can_delete_pdf_plan: false } }],
+            cached: [], availability: {}, deleted: [], can_delete_plans: null, catalog_revision: '',
+        },
+    });
+    assert.equal(revoked.appState.user.permissions.can_delete_pdf_plan, false);
+    assert.equal(revoked.active.plan.permissions.can_delete_pdf_plan, false);
+
+    // Full listSaved syncs data.can_delete_plans boolean normally.
+    const fullSync = await run({
+        statusOnly: false,
+        response: { plans: [], cached: [], availability: {}, deleted: [], can_delete_plans: false, catalog_revision: '2' },
+    });
+    assert.equal(fullSync.appState.user.permissions.can_delete_pdf_plan, false);
+});

@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from io import BytesIO
+from types import SimpleNamespace
 from zipfile import BadZipFile, ZipFile
 
 from django.contrib.auth.signals import user_logged_in, user_logged_out
@@ -973,8 +974,95 @@ def publication_lock(saved_pk):
                 cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
 
 
+class _FallbackPdfUploadRequired(Exception):
+    pass
+
+
+def _seq_item(seq, index, default=''):
+    return seq[index] if isinstance(seq, (list, tuple)) and len(seq) > index and seq[index] else default
+
+
+_SHEET_HASH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sheet-hash-backfill')
+_SHEET_HASH_BACKFILL_LOCK = threading.Lock()
+_PENDING_SHEET_HASH_JOBS = {}
+_SHEET_HASH_DRAINING = False
+
+
+def _backfill_sheet_hashes(plan_pk, wb_version, workbook_sha256, workbook_content, rows, included_pks):
+    from .cloud_save import build_sheets_state
+
+    if not workbook_content or not rows or not wb_version or not workbook_sha256:
+        return
+    current_base = PdfPlan.objects.filter(
+        pk=plan_pk, cloud_workbook_version=wb_version,
+    ).values_list('cloud_base_state', flat=True).first()
+    if (not isinstance(current_base, dict)
+            or current_base.get('workbook_sha256') != workbook_sha256
+            or isinstance(current_base.get('sheets'), dict)):
+        return
+    try:
+        sheets_state = build_sheets_state(workbook_content, rows, included_pks)
+    except Exception as exc:
+        _log_line(f'  ↳ [SHEET HASH BACKFILL SKIP] plan={plan_pk}: {exc}')
+        return
+    with transaction.atomic():
+        plan = PdfPlan.objects.select_for_update().filter(
+            pk=plan_pk, cloud_workbook_version=wb_version,
+        ).first()
+        if not plan or not isinstance(plan.cloud_base_state, dict):
+            return
+        if (plan.cloud_base_state.get('workbook_sha256') != workbook_sha256
+                or isinstance(plan.cloud_base_state.get('sheets'), dict)):
+            return
+        plan.cloud_base_state = {**plan.cloud_base_state, 'sheets': sheets_state}
+        plan.save(update_fields=['cloud_base_state'])
+
+
+def _schedule_sheet_hash_backfill(plan_pk, wb_version, workbook_sha256, workbook_content, rows, included_pks):
+    global _SHEET_HASH_DRAINING
+    if 'test' in sys.argv:
+        _backfill_sheet_hashes(plan_pk, wb_version, workbook_sha256, workbook_content, rows, included_pks)
+        return
+    from .tenant_runtime import capture_workspace, workspace
+
+    company = workspace.get()
+    job_key = (company.company_id if company else None, plan_pk)
+    job_args = (plan_pk, wb_version, workbook_sha256, workbook_content, rows, included_pks)
+
+    def drain():
+        global _SHEET_HASH_DRAINING
+        try:
+            while True:
+                with _SHEET_HASH_BACKFILL_LOCK:
+                    if not _PENDING_SHEET_HASH_JOBS:
+                        _SHEET_HASH_DRAINING = False
+                        return
+                    next_key = next(iter(_PENDING_SHEET_HASH_JOBS))
+                    _, job_fn, args = _PENDING_SHEET_HASH_JOBS.pop(next_key)
+                close_old_connections()
+                try:
+                    job_fn(*args)
+                except Exception as exc:
+                    _log_line(f'  ↳ [SHEET HASH BACKFILL ERROR] {exc}')
+                finally:
+                    close_old_connections()
+        except Exception:
+            with _SHEET_HASH_BACKFILL_LOCK:
+                _SHEET_HASH_DRAINING = False
+            raise
+
+    wrapped_job = capture_workspace(_backfill_sheet_hashes)
+    with _SHEET_HASH_BACKFILL_LOCK:
+        _PENDING_SHEET_HASH_JOBS[job_key] = (job_key, wrapped_job, job_args)
+        if _SHEET_HASH_DRAINING:
+            return
+        _SHEET_HASH_DRAINING = True
+    _SHEET_HASH_EXECUTOR.submit(drain)
+
+
 def _run_gdrive_publish_batch(spec):
     from pathlib import Path
+    from .cloud_projects import CloudUnavailable
     from .tenant_runtime import drive_environment
 
     with tempfile.TemporaryDirectory(prefix='planos-batch-') as directory:
@@ -993,22 +1081,31 @@ def _run_gdrive_publish_batch(spec):
             payload['manifestFile'] = str(manifest_path)
         spec_path = temp_dir / 'spec.json'
         spec_path.write_text(json.dumps(payload), encoding='utf-8')
-        proc = subprocess.run(
-            ['node', GDRIVE_CLI, '--fast-auth', '--publish-project', '--spec', str(spec_path)],
-            capture_output=True, text=True, encoding='utf-8', errors='replace',
-            timeout=120,
-            env=drive_environment(),
-        )
+        try:
+            proc = subprocess.run(
+                ['node', GDRIVE_CLI, '--fast-auth', '--publish-project', '--spec', str(spec_path)],
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=120,
+                env=drive_environment(),
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            raise CloudUnavailable('No se pudo comunicar con el almacenamiento en la nube. Se reintentará la sincronización automáticamente.')
         output = (proc.stdout or '').strip().splitlines()
-        result = json.loads(output[-1]) if output else {}
+        try:
+            result = json.loads(output[-1]) if output else {}
+        except (ValueError, TypeError):
+            result = {}
+        if not isinstance(result, dict):
+            result = {}
         if result.get('ok'):
             return result
-        err_msg = str(result.get('error') or proc.stderr or '')
+        raw_error = result.get('error')
+        err_msg = str(raw_error or proc.stderr or '').strip()
         if 'FALLBACK_PDF_UPLOAD_REQUIRED' in err_msg:
-            return None
-        if err_msg:
-            _log_line(f"  ↳ [GDRIVE-CLOUD BATCH ERROR] {err_msg}")
-        return None
+            raise _FallbackPdfUploadRequired()
+        _log_line(f"  ↳ [GDRIVE-CLOUD BATCH ERROR] {err_msg or f'exit {proc.returncode}'}")
+        public_msg = str(raw_error).strip() if isinstance(raw_error, str) and raw_error.strip() else 'No se pudo subir el proyecto en la nube. Se reintentará la sincronización automáticamente.'
+        raise CloudUnavailable(public_msg)
 
 
 def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference=None, manifest=None,
@@ -1076,6 +1173,21 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     else:
         base_state = capture_base_state(plan, manifest=manifest, document=document, marker_pks=marker_pks,
                                         previous_base=plan.cloud_base_state, include_sheet_hashes=not live)
+    backfill_rows = None
+    backfill_included = None
+    if base_state.get('sheets') is None:
+        used_sheets = {item['sheet'] for item in manifest.get('markers', [])}
+        sheet_rows = list(document.plan_sheets.all())
+        backfill_rows = [
+            SimpleNamespace(
+                pk=row.pk, name=row.name, is_listing=row.is_listing, is_primary=row.is_primary,
+                is_protected=row.is_protected, listing_order=row.listing_order, origin_uuid=row.origin_uuid,
+            ) for row in sheet_rows
+        ]
+        backfill_included = {
+            row.pk for row in sheet_rows
+            if row.name != 'Sin fichas' or row.is_listing or row.name in used_sheets
+        }
     zip_bytes = None
     source_sha256, workbook_sha256 = base_state['source'], base_state['workbook_sha256']
     workbook_ref = document.__dict__.get('content')
@@ -1136,12 +1248,22 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         with open_plan_source('pdf', PdfPlan.objects.get(pk=plan_pk)) as stream:
             return stream.read()
 
+    def _preserve_sheets(target_base, prev_base_state):
+        if (target_base.get('sheets') is None
+                and isinstance(prev_base_state, dict)
+                and isinstance(prev_base_state.get('sheets'), dict)
+                and prev_base_state.get('workbook_sha256') == target_base.get('workbook_sha256')
+                and prev_base_state.get('sheet_names') == target_base.get('sheet_names')):
+            return {**target_base, 'sheets': prev_base_state['sheets']}
+        return target_base
+
     def publish():
         state, error = 'error', 'No se pudo almacenar el proyecto completo en la nube. Se reintentará la sincronización automáticamente.'
         completed = 5
         timings = []
         stage, started = 'queued', queued_at
         pdf_reused = unchanged = superseded = False
+        pending_backfill = None
 
         def is_superseded():
             return not SavedProject.objects.filter(**target).exists()
@@ -1195,8 +1317,9 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 if is_superseded():
                     superseded = True
                     return False
+                merged_base = _preserve_sheets({**prev_base, **base_state}, prev_base)
                 receipt = {'sql': full_script, 'pdf_pk': plan_pk, 'workbook_version': workbook_version_now,
-                           'base_state': {**prev_base, **base_state}, 'synced_cloud': {**synced, 'remote_marker_ids': {}}}
+                           'base_state': merged_base, 'synced_cloud': {**synced, 'remote_marker_ids': {}}}
                 SavedProject.objects.filter(**target).update(cloud_receipt=receipt, cloud_status='uploaded', cloud_error='',
                                                              cloud_stage='database', cloud_progress=100)
                 completed = 100
@@ -1212,8 +1335,9 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 synced['remote_marker_ids'] = ids
             elif script is not None and with_ids:
                 synced['remote_marker_ids'] = {}
+            merged_base = _preserve_sheets({**prev_base, **base_state}, prev_base)
             PdfPlan.objects.filter(pk=plan_pk, cloud_workbook_version=current_previous_workbook_version).update(
-                cloud_base_state={**prev_base, **base_state, 'synced_cloud': synced})
+                cloud_base_state={**merged_base, 'synced_cloud': synced})
             return True
 
         try:
@@ -1262,15 +1386,21 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             )
             known_key = (
                 (prev_cloud.get('key') if prev_cloud else '')
-                or ((prev_base.get('drive_checksums') or [None])[0])
-                or ((prev_base.get('drive_pair') or [None])[0])
+                or _seq_item(prev_base.get('drive_checksums'), 0)
+                or _seq_item(prev_base.get('drive_pair'), 0)
                 or ''
             )
             known_pdf_sha = (
                 (prev_cloud.get('source_sha256') if prev_cloud else '')
-                or ((prev_base.get('drive_checksums') or [None, None, None])[2])
+                or _seq_item(prev_base.get('drive_checksums'), 2)
                 or prev_base.get('source')
                 or ''
+            )
+            previous_excel_id = (
+                current_previous_workbook_version.partition(':')[0]
+                or (prev_cloud.get('excel_id') if prev_cloud else '')
+                or _seq_item(prev_base.get('drive_checksums'), 3)
+                or _seq_item(prev_base.get('drive_pair'), 3)
             )
             known_title = (prev_cloud.get('title') if prev_cloud else '') or prev_base.get('name') or ''
             if current_shared:
@@ -1289,7 +1419,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                         workbook_options['drive_target'] = {'id': remote['excelId'], 'modifiedTime': remote['date'], 'force': True}
                     else:
                         workbook_options['drive_target'] = {
-                            'missing': True, 'previous_id': current_previous_workbook_version.partition(':')[0], 'force': True,
+                            'missing': True, 'previous_id': previous_excel_id, 'force': True,
                         }
             actual_workbook_sha256 = hashlib.sha256(workbook_content).hexdigest()
             can_reuse_pdf = bool(
@@ -1309,7 +1439,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 batch_spec = {
                     'shared': current_shared,
                     'pdfId': current_pdf_id,
-                    'expectedExcelId': current_previous_workbook_version.partition(':')[0],
+                    'expectedExcelId': previous_excel_id,
                     'associationKey': key,
                     'pdfLocalKey': assoc_key or f'local_pdf_{plan_pk}',
                     'workbookLocalKey': f"{key}_xlsx" if key.startswith('project_') else f'local_xlsx_{workbook_args[0]}',
@@ -1325,8 +1455,11 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     source = read_source_only()
                     batch_spec['pdfSha256'] = hashlib.sha256(source).hexdigest()
                     batch_spec['pdfBytes'] = source
-                batch_res = _run_gdrive_publish_batch(batch_spec)
-                if not batch_res and current_shared and batch_spec.get('pdfBytes') is None:
+                try:
+                    batch_res = _run_gdrive_publish_batch(batch_spec)
+                except _FallbackPdfUploadRequired:
+                    if not current_shared or batch_spec.get('pdfBytes') is not None:
+                        raise CloudUnavailable('No se pudo subir el proyecto en la nube.')
                     source = read_source_only()
                     batch_spec['pdfSha256'] = hashlib.sha256(source).hexdigest()
                     batch_spec['pdfBytes'] = source
@@ -1337,6 +1470,25 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 if batch_res.get('remote'):
                     remote = batch_res['remote']
                     key = remote.get('projectKey') or key
+                    if current_shared:
+                        pdf_options.setdefault('drive_target', {
+                            'id': current_pdf_id,
+                            'modifiedTime': remote.get('pdfVersion') or '',
+                            'force': True,
+                        })
+                        if not workbook_options.get('drive_target'):
+                            if remote.get('excelId'):
+                                workbook_options['drive_target'] = {
+                                    'id': remote['excelId'],
+                                    'modifiedTime': remote.get('date') or '',
+                                    'force': True,
+                                }
+                            else:
+                                workbook_options['drive_target'] = {
+                                    'missing': True,
+                                    'previous_id': previous_excel_id,
+                                    'force': True,
+                                }
                 pdf = batch_res['pdf']
                 book = batch_res['workbook']
                 pdf_reused = pdf.get('action') == 'reused'
@@ -1434,7 +1586,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             checksums = drive_pair_checksums(remote)
             synced = synced_state(pdf_drive_id, excel_drive_id, key, actual_source_sha256, actual_workbook_sha256,
                                   known_ids if delta is not None else {})
-            receipt = {'sql': full_script, 'pdf_pk': plan_pk, 'workbook_version': wb_version, 'base_state': base_state,
+            preserved_base = _preserve_sheets(dict(base_state), prev_base)
+            receipt = {'sql': full_script, 'pdf_pk': plan_pk, 'workbook_version': wb_version, 'base_state': preserved_base,
                        'synced_cloud': {**synced, 'remote_marker_ids': {}}}
             if pair or checksums:
                 receipt.update(drive_pair=pair, drive_checksums=checksums)
@@ -1458,7 +1611,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     synced['remote_marker_ids'] = ids
                 elif not registered or with_ids:
                     synced['remote_marker_ids'] = {}
-                updated_base = dict(base_state)
+                updated_base = _preserve_sheets(dict(base_state), prev_base)
                 if pair:
                     updated_base['drive_pair'] = pair
                 if checksums:
@@ -1466,6 +1619,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 updated_base['synced_cloud'] = synced
                 local.filter(cloud_workbook_version=wb_version).update(
                     cloud_base_state=updated_base)
+                if updated_base.get('sheets') is None and backfill_rows is not None and workbook_content:
+                    pending_backfill = (plan_pk, wb_version, actual_workbook_sha256, workbook_content, backfill_rows, backfill_included)
         except CloudUnavailable as exc:
             error = str(exc)
         except Exception as exc:
@@ -1483,14 +1638,16 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 invalidate_cloud_projects_cache()
             SavedProject.objects.filter(**target).update(cloud_status=state, cloud_error=error,
                 cloud_stage='done' if state == 'synced' else state, cloud_progress=100 if state == 'synced' else completed)
+        return pending_backfill
 
     def publish_in_order():
+        pending_backfill = None
         if not pinned_now[0] and pinned_refs:
             _pin_content_refs(pinned_refs)
             pinned_now[0] = True
         try:
             with publication_lock(saved_pk or plan_pk):
-                publish()
+                pending_backfill = publish()
         finally:
             if pinned_now[0]:
                 released = _unpin_content_refs(pinned_refs)
@@ -1503,6 +1660,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                             for model in (WorkbookDocument, SavedProject)
                         ):
                             _schedule_cleanup_replaced_content(ref)
+        if pending_backfill is not None:
+            _schedule_sheet_hash_backfill(*pending_backfill)
 
     def schedule():
         if enqueue_sync_task is _ORIGINAL_ENQUEUE_SYNC_TASK and pinned_refs:

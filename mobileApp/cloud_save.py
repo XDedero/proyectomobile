@@ -195,12 +195,12 @@ def capture_base_state(plan, content=None, *, source=None, manifest=None, docume
     included = [row for row in rows if row.name != 'Sin fichas' or row.is_listing or row.name in used]
     names = [row.name for row in rows]
     known = previous.get('sheets') or {}
-    if not include_sheet_hashes:
-        hashes = None
-    elif (previous.get('workbook_sha256') == workbook_sha256 and previous.get('sheet_names') == names
+    if (previous.get('workbook_sha256') == workbook_sha256 and previous.get('sheet_names') == names
             and isinstance(known, dict)
             and all(str(row.pk) in known and isinstance(known[str(row.pk)], dict) and known[str(row.pk)].get('hash') for row in included)):
         hashes = {str(row.pk): known[str(row.pk)]['hash'] for row in included}
+    elif not include_sheet_hashes:
+        hashes = None
     else:
         if workbook is None:
             workbook = bytes(document.content)
@@ -218,6 +218,15 @@ def capture_base_state(plan, content=None, *, source=None, manifest=None, docume
     return {'name': manifest['name'], 'mode': manifest['workbook_mode'], 'source': source_hash, 'display': manifest.get('display_settings', {}), 'sectors': manifest.get('sectors', []),
             'source_name': source_name, 'source_size': plan.size, 'workbook_sha256': workbook_sha256, 'sheet_names': names,
             'buttons': buttons, 'sheets': sheets_state}
+
+
+def build_sheets_state(workbook_bytes, rows, included_pks=None):
+    hashes = _sheet_hashes(workbook_bytes, rows)
+    included = [row for row in rows if included_pks is None or row.pk in included_pks]
+    return {str(row.pk): {
+        'hash': hashes[str(row.pk)], 'listing': row.is_listing, 'primary': row.is_primary,
+        'protected': row.is_protected, 'order': row.listing_order, 'origin': str(row.origin_uuid or ''),
+    } for row in included}
 
 
 def added_buttons(base, current):

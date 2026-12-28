@@ -255,8 +255,8 @@ def saved_projects(request):
                                   if can_access_plan(request.user, saved.pdf_plan)],
                          'cached': [] if mine or status_only else cached_projects(request.user),
                          'availability': availability,
-                         'deleted': [] if status_only else recent_deleted_plans(),
-                         'can_delete_plans': False if status_only else user_can_delete_plans(request.user),
+                         'deleted': recent_deleted_plans(),
+                         'can_delete_plans': None if status_only else user_can_delete_plans(request.user),
                          'cloud_mode': bool(settings.PLANOS_CLOUD_MODE),
                          'catalog_revision': '' if status_only else catalog_revision_token()})
 

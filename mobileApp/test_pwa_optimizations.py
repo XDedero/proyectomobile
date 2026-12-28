@@ -635,6 +635,12 @@ class ButtonPlacementSpeedOptimizationTests(TestCase):
         pdf_bytes = upload.read()
         pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
         plan_data = plan_fixture(self.client, 'pdf', SimpleUploadedFile('Rapido.pdf', pdf_bytes, content_type='application/pdf')).json()
+        res_btn = self.client.post(
+            plan_data['markers_url'],
+            json.dumps({'page': 1, 'x': 0.25, 'y': 0.25, 'label': 'Motor Base', 'origin': 'blank', 'category_id': str(self.category.pk)}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_btn.status_code, 201, res_btn.content)
         plan = PdfPlan.objects.get(pk=plan_data['id'])
         plan.cloud_origin = 'drv-pdf-speed'
         plan.cloud_workbook_version = 'drv-xlsx-speed:2026-12-27T10:00:00Z'
@@ -696,8 +702,15 @@ class ButtonPlacementSpeedOptimizationTests(TestCase):
             }
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps(result) + '\n', stderr='')
 
+        hash_states = []
+        real_sheet_hashes = cloud_save._sheet_hashes
+
+        def spy_sheet_hashes(*args, **kwargs):
+            hash_states.append(SavedProject.objects.filter(pk=saved.pk).values_list('cloud_status', flat=True).first())
+            return real_sheet_hashes(*args, **kwargs)
+
         with (
-            patch.object(cloud_save, '_sheet_hashes', side_effect=AssertionError('_sheet_hashes must not run on live=True')),
+            patch.object(cloud_save, '_sheet_hashes', side_effect=spy_sheet_hashes),
             patch('mobileApp.tenant_runtime.drive_environment', return_value={'PLANOS_COMPANY_DRIVE': '{}'}),
             patch.object(monitor, 'is_monitor_enabled', return_value=True),
             patch.object(monitor, '_log_line'),
@@ -713,9 +726,207 @@ class ButtonPlacementSpeedOptimizationTests(TestCase):
 
         self.assertEqual(len(commands), 1)
         self.assertIn('--publish-project', commands[0])
+        self.assertEqual(hash_states, ['synced'])
         plan.refresh_from_db()
-        self.assertIsNone(plan.cloud_base_state.get('sheets'))
+        self.assertIsInstance(plan.cloud_base_state.get('sheets'), dict)
+        self.assertEqual(len(plan.cloud_base_state['sheets']), 1)
         self.assertEqual(cloud_save.added_buttons(plan.cloud_base_state, plan.cloud_base_state), [])
+
+        # Adding another button after live backfill is detected cleanly by added_buttons (enabling merge_only_additions).
+        res_btn2 = self.client.post(
+            plan_data['markers_url'],
+            json.dumps({'page': 1, 'x': 0.5, 'y': 0.5, 'label': 'Motor Nuevo', 'origin': 'blank', 'category_id': str(self.category.pk)}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_btn2.status_code, 201, res_btn2.content)
+        plan.refresh_from_db()
+        self.assertEqual(len(cloud_save.added_buttons(plan.cloud_base_state, cloud_save.capture_base_state(plan))), 1)
+
+        # capture_base_state with include_sheet_hashes=False preserves previous sheets when workbook is unchanged.
+        reused_base = cloud_save.capture_base_state(plan, previous_base=plan.cloud_base_state, include_sheet_hashes=False)
+        self.assertIsNone(reused_base['sheets'])
+
+        # When workbook bytes and sheet list match previous_base, include_sheet_hashes=False reuses previous sheets.
+        synced_base = cloud_save.capture_base_state(plan)
+        reused_unchanged = cloud_save.capture_base_state(plan, previous_base=synced_base, include_sheet_hashes=False)
+        self.assertEqual(reused_unchanged['sheets'], synced_base['sheets'])
+
+    def test_saved_projects_status_only_returns_none_for_can_delete_plans_and_calls_deleted(self):
+        from .accounts import next_test_rut
+
+        primary_admin = get_user_model().objects.create_superuser('primary_del_admin', password='clave')
+        UserProfile.objects.update_or_create(
+            user=primary_admin,
+            defaults={'rut': next_test_rut(), 'role': UserProfile.Role.ADMINISTRATOR, 'is_primary_administrator': True, 'can_delete_plans': True},
+        )
+        self.client.force_login(primary_admin)
+        plan_data = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        plan = PdfPlan.objects.get(pk=plan_data['id'])
+        SavedProject.objects.update_or_create(pdf_plan=plan, defaults={'name': plan.name, 'saved_by': primary_admin, 'content': b''})
+
+        with patch('mobileApp.cloud_projects.recent_deleted_plans', return_value=[{'cloud_key': 'k_del'}]) as deleted_spy:
+            st = self.client.get(f"{reverse('saved_projects')}?status=1&pdf={plan.pk}")
+        self.assertEqual(st.status_code, 200)
+        deleted_spy.assert_called_once()
+        st_json = st.json()
+        self.assertIsNone(st_json['can_delete_plans'])
+        self.assertEqual(st_json['deleted'], [{'cloud_key': 'k_del'}])
+
+        full = self.client.get(reverse('saved_projects')).json()
+        self.assertIs(full['can_delete_plans'], True)
+
+        worker = get_user_model().objects.create_user('no_delete_worker', password='clave')
+        UserProfile.objects.update_or_create(
+            user=worker,
+            defaults={'rut': next_test_rut(), 'role': UserProfile.Role.WORKER, 'can_delete_plans': False},
+        )
+        self.client.force_login(worker)
+        self.assertIs(self.client.get(reverse('saved_projects')).json()['can_delete_plans'], False)
+        self.assertIsNone(self.client.get(f"{reverse('saved_projects')}?status=1&pdf={plan.pk}").json()['can_delete_plans'])
+
+    def test_batched_publish_recovers_missing_drive_excel_without_duplicate_row(self):
+        upload = pdf_upload()
+        pdf_bytes = upload.read()
+        pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+        plan_data = plan_fixture(self.client, 'pdf', SimpleUploadedFile('Recuperar.pdf', pdf_bytes, content_type='application/pdf')).json()
+        plan = PdfPlan.objects.get(pk=plan_data['id'])
+        plan.cloud_origin = 'drv-pdf-rec'
+        plan.cloud_workbook_version = 'drv-xlsx-old:2026-12-27T10:00:00Z'
+        plan.cloud_base_state = {
+            'name': plan.name,
+            'source': pdf_sha,
+            'drive_checksums': [plan.cloud_key, 'drv-pdf-rec', pdf_sha, 'drv-xlsx-old', '0' * 64],
+        }
+        plan.save(update_fields=['cloud_origin', 'cloud_workbook_version', 'cloud_base_state'])
+        saved, _ = SavedProject.objects.update_or_create(
+            pdf_plan=plan, defaults={'name': plan.name, 'saved_by': self.user, 'content': b''},
+        )
+        executed_sql = []
+
+        def fake_batch(cmd, **kwargs):
+            spec_path = Path(cmd[cmd.index('--spec') + 1])
+            spec = json.loads(spec_path.read_text(encoding='utf-8'))
+            wb_raw = Path(spec['workbookFile']).read_bytes()
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({
+                'ok': True,
+                'remote': {
+                    'id': 'drv-pdf-rec', 'name': spec['pdfName'], 'projectKey': spec['associationKey'],
+                    'pdfVersion': '2026-12-27T10:00:00Z', 'excelId': None, 'excelName': '',
+                    'date': '2026-12-27T10:00:00Z', 'pdfRevision': '1', 'pdfChecksum': pdf_sha,
+                },
+                'pdf': {
+                    'drive_file_id': 'drv-pdf-rec', 'name': spec['pdfName'],
+                    'modified_time': '2026-12-27T10:00:00Z', 'drive_version': '1',
+                    'sha256_checksum': pdf_sha, 'action': 'reused',
+                },
+                'workbook': {
+                    'drive_file_id': 'drv-xlsx-new', 'name': spec['workbookName'],
+                    'modified_time': '2026-12-27T10:05:00Z', 'drive_version': '2',
+                    'sha256_checksum': hashlib.sha256(wb_raw).hexdigest(), 'action': 'created',
+                },
+            }) + '\n', stderr='')
+
+        def spy_sql(sql, *, read_only=False):
+            executed_sql.append(sql)
+            return {'rows': [{'saved': True}]}
+
+        with (
+            patch('mobileApp.tenant_runtime.drive_environment', return_value={'PLANOS_COMPANY_DRIVE': '{}'}),
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()),
+            patch.object(cloud_projects, 'supabase_query', side_effect=spy_sql),
+            patch.object(monitor, 'subprocess') as mon_sub,
+        ):
+            mon_sub.run.side_effect = fake_batch
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference='', live=True)
+
+        self.assertTrue(executed_sql)
+        self.assertIn("drive_file_id = 'drv-xlsx-old'", executed_sql[0])
+        self.assertIn("NOT EXISTS (SELECT 1 FROM public.workbook_documents WHERE drive_file_id = 'drv-xlsx-new')", executed_sql[0])
+
+    def test_batched_publish_preserves_drive_error_and_retries_only_on_fallback(self):
+        upload = pdf_upload()
+        pdf_bytes = upload.read()
+        pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+        plan_data = plan_fixture(self.client, 'pdf', SimpleUploadedFile('Errores.pdf', pdf_bytes, content_type='application/pdf')).json()
+        plan = PdfPlan.objects.get(pk=plan_data['id'])
+        plan.cloud_origin = 'drv-pdf-err'
+        plan.cloud_workbook_version = 'drv-xlsx-err:2026-12-27T10:00:00Z'
+        plan.cloud_base_state = {
+            'name': plan.name, 'source': pdf_sha,
+            'drive_checksums': [plan.cloud_key, 'drv-pdf-err', pdf_sha, 'drv-xlsx-err', '0' * 64],
+        }
+        plan.save(update_fields=['cloud_origin', 'cloud_workbook_version', 'cloud_base_state'])
+        saved, _ = SavedProject.objects.update_or_create(
+            pdf_plan=plan, defaults={'name': plan.name, 'saved_by': self.user, 'content': b''},
+        )
+
+        calls = []
+
+        def fake_error(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 1,
+                stdout=json.dumps({'ok': False, 'error': 'El PDF original ya no está disponible en la nube.'}) + '\n',
+                stderr='',
+            )
+
+        with (
+            patch('mobileApp.tenant_runtime.drive_environment', return_value={'PLANOS_COMPANY_DRIVE': '{}'}),
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()),
+            patch.object(monitor, 'subprocess') as mon_sub,
+        ):
+            mon_sub.run.side_effect = fake_error
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference='', live=True)
+
+        self.assertEqual(len(calls), 1)
+        saved.refresh_from_db()
+        self.assertEqual(saved.cloud_status, 'error')
+        self.assertEqual(saved.cloud_error, 'El PDF original ya no está disponible en la nube.')
+
+        fallback_specs = []
+
+        def fake_fallback(cmd, **kwargs):
+            spec_path = Path(cmd[cmd.index('--spec') + 1])
+            spec = json.loads(spec_path.read_text(encoding='utf-8'))
+            fallback_specs.append('pdfFile' in spec)
+            if len(fallback_specs) == 1:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout=json.dumps({'ok': False, 'error': 'FALLBACK_PDF_UPLOAD_REQUIRED'}) + '\n', stderr='',
+                )
+            wb_raw = Path(spec['workbookFile']).read_bytes()
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({
+                'ok': True,
+                'remote': {
+                    'id': 'drv-pdf-err', 'name': spec['pdfName'], 'projectKey': spec['associationKey'],
+                    'pdfVersion': '2026-12-27T10:00:00Z', 'excelId': 'drv-xlsx-err', 'excelName': spec['workbookName'],
+                    'date': '2026-12-27T10:05:00Z', 'pdfRevision': '2', 'excelRevision': '2',
+                    'pdfChecksum': pdf_sha, 'excelChecksum': hashlib.sha256(wb_raw).hexdigest(),
+                },
+                'pdf': {'drive_file_id': 'drv-pdf-err', 'name': spec['pdfName'], 'modified_time': '2026-12-27T10:00:00Z', 'drive_version': '2', 'sha256_checksum': pdf_sha, 'action': 'updated'},
+                'workbook': {'drive_file_id': 'drv-xlsx-err', 'name': spec['workbookName'], 'modified_time': '2026-12-27T10:05:00Z', 'drive_version': '2', 'sha256_checksum': hashlib.sha256(wb_raw).hexdigest(), 'action': 'updated'},
+            }) + '\n', stderr='')
+
+        with (
+            patch('mobileApp.tenant_runtime.drive_environment', return_value={'PLANOS_COMPANY_DRIVE': '{}'}),
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()),
+            patch.object(cloud_projects, 'supabase_query', return_value={'rows': [{'saved': True}]}),
+            patch.object(monitor, 'subprocess') as mon_sub,
+        ):
+            mon_sub.run.side_effect = fake_fallback
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference='', live=True)
+
+        self.assertEqual(fallback_specs, [False, True])
+        saved.refresh_from_db()
+        self.assertEqual(saved.cloud_status, 'synced')
 
     def test_template_reader_caches_unchanged_sheets_across_appends(self):
         from . import button_descriptions
@@ -731,12 +942,79 @@ class ButtonPlacementSpeedOptimizationTests(TestCase):
             val1 = reader.read(doc1.pk, name1)
         self.assertTrue(val1)
 
+        # L1 cache hit by storage reference does not read bytes or open ZipFile.
+        with (
+            patch.object(button_descriptions, 'ZipFile', side_effect=AssertionError('L1 ref cache must not open ZipFile')),
+            patch.object(button_descriptions.TemplateReader, '_package', side_effect=AssertionError('L1 ref cache must not call _package')),
+        ):
+            with button_descriptions.TemplateReader(doc1) as reader:
+                self.assertEqual(reader.read(doc1.pk, name1), val1)
+
         wb2, name2 = append_sheet(wb1, tpl, tpl_sheet, 'Motor 2')
         doc2 = WorkbookDocument.objects.create(name='Plano2.xlsx', content=wb2, plan_mode='template', updated_by=self.user)
         with patch.object(button_descriptions, 'load_document', side_effect=AssertionError('Unchanged sheet should hit per-sheet cache')):
             with button_descriptions.TemplateReader(doc2) as reader:
                 self.assertEqual(reader.read(doc2.pk, name1), val1)
                 self.assertEqual(reader.read(doc2.pk, name2), val1)
+
+    def test_template_reader_handles_corrupt_xml_mixed_case_and_date1904(self):
+        from zipfile import ZipFile
+        from . import button_descriptions
+
+        button_descriptions._TEMPLATE_VALUES_CACHE.clear()
+        self.assertEqual(button_descriptions._workbook_epoch_flag(b'<workbook><workbookPr date1904="0"/></workbook>'), b'\x00')
+        self.assertEqual(button_descriptions._workbook_epoch_flag(b'<workbook><workbookPr date1904="1"/></workbook>'), b'\x01')
+        self.assertEqual(button_descriptions._workbook_epoch_flag(b'<workbook><workbookPr date1904="true"/></workbook>'), b'\x01')
+        self.assertEqual(button_descriptions._workbook_epoch_flag(b'<broken'), b'\x00')
+
+        closed = []
+
+        class TrackingZip(ZipFile):
+            def close(self):
+                closed.append(True)
+                super().close()
+
+        def make_zip(entries):
+            buf = BytesIO()
+            with ZipFile(buf, 'w') as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+            return buf.getvalue()
+
+        # Corrupt XML / missing <sheets> must return {} safely and close ZipFile.
+        bad_doc = WorkbookDocument.objects.create(
+            name='Corrupt.xlsx',
+            content=make_zip({'xl/workbook.xml': b'<broken'}),
+            updated_by=self.user,
+        )
+        with patch.object(button_descriptions, 'ZipFile', TrackingZip):
+            with button_descriptions.TemplateReader(bad_doc) as reader:
+                self.assertEqual(reader.read(bad_doc.pk, 'Hoja1'), {})
+        self.assertTrue(closed)
+
+        no_sheets_doc = WorkbookDocument.objects.create(
+            name='NoSheets.xlsx',
+            content=make_zip({'xl/workbook.xml': b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>'}),
+            updated_by=self.user,
+        )
+        with button_descriptions.TemplateReader(no_sheets_doc) as reader:
+            self.assertEqual(reader.read(no_sheets_doc.pk, 'Hoja1'), {})
+
+        # Mixed-case ZIP members produce non-empty strings_digest and avoid collisions.
+        mixed_doc = WorkbookDocument.objects.create(
+            name='Mixed.xlsx',
+            content=make_zip({
+                'xl/Workbook.xml': b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr date1904="0"/><sheets><sheet name="Hoja1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+                'xl/_rels/workbook.xml.rels': b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+                'xl/SharedStrings.xml': b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Hola</t></si></sst>',
+                'xl/Styles.xml': b'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+                'xl/worksheets/sheet1.xml': b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>',
+            }),
+            updated_by=self.user,
+        )
+        with button_descriptions.TemplateReader(mixed_doc) as reader:
+            _, _, _, _, _, strings_digest, _ = reader._package(mixed_doc.pk)
+            self.assertTrue(strings_digest)
 
     def test_create_marker_skips_eligible_users_for_future_maintenance_and_notifies_when_due(self):
         from datetime import date, timedelta

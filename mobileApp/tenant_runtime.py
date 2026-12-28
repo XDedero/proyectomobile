@@ -33,13 +33,25 @@ _MAX_DRIVE_CACHE = 128
 _READY_SCHEMAS = set()
 _READY_LOCK = Lock()
 _MAX_READY_SCHEMAS = 512
+_LEGACY_DISABLED_LOCK = Lock()
+_LEGACY_DISABLED_CACHE = None
+_LEGACY_DISABLED_TTL = 30.0
 
 
 def _runtime_cache_enabled():
     return 'test' not in sys.argv
 
 
+def invalidate_legacy_workspace_cache():
+    global _LEGACY_DISABLED_CACHE
+    with _LEGACY_DISABLED_LOCK:
+        _LEGACY_DISABLED_CACHE = None
+
+
 def invalidate_company_drive_cache(company_id=None):
+    from .models import RELONCAVI_COMPANY_ID
+    if company_id is None or str(company_id) == str(RELONCAVI_COMPANY_ID):
+        invalidate_legacy_workspace_cache()
     with _DRIVE_CACHE_LOCK:
         if company_id is None:
             _DRIVE_CACHE.clear()
@@ -104,10 +116,21 @@ def schema_name(company_id):
 
 def legacy_workspace_disabled():
     """The legacy Django workspace has no company session of its own."""
+    global _LEGACY_DISABLED_CACHE
     if not settings.PLANOS_CLOUD_MODE:
         return False
+    use_cache = _runtime_cache_enabled()
+    if use_cache:
+        now = monotonic()
+        with _LEGACY_DISABLED_LOCK:
+            if _LEGACY_DISABLED_CACHE is not None and now - _LEGACY_DISABLED_CACHE[0] < _LEGACY_DISABLED_TTL:
+                return _LEGACY_DISABLED_CACHE[1]
     from .models import Company, RELONCAVI_COMPANY_ID
-    return Company.objects.filter(pk=RELONCAVI_COMPANY_ID, status=Company.Status.ARCHIVED).exists()
+    disabled = Company.objects.filter(pk=RELONCAVI_COMPANY_ID, status=Company.Status.ARCHIVED).exists()
+    if use_cache:
+        with _LEGACY_DISABLED_LOCK:
+            _LEGACY_DISABLED_CACHE = (monotonic(), disabled)
+    return disabled
 
 
 def drive_environment():
@@ -116,7 +139,7 @@ def drive_environment():
     if company is None:
         if legacy_workspace_disabled():
             from .cloud_projects import CloudUnavailable
-            raise CloudUnavailable('El almacenamiento de Reloncav? fue desvinculado.')
+            raise CloudUnavailable('El almacenamiento de Reloncaví fue desvinculado.')
         if settings.PLANOS_CLOUD_MODE:
             from .drive_credentials import registered_credentials
             from .models import RELONCAVI_COMPANY_ID

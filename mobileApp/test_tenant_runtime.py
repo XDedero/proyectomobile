@@ -101,8 +101,9 @@ class LegacyRemovalTests(TestCase):
     def test_archived_legacy_workspace_disables_its_drive_even_with_registered_credentials(self):
         Company.objects.filter(pk=RELONCAVI_COMPANY_ID).update(status=Company.Status.ARCHIVED)
         with patch('mobileApp.drive_credentials.registered_credentials') as registry:
-            with self.assertRaises(CloudUnavailable):
+            with self.assertRaises(CloudUnavailable) as raised:
                 drive_environment()
+            self.assertIn('Reloncaví', str(raised.exception))
             registry.assert_not_called()
 
     def test_archived_legacy_workspace_closes_active_web_sessions(self):
@@ -114,3 +115,33 @@ class LegacyRemovalTests(TestCase):
         result = self.client.get('/api/auth/session/')
         self.assertEqual(result.status_code, 200)
         self.assertNotIn('_auth_user_id', self.client.session)
+
+    def test_legacy_workspace_disabled_caches_and_invalidates(self):
+        from . import tenant_runtime
+
+        tenant_runtime.invalidate_legacy_workspace_cache()
+        with (patch('mobileApp.tenant_runtime._runtime_cache_enabled', return_value=True),
+              self.assertNumQueries(1)):
+            self.assertFalse(tenant_runtime.legacy_workspace_disabled())
+            self.assertFalse(tenant_runtime.legacy_workspace_disabled())
+        Company.objects.filter(pk=RELONCAVI_COMPANY_ID).update(status=Company.Status.ARCHIVED)
+        tenant_runtime.invalidate_company_drive_cache(RELONCAVI_COMPANY_ID)
+        with (patch('mobileApp.tenant_runtime._runtime_cache_enabled', return_value=True),
+              self.assertNumQueries(1)):
+            self.assertTrue(tenant_runtime.legacy_workspace_disabled())
+        tenant_runtime.invalidate_legacy_workspace_cache()
+
+    def test_archived_legacy_login_message_has_spanish_accent(self):
+        from django.contrib.auth import get_user_model
+        from .models import UserProfile
+
+        user = get_user_model().objects.create_user(username='legacy_login_user', password='clave-segura')
+        UserProfile.objects.update_or_create(user=user, defaults={'rut': '12345678-5', 'role': UserProfile.Role.WORKER})
+        Company.objects.filter(pk=RELONCAVI_COMPANY_ID).update(status=Company.Status.ARCHIVED)
+        res = self.client.post(
+            '/api/auth/login/',
+            json.dumps({'rut': '12345678-5', 'password': 'clave-segura'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 403)
+        self.assertIn('no está disponible', res.json()['error'])

@@ -1217,7 +1217,9 @@
             const data = await request(`/api/projects/?${parameters}`);
             if (version !== libraryRequestVersion || appState.user?.id !== userId) return;
             if (typeof data.cloud_mode === 'boolean') serverCloudMode = data.cloud_mode;
-            syncUserDeletePermission(data.can_delete_plans);
+            if (!statusOnly && typeof data.can_delete_plans === 'boolean') {
+                syncUserDeletePermission(data.can_delete_plans);
+            }
             const pdfState = data.availability?.pdf;
             if (pdfState?.replaced_by && pdfState.detail_url && active?.kind === 'pdf'
                 && (active.plan.original_plan_id || active.plan.id) === pdfState.id) {
@@ -1299,6 +1301,9 @@
                 const sectorScopeChanged = current.plan.permissions?.allowed_sector_id !== currentSaved.permissions?.allowed_sector_id
                     || current.plan.permissions?.can_create_sectors !== currentSaved.permissions?.can_create_sectors;
                 if (currentSaved.permissions) {
+                    if (typeof currentSaved.permissions.can_delete_pdf_plan === 'boolean') {
+                        syncUserDeletePermission(currentSaved.permissions.can_delete_pdf_plan);
+                    }
                     current.plan.permissions = {...currentSaved.permissions};
                     if (fullEditChanged || sectorScopeChanged) {
                         for (const button of current.plan.markers || []) {
