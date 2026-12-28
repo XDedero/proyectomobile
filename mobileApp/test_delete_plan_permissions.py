@@ -15,7 +15,8 @@ from django.utils import timezone
 from . import cloud_projects
 from .models import (
     DefectRepair, DeletedPlanRecord, LatestMaintenance, LivePlanState, MaintenanceNotification,
-    PdfMarker, PdfPlan, PlanEditGrant, PlanWorkbookSheet, ProjectSyncReceipt, SavedProject,
+    MaintenancePartUsage, MaintenanceSubmission, PdfMarker, PdfPlan, PlanEditGrant, PlanWorkbookSheet,
+    ProjectSyncReceipt, RepairEvidence, ResolvedDefect, SavedProject, SparePart, SparePartMovement,
     UserProfile, WorkbookDocument,
 )
 from .test_pdf import pdf_upload
@@ -205,3 +206,162 @@ class DeletePlanPermissionsAndPermanentDeletionTests(TestCase):
         reimported_pdf = plan_fixture(primary_c, 'pdf', pdf_upload())
         self.assertEqual(reimported_pdf.status_code, 201, reimported_pdf.content[:400])
         self.assertNotEqual(reimported_pdf.json()['cloud_key'], cloud_key)
+
+    def test_plan_deletion_cleans_all_related_records_and_preserves_unrelated_data(self):
+        primary_c, plan = self.create_plan(self.primary)
+        _, other_plan = self.create_plan(self.primary)
+        plan_obj = PdfPlan.objects.get(pk=plan['id'])
+        other_obj = PdfPlan.objects.get(pk=other_plan['id'])
+        other_obj.name = 'Plano Vigente Distinto'
+        other_obj.save(update_fields=['name'])
+        plan_obj.name = 'Plano Eliminado Único'
+        plan_obj.save(update_fields=['name'])
+
+        marker = self.post(primary_c, plan['markers_url'], {
+            'page': 1, 'x': 0.2, 'y': 0.3, 'label': 'Bomba Uno',
+            'maintenance': {'last_date': (date.today() - timedelta(days=10)).isoformat(), 'interval': 5, 'unit': 'days'},
+        }).json()['marker']
+        mkey = PdfMarker.objects.get(pk=marker['id']).maintenance_key
+        orphan_mkey = uuid4()
+        today = timezone.localdate()
+
+        part = SparePart.objects.create(
+            name='Sello test', code='SEL-1', is_mandatory=True, stock=8, min_stock=2, alert_enabled=True,
+        )
+        part_uploading = SparePart.objects.create(
+            name='Perno upload', code='PER-1', is_mandatory=True, stock=9, min_stock=2, alert_enabled=True,
+        )
+        SparePartMovement.objects.create(
+            spare_part=part, movement_type=SparePartMovement.MovementType.MAINTENANCE,
+            delta=-2, stock_after=8, note='Uso en arreglo',
+        )
+
+        open_repair = DefectRepair.objects.create(
+            id=uuid4(), maintenance_key=mkey, plan_key=plan_obj.cloud_key, plan_name=plan_obj.name,
+            button_name='Bomba Uno', piece='Eje', defect='Vibración',
+            assigned_by=self.primary, assignee=self.worker, assigner_name='Primary', assignee_name='Worker',
+            status=DefectRepair.Status.OPEN,
+        )
+        done_repair = DefectRepair.objects.create(
+            id=uuid4(), maintenance_key=orphan_mkey, plan_key='', plan_name=plan_obj.name,
+            button_name='Bomba Dos', piece='Sello', defect='Fuga',
+            assigned_by=self.primary, assignee=self.worker, assigner_name='Primary', assignee_name='Worker',
+            status=DefectRepair.Status.DONE,
+        )
+        ResolvedDefect.objects.create(pk=done_repair.pk)
+        evidence = RepairEvidence.objects.create(
+            repair=open_repair, drive_id='drv_ev_1', maintenance=False, cleanup_after=timezone.now() + timedelta(days=1),
+        )
+        MaintenancePartUsage.objects.create(
+            spare_part=part, part_name=part.name, part_code=part.code, quantity=2, stock_deducted=True,
+            repair=open_repair, maintenance_key=mkey, status=MaintenancePartUsage.Status.RESERVED,
+        )
+        pending_sub = MaintenanceSubmission.objects.create(
+            maintenance_key=mkey, submitted_by=self.worker, status=MaintenanceSubmission.Status.PENDING,
+            last_maintenance=today - timedelta(days=10), due_date=today - timedelta(days=5),
+            plan_name=plan_obj.name, button_name='Bomba Uno', responsible_name='Worker', title='Hecho',
+        )
+        uploading_sub = MaintenanceSubmission.objects.create(
+            maintenance_key=orphan_mkey, submitted_by=self.worker, status=MaintenanceSubmission.Status.UPLOADING,
+            last_maintenance=today - timedelta(days=10), due_date=today - timedelta(days=5),
+            plan_name=plan_obj.name, button_name='Bomba Dos', responsible_name='Worker', title='Subiendo',
+        )
+        MaintenancePartUsage.objects.create(
+            spare_part=part_uploading, part_name=part_uploading.name, part_code=part_uploading.code, quantity=1, stock_deducted=True,
+            submission=uploading_sub, maintenance_key=orphan_mkey, status=MaintenancePartUsage.Status.RESERVED,
+        )
+        DeletedPlanRecord.objects.create(cloud_key=plan_obj.cloud_key, cloud_origin='drv_old_origin')
+
+        for kind, extra in (
+            (MaintenanceNotification.Kind.ALERT, {'maintenance_key': mkey, 'responsible': self.worker}),
+            (MaintenanceNotification.Kind.REMINDER, {'maintenance_key': mkey, 'responsible': self.worker, 'last_maintenance': today, 'due_date': today}),
+            (MaintenanceNotification.Kind.RETRY, {'maintenance_key': mkey, 'responsible': self.worker}),
+            (MaintenanceNotification.Kind.CONFIRMED, {'maintenance_key': mkey}),
+            (MaintenanceNotification.Kind.REVIEW, {'maintenance_key': mkey, 'review_report': pending_sub}),
+            (MaintenanceNotification.Kind.REPLY, {'maintenance_key': mkey, 'responsible': self.worker}),
+            (MaintenanceNotification.Kind.DEFECT, {'maintenance_key': None, 'plan_name': plan_obj.name, 'button_name': 'Bomba Uno'}),
+            (MaintenanceNotification.Kind.REPAIR, {'repair': open_repair, 'maintenance_key': None}),
+            (MaintenanceNotification.Kind.INSPECT, {'repair': open_repair, 'maintenance_key': None}),
+            (MaintenanceNotification.Kind.GENERAL, {'plan_name': plan_obj.name, 'button_name': 'Bomba Uno', 'title': 'Arreglo confirmado'}),
+        ):
+            MaintenanceNotification.objects.create(
+                kind=kind, recipient=self.primary, day=today,
+                plan_name=extra.pop('plan_name', plan_obj.name),
+                button_name=extra.pop('button_name', 'Bomba Uno'),
+                **extra,
+            )
+
+        unrelated_alert = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.ALERT, recipient=self.worker, responsible=self.worker,
+            maintenance_key=uuid4(), day=today, plan_name=other_obj.name, button_name='Otro',
+        )
+        general_announce = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.GENERAL, recipient=self.worker, day=today,
+            plan_name='', button_name='', title='Aviso empresa', message='Reunión',
+        )
+        low_stock_notice = MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.LOW_STOCK, recipient=self.primary, day=today,
+            plan_name=plan_obj.name, button_name='', title='Stock bajo', spare_part=part,
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.post(primary_c, plan['delete_url']).status_code, 200)
+
+        self.assertFalse(DefectRepair.objects.filter(pk__in=[open_repair.pk, done_repair.pk]).exists())
+        self.assertFalse(ResolvedDefect.objects.filter(pk=done_repair.pk).exists())
+        evidence.refresh_from_db()
+        self.assertIsNone(evidence.repair_id)
+        self.assertFalse(MaintenanceSubmission.objects.filter(pk__in=[pending_sub.pk, uploading_sub.pk]).exists())
+        self.assertFalse(MaintenancePartUsage.objects.filter(maintenance_key__in=[mkey, orphan_mkey]).exists())
+        self.assertFalse(LatestMaintenance.objects.filter(pk__in=[mkey, orphan_mkey]).exists())
+        self.assertFalse(DeletedPlanRecord.objects.filter(cloud_key=plan_obj.cloud_key).exists())
+        self.assertFalse(MaintenanceNotification.objects.filter(plan_name=plan_obj.name).exclude(kind=MaintenanceNotification.Kind.LOW_STOCK).exists())
+        self.assertFalse(MaintenanceNotification.objects.filter(maintenance_key__in=[mkey, orphan_mkey]).exists())
+        self.assertTrue(MaintenanceNotification.objects.filter(pk=unrelated_alert.pk).exists())
+        self.assertTrue(MaintenanceNotification.objects.filter(pk=general_announce.pk).exists())
+        self.assertTrue(MaintenanceNotification.objects.filter(pk=low_stock_notice.pk).exists())
+        # Physically used stock stays deducted; only incomplete uploading submission restores stock.
+        part.refresh_from_db()
+        part_uploading.refresh_from_db()
+        self.assertEqual(part.stock, 8)
+        self.assertEqual(part_uploading.stock, 10)
+        self.assertTrue(SparePartMovement.objects.filter(spare_part=part).exists())
+
+    def test_delete_cloud_project_without_local_copy_cleans_orphan_records(self):
+        primary_c = self.as_user(self.primary)
+        cloud_key = 'project_orphan_cloud_999'
+        cloud_name = 'Plano Solo Nube 999'
+        mkey = uuid4()
+        today = timezone.localdate()
+
+        PlanEditGrant.objects.create(user=self.worker, cloud_key=cloud_key, level='full')
+        DeletedPlanRecord.objects.create(cloud_key=cloud_key, cloud_origin='pdf_orphan_999')
+        repair = DefectRepair.objects.create(
+            id=uuid4(), maintenance_key=mkey, plan_key=cloud_key, plan_name=cloud_name,
+            button_name='Motor Z', piece='Rodamiento', defect='Ruido',
+            assigned_by=self.primary, assignee=self.worker, assigner_name='Primary', assignee_name='Worker',
+        )
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.REPAIR, recipient=self.worker, repair=repair,
+            maintenance_key=None, day=today, plan_name=cloud_name, button_name='Motor Z',
+        )
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.DEFECT, recipient=self.primary,
+            maintenance_key=None, day=today, plan_name=cloud_name, button_name='Motor Z',
+        )
+        LatestMaintenance.objects.create(pk=mkey, title='Vieja', performed_on=today)
+
+        pair = {'id': 'pdf_orphan_999', 'excelId': 'xlsx_orphan_999', 'name': cloud_name, 'projectKey': cloud_key}
+        with (
+            patch.object(cloud_projects, 'list_cloud_projects', return_value=[pair]),
+            patch.object(cloud_projects, 'drive_command') as drive,
+            patch.object(cloud_projects, 'supabase_query', return_value={'rows': []}),
+        ):
+            resp = self.post(primary_c, reverse('delete_cloud_project', args=['pdf_orphan_999']))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        drive.assert_called_once()
+        self.assertFalse(PlanEditGrant.objects.filter(cloud_key=cloud_key).exists())
+        self.assertFalse(DeletedPlanRecord.objects.filter(cloud_key=cloud_key).exists())
+        self.assertFalse(DefectRepair.objects.filter(pk=repair.pk).exists())
+        self.assertFalse(LatestMaintenance.objects.filter(pk=mkey).exists())
+        self.assertFalse(MaintenanceNotification.objects.filter(plan_name=cloud_name).exists())

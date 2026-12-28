@@ -309,19 +309,31 @@ def clear_plan_files(kind, plan):
             transaction.on_commit(lambda storage=storage, name=name: _delete_unreferenced_plan_source(storage, name))
 
 
-def permanently_delete_plan_records(plans, *, keep_cloud=False):
+def permanently_delete_plan_records(
+    plans,
+    *,
+    keep_cloud=False,
+    extra_cloud_keys=(),
+    extra_cloud_origins=(),
+    extra_plan_names=(),
+):
     """Permanently delete plans and all local DB/storage artifacts with no tombstones."""
     from django.db.models import Q
+    from .device_push import push_worker_wakeup
     from .maintenance_alerts import touch_inboxes
     from .maintenance_reports import cleanup_report, mark_for_cleanup
     from .models import (
         DefectRepair, DeletedPlanRecord, LatestMaintenance, MaintenanceNotification,
-        MaintenanceSubmission, PdfMarker, PlanEditGrant, ResolvedDefect,
+        MaintenancePartUsage, MaintenanceSubmission, PdfMarker, PlanEditGrant, ResolvedDefect,
     )
     from .repair_evidence import release_evidence
+    from .spare_parts import confirm_maintenance_parts, restore_maintenance_parts
 
     target_plans = list({plan.pk: plan for plan in plans}.values())
-    if not target_plans:
+    extra_keys = {key.strip() for key in extra_cloud_keys if isinstance(key, str) and key.strip()}
+    extra_origins = {origin.strip() for origin in extra_cloud_origins if isinstance(origin, str) and origin.strip()}
+    extra_names = {name.strip() for name in extra_plan_names if isinstance(name, str) and name.strip()}
+    if not target_plans and not extra_keys and not extra_origins and not extra_names:
         return []
     deleted_ids = [plan.pk for plan in target_plans]
     published_plans = [plan for plan in target_plans if not plan.draft_of_id]
@@ -331,25 +343,37 @@ def permanently_delete_plan_records(plans, *, keep_cloud=False):
     all_plan_ids = [plan.pk for plan in all_plans]
 
     source_files = [(plan.source.storage, plan.source.name) for plan in all_plans if plan.source]
-    saved_refs = [ref for ref in SavedProject.objects.filter(pdf_plan_id__in=all_plan_ids).values_list('content', flat=True) if isinstance(ref, str) and ref]
+    saved_refs = [ref for ref in SavedProject.objects.filter(pdf_plan_id__in=all_plan_ids).values_list('content', flat=True) if isinstance(ref, str) and ref] if all_plan_ids else []
     workbook_ids = set()
     for plan in all_plans:
         if plan.workbook_id:
             workbook_ids.add(plan.workbook_id)
         if plan.listing_id:
             workbook_ids.add(plan.listing_id)
-    for wb_id, src_id in PdfMarker.objects.filter(plan_id__in=all_plan_ids).values_list('workbook_id', 'source_workbook_id'):
-        if wb_id:
-            workbook_ids.add(wb_id)
-        if src_id:
-            workbook_ids.add(src_id)
+    if all_plan_ids:
+        for wb_id, src_id in PdfMarker.objects.filter(plan_id__in=all_plan_ids).values_list('workbook_id', 'source_workbook_id'):
+            if wb_id:
+                workbook_ids.add(wb_id)
+            if src_id:
+                workbook_ids.add(src_id)
 
-    published_keys = {plan.cloud_key for plan in published_plans if plan.cloud_key}
-    published_origins = {plan.cloud_origin for plan in published_plans if plan.cloud_origin}
+    published_keys = {plan.cloud_key for plan in published_plans if plan.cloud_key} | extra_keys
+    published_origins = {plan.cloud_origin for plan in published_plans if plan.cloud_origin} | extra_origins
+    published_plan_names = {plan.name for plan in published_plans if plan.name and plan.name.strip()} | extra_names
     maintenance_keys = set(
         PdfMarker.objects.filter(plan_id__in=published_ids, maintenance_key__isnull=False)
         .values_list('maintenance_key', flat=True)
     ) if published_ids else set()
+    marker_repair_ids = set()
+    if published_ids:
+        for defects in PdfMarker.objects.filter(plan_id__in=published_ids).values_list('maintenance_defects', flat=True):
+            for row in (defects or []):
+                raw_id = row.get('repair_id') if isinstance(row, dict) else None
+                if raw_id:
+                    try:
+                        marker_repair_ids.add(UUID(str(raw_id)))
+                    except (TypeError, ValueError):
+                        pass
 
     for plan in target_plans:
         if keep_cloud:
@@ -368,18 +392,23 @@ def permanently_delete_plan_records(plans, *, keep_cloud=False):
     if all_plan_ids:
         ProjectSyncReceipt.objects.filter(kind='pdf', plan_id__in=all_plan_ids).delete()
 
+    remaining_origins = set(
+        PdfPlan.objects.filter(cloud_origin__in=published_origins).values_list('cloud_origin', flat=True)
+    ) if published_origins else set()
+    orphan_origins = published_origins - remaining_origins
     tombstone_filter = Q()
     if orphan_keys:
         tombstone_filter |= Q(cloud_key__in=orphan_keys)
-    if published_origins:
-        remaining_origins = set(
-            PdfPlan.objects.filter(cloud_origin__in=published_origins).values_list('cloud_origin', flat=True)
-        )
-        orphan_origins = published_origins - remaining_origins
-        if orphan_origins:
-            tombstone_filter |= Q(cloud_origin__in=orphan_origins)
+    if orphan_origins:
+        tombstone_filter |= Q(cloud_origin__in=orphan_origins)
     if tombstone_filter:
         DeletedPlanRecord.objects.filter(tombstone_filter).delete()
+
+    remaining_plan_names = set(
+        PdfPlan.objects.filter(name__in=published_plan_names, draft_of__isnull=True)
+        .values_list('name', flat=True)
+    ) if published_plan_names else set()
+    orphan_plan_names = {name for name in (published_plan_names - remaining_plan_names) if name}
 
     remaining_maintenance_keys = set(
         PdfMarker.objects.filter(maintenance_key__in=maintenance_keys, plan__draft_of__isnull=True)
@@ -387,44 +416,101 @@ def permanently_delete_plan_records(plans, *, keep_cloud=False):
     ) if maintenance_keys else set()
     orphan_maintenance_keys = maintenance_keys - remaining_maintenance_keys
 
+    def _only_orphan_mkeys(candidates):
+        values = {key for key in candidates if key}
+        if not values:
+            return set()
+        still_used = set(
+            PdfMarker.objects.filter(maintenance_key__in=values, plan__draft_of__isnull=True)
+            .values_list('maintenance_key', flat=True)
+        )
+        return values - still_used
+
     affected_recipients = set()
     repair_filter = Q()
     if orphan_keys:
         repair_filter |= Q(plan_key__in=orphan_keys)
     if orphan_maintenance_keys:
         repair_filter |= Q(maintenance_key__in=orphan_maintenance_keys)
-    if repair_filter:
-        repairs = list(DefectRepair.objects.filter(repair_filter))
-        if repairs:
-            repair_ids = [task.pk for task in repairs]
-            affected_recipients.update(
-                MaintenanceNotification.objects.filter(repair_id__in=repair_ids).values_list('recipient_id', flat=True)
-            )
-            for task in repairs:
-                release_evidence(task)
-            ResolvedDefect.objects.filter(pk__in=repair_ids).delete()
-            DefectRepair.objects.filter(pk__in=repair_ids).delete()
+    if marker_repair_ids:
+        repair_filter |= Q(pk__in=marker_repair_ids)
+    if orphan_plan_names:
+        repair_filter |= Q(plan_name__in=orphan_plan_names)
+    repairs = list(DefectRepair.objects.filter(repair_filter)) if repair_filter else []
+    repair_ids = [task.pk for task in repairs]
+    if repairs:
+        orphan_maintenance_keys |= _only_orphan_mkeys(task.maintenance_key for task in repairs)
 
+    live_marker_keys_for_names = set(
+        PdfMarker.objects.filter(plan__draft_of__isnull=True, maintenance_key__isnull=False)
+        .values_list('maintenance_key', flat=True)
+    ) if orphan_plan_names else set()
+    sub_filter = Q()
     if orphan_maintenance_keys:
-        submissions = list(MaintenanceSubmission.objects.filter(maintenance_key__in=orphan_maintenance_keys))
+        sub_filter |= Q(maintenance_key__in=orphan_maintenance_keys)
+    if orphan_plan_names:
+        if live_marker_keys_for_names:
+            sub_filter |= (Q(plan_name__in=orphan_plan_names) & ~Q(maintenance_key__in=live_marker_keys_for_names))
+        else:
+            sub_filter |= Q(plan_name__in=orphan_plan_names)
+    submissions = list(MaintenanceSubmission.objects.filter(sub_filter)) if sub_filter else []
+    if submissions:
+        orphan_maintenance_keys |= _only_orphan_mkeys(report.maintenance_key for report in submissions)
+
+    if repairs:
+        repair_notices = MaintenanceNotification.objects.filter(repair_id__in=repair_ids)
+        affected_recipients.update(repair_notices.values_list('recipient_id', flat=True))
+        repair_notices.delete()
+        for task in repairs:
+            if task.assignee_id:
+                affected_recipients.add(task.assignee_id)
+            if task.assigned_by_id:
+                affected_recipients.add(task.assigned_by_id)
+            release_evidence(task)
+        MaintenancePartUsage.objects.filter(repair_id__in=repair_ids).delete()
+        ResolvedDefect.objects.filter(pk__in=repair_ids).delete()
+        DefectRepair.objects.filter(pk__in=repair_ids).delete()
+
+    if submissions:
         for report in submissions:
-            affected_recipients.update(
-                MaintenanceNotification.objects.filter(review_report=report).values_list('recipient_id', flat=True)
-            )
+            review_notices = MaintenanceNotification.objects.filter(review_report=report)
+            affected_recipients.update(review_notices.values_list('recipient_id', flat=True))
+            if report.submitted_by_id:
+                affected_recipients.add(report.submitted_by_id)
+            if report.status == MaintenanceSubmission.Status.UPLOADING:
+                restore_maintenance_parts(
+                    submission=report,
+                    note=f'Devolución de mantención: {report.button_name or ""}'.strip(),
+                )
+            elif report.status == MaintenanceSubmission.Status.PENDING:
+                confirm_maintenance_parts(submission=report)
+            MaintenancePartUsage.objects.filter(submission=report).delete()
+            review_notices.delete()
             if report.drive_images:
-                mark_for_cleanup(report, restore_parts=(report.status == MaintenanceSubmission.Status.UPLOADING))
+                mark_for_cleanup(report, restore_parts=False)
                 transaction.on_commit(lambda r=report: cleanup_report(r))
             else:
                 report.delete()
-        affected_recipients.update(
-            MaintenanceNotification.objects.filter(maintenance_key__in=orphan_maintenance_keys)
-            .values_list('recipient_id', flat=True)
-        )
-        MaintenanceNotification.objects.filter(maintenance_key__in=orphan_maintenance_keys).delete()
+
+    if orphan_maintenance_keys:
+        MaintenancePartUsage.objects.filter(maintenance_key__in=orphan_maintenance_keys).delete()
+
+    notice_filter = Q()
+    if orphan_maintenance_keys:
+        notice_filter |= Q(maintenance_key__in=orphan_maintenance_keys)
+    if orphan_plan_names:
+        notice_filter |= (Q(plan_name__in=orphan_plan_names) & ~Q(kind=MaintenanceNotification.Kind.LOW_STOCK))
+    if notice_filter:
+        plan_notices = MaintenanceNotification.objects.filter(notice_filter)
+        affected_recipients.update(plan_notices.values_list('recipient_id', flat=True))
+        plan_notices.delete()
+
+    if orphan_maintenance_keys:
         LatestMaintenance.objects.filter(pk__in=orphan_maintenance_keys).delete()
 
     if affected_recipients:
         touch_inboxes(affected_recipients)
+        transaction.on_commit(push_worker_wakeup.set)
 
     workbook_refs = []
     if workbook_ids:
@@ -654,7 +740,13 @@ def delete_cloud_project(request, pdf_id):
                 ).filter(Q(cloud_origin='') | Q(cloud_origin=pdf_id))
             )
         unique_copies = {plan.pk: plan for plan in copies}
-        removed = permanently_delete_plan_records(unique_copies.values(), keep_cloud=True)
+        removed = permanently_delete_plan_records(
+            unique_copies.values(),
+            keep_cloud=True,
+            extra_cloud_keys=(project_key,) if project_key else (),
+            extra_cloud_origins=(pdf_id,) if pdf_id else (),
+            extra_plan_names=(project.get('name', '').strip(),) if isinstance(project.get('name'), str) and project.get('name').strip() else (),
+        )
     invalidate_cloud_projects_cache()
     return JsonResponse({
         'deleted': True,

@@ -694,3 +694,119 @@ test('exportProjectWithProgress shows #planExportProgressBar, guards double clic
     assert.equal(bar.dataset.state, 'done');
     assert.deepEqual(clicked, [{ href: 'blob:test', download: 'Planta Norte Sur.planproj' }]);
 });
+
+test('button-details.js never auto-saves maintenance edits on change until Guardar cambios is clicked', async () => {
+    const src = fs.readFileSync(path.join(staticDir, 'button-details.js'), 'utf8');
+    const dialogListeners = {};
+    const byIdMap = {};
+    const ensureEl = (id) => {
+        if (!byIdMap[id]) {
+            byIdMap[id] = makeFakeElement(id === 'buttonDetailsSave' ? 'BUTTON' : 'INPUT');
+            byIdMap[id].value = '';
+            byIdMap[id].checked = false;
+            byIdMap[id].disabled = false;
+            byIdMap[id].hidden = false;
+            byIdMap[id].focus = () => {};
+            byIdMap[id].replaceChildren = () => {};
+            byIdMap[id].classList = { toggle() {}, add() {}, remove() {}, contains: () => false };
+            byIdMap[id].querySelector = () => {
+                const sub = makeFakeElement('DL');
+                sub.replaceChildren = () => {};
+                return sub;
+            };
+            byIdMap[id].querySelectorAll = () => [];
+        }
+        return byIdMap[id];
+    };
+    const fakeDialog = makeFakeElement('DIV');
+    fakeDialog.addEventListener = (type, fn) => {
+        dialogListeners[type] = dialogListeners[type] || [];
+        dialogListeners[type].push(fn);
+    };
+    fakeDialog.querySelector = () => makeFakeElement('DIV');
+    fakeDialog.querySelectorAll = () => [];
+    const fetchCalls = [];
+    const modalInstance = {
+        _isShown: true,
+        _isTransitioning: false,
+        show() { this._isShown = true; },
+        hide() { this._isShown = false; },
+    };
+    const noopForm = {
+        fields: () => '',
+        assignmentFields: () => '',
+        connect: () => ({ set() {}, setRequired() {}, read: () => ({ last_date: '2026-11-01', interval: 1, unit: 'months' }) }),
+        connectAssignment: () => ({ set() {}, read: () => ({ responsibles: ['worker1'], supervisors: ['admin1'] }) }),
+        formatDate: (d) => d || '',
+        frequency: () => 'Cada 1 mes',
+    };
+    const ctx = {
+        defaultPlanButtonColor: '#0d6efd',
+        appState: { user: { id: 1 } },
+        csrfToken: () => 'test-token',
+        bootstrap: { Modal: { getOrCreateInstance: () => modalInstance } },
+        document: {
+            cookie: 'csrftoken=test',
+            body: makeFakeElement('BODY'),
+            createElement: (tag) => (tag === 'div' && !byIdMap._dialogCreated ? (byIdMap._dialogCreated = true, fakeDialog) : makeFakeElement(tag)),
+            getElementById: (id) => ensureEl(id),
+        },
+        window: {
+            buttonMaintenanceForm: noopForm,
+            workbookEditor: { requestClose: async () => true },
+            projectWorkspace: { active: { plan: { auto_save: true, is_draft: false } } },
+            pdfWorkflow: { currentPlan: { auto_save: true, markers: [] } },
+        },
+        Intl,
+        JSON, Object, Array, Set, String, Boolean, Number, Math, Promise, queueMicrotask,
+        fetch: async (url, opts = {}) => {
+            fetchCalls.push({ url, method: opts.method || 'GET', body: opts.body });
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    name: 'Bomba 1', color: '', can_edit: true, show_description: false,
+                    maintenance: { last_date: '2026-11-01', interval: 1, unit: 'months', next_date: '2026-12-01', overdue: false },
+                    maintenance_required: false,
+                    maintenance_assignment: { responsibles: ['worker1'], supervisors: ['admin1'], responsible_options: [], supervisor_options: [], primary_supervisor: 'admin1' },
+                    maintenance_defects: [],
+                    descriptions: [],
+                    latest_maintenance: null,
+                    can_assign_repair: true,
+                    locked_repairs: [],
+                    defect_recipient_options: [],
+                    button: { id: 10 },
+                }),
+            };
+        },
+    };
+    vm.runInNewContext(src, ctx);
+    await ctx.window.buttonDetails.open(
+        { id: 10, details_url: '/api/buttons/pdf/10/details/' },
+        { edit: 'maintenance', assign: () => {}, onSaved: () => {} },
+    );
+    const getCalls = fetchCalls.filter(c => c.method === 'GET').length;
+    assert.equal(getCalls, 1);
+    assert.equal(fetchCalls.filter(c => c.method === 'POST').length, 0);
+
+    // Firing change events in maintenance mode must NOT trigger any POST.
+    for (const fn of (dialogListeners.change || [])) fn({ target: ensureEl('buttonDetailsMaintenanceDate') });
+    for (const fn of (dialogListeners.change || [])) fn({ target: ensureEl('buttonDetailsDefectRows') });
+    await Promise.resolve();
+    assert.equal(fetchCalls.filter(c => c.method === 'POST').length, 0, 'maintenance mode must not auto-save on change');
+
+    // Explicit click on Save persists once.
+    ensureEl('buttonDetailsSave').onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fetchCalls.filter(c => c.method === 'POST').length, 1, 'clicking Guardar cambios must POST once');
+
+    // Description mode keeps live auto-save on change.
+    fetchCalls.length = 0;
+    await ctx.window.buttonDetails.open(
+        { id: 10, details_url: '/api/buttons/pdf/10/details/' },
+        { edit: 'description', assign: () => {}, onSaved: () => {} },
+    );
+    for (const fn of (dialogListeners.change || [])) fn({ target: ensureEl('buttonDetailsEnabled') });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fetchCalls.filter(c => c.method === 'POST').length, 1, 'description mode should still auto-save on change');
+});

@@ -170,13 +170,14 @@
         const list = item.parentElement;
         const emptyMessage = list.querySelector('[data-inbox-empty]');
         const firstVisible = () => list.querySelector('[data-inbox-item]:not([hidden])');
+        const hasVisibleItems = () => Boolean(firstVisible() || body.querySelector('[data-review-item]'));
         showError();
         pending += 1;
         version += 1;
         reading?.abort();
         const wasFocused = item.contains(document.activeElement);
         item.hidden = true;
-        emptyMessage.hidden = Boolean(firstVisible());
+        emptyMessage.hidden = hasVisibleItems();
         if (wasFocused) {
             (list.querySelector('[data-inbox-item]:not([hidden]) [data-inbox-dismiss] button') ||
                 inbox.querySelector('nav a')).focus();
@@ -197,7 +198,7 @@
             if (item.isConnected) showError('No se pudo eliminar la notificación. Puedes volver a intentarlo.');
         } finally {
             pending -= 1;
-            emptyMessage.hidden = Boolean(firstVisible());
+            emptyMessage.hidden = hasVisibleItems();
             if (!firstVisible() && item.parentElement !== list && list.isConnected &&
                     inbox.querySelector('[data-inbox-pages]')) refreshInbox({ force: true });
         }

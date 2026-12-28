@@ -451,7 +451,7 @@
             context.saving = false;
             if (isCurrent(context)) {
                 if (finish) render(context);
-                if (context.repeatSave) { context.repeatSave = false; if (isLiveAutoSave()) saveDetails(false); }
+                if (context.repeatSave) { context.repeatSave = false; if (context.mode !== 'maintenance' && isLiveAutoSave()) saveDetails(false); }
                 if (!context.editing && ['name', 'appearance'].includes(context.mode)) modal.hide();
             }
         }
@@ -482,7 +482,9 @@
         } catch (_) {}
     }
     byId('Save').onclick = () => saveDetails();
-    dialog.addEventListener('change', () => { if (current?.editing && isLiveAutoSave()) saveDetails(false); });
+    dialog.addEventListener('change', () => {
+        if (current?.editing && current.mode !== 'maintenance' && isLiveAutoSave()) saveDetails(false);
+    });
     dialog.addEventListener('hide.bs.modal', event => { if (current?.saving) event.preventDefault(); });
     dialog.addEventListener('hidden.bs.modal', () => {
         const nextAction = closingForAction ? pendingAction : null;

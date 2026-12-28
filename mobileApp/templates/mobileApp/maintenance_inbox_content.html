@@ -11,7 +11,7 @@
       <h2 id="maintenance-review-heading" class="h4 mb-3">Mantenciones por revisar</h2>
       <div class="d-grid gap-3">
         {% for report in review_page %}
-          <article class="management-card text-break">
+          <article class="management-card text-break" data-review-item>
             <h3 class="h5">Mantención realizada</h3>
             <p class="fw-semibold mb-1">{{ report.title }}</p>
             <p class="small mb-2"><strong>{{ report.responsible_name }}</strong> · {{ report.button_name }} · Plano {{ report.plan_name }} · {{ report.created_at|date:'d-m-Y' }}</p>
@@ -132,7 +132,7 @@
       {% endif %}
     </article>
     {% endfor %}
-    <p class="management-card mb-0" data-inbox-empty{% if page %} hidden{% endif %}>Aún no tienes notificaciones.</p>
+    <p class="management-card mb-0" data-inbox-empty{% if page or review_page %} hidden{% endif %}>Aún no tienes notificaciones.</p>
   </div>
   {% if page.has_other_pages %}
     <nav class="d-flex flex-wrap align-items-center gap-3 mt-4" aria-label="Páginas del buzón" data-inbox-pages>

@@ -778,15 +778,10 @@ class MaintenanceTests(TestCase):
         admin_draft = self.post(plan['draft_url'], client=admin).json()['plan']
         self.assertEqual(self.post(admin_draft['markers_url'].replace('/markers/', f"/../markers/{admin_draft['markers'][0]['id']}/delete/")
                                    if False else admin_draft['markers'][0]['delete_url'], client=admin).status_code, 200)
-        archived = supervisor.get(inbox)
-        for value in ('Botón borrado', report_text['title'], report_text['description']):
-            self.assertContains(archived, value)
-        archive_item = archived.context['page'].object_list[0]
-        dismiss = reverse('dismiss_notification', args=[archive_item.pk])
-        self.assertContains(archived, dismiss)
-        self.assertRedirects(supervisor.post(dismiss), inbox)
+        self.assertFalse(MaintenanceNotification.objects.filter(maintenance_key=button.maintenance_key).exists())
+        self.assertFalse(LatestMaintenance.objects.filter(pk=button.maintenance_key).exists())
         self.assertNotContains(supervisor.get(inbox), 'Botón borrado')
-        self.assertContains(admin.get(inbox), 'Botón borrado')
+        self.assertNotContains(admin.get(inbox), 'Botón borrado')
 
     def test_maintenance_confirmation_reaches_primary_and_chosen_supervisor_max_two(self):
         from http.client import HTTPException
@@ -1016,6 +1011,194 @@ class MaintenanceTests(TestCase):
         for client in (primary_client, admin_client):
             self.assertNotContains(client.get(inbox), 'Revisar reporte')
         self.assertContains(worker_client.get(inbox), 'confirmado por Carlos Principal')
+
+    def test_repair_decline_and_assignment_permissions(self):
+        primary = get_user_model().objects.create_superuser('rep-primary', first_name='Carlos', last_name='Principal')
+        UserProfile.objects.create(user=primary, rut='55555555-5', role=UserProfile.Role.ADMINISTRATOR, is_primary_administrator=True)
+        plan = self.plan('pdf')
+        primary_c, admin_c, other_c, worker_c = [Client() for _ in range(4)]
+        for client, user in ((primary_c, primary), (admin_c, self.admin), (other_c, self.other_admin), (worker_c, self.creator)):
+            client.force_login(user)
+        inbox = reverse('notifications')
+
+        def assign(assigner_c, target_user, piece):
+            marker = self.add_button('pdf', plan, maintenance=self.schedule)
+            row = {'key': piece, 'value': 'Falla', 'urgency': 5, 'recipient': str(target_user.pk), 'assign_repair': True}
+            resp = self.post(marker['details_url'], {'maintenance_defects': [row]}, client=assigner_c)
+            return resp, marker
+
+        # Worker cannot assign a repair to primary admin, regular admin, or worker.
+        for target in (primary, self.admin, self.creator):
+            resp, _ = assign(worker_c, target, f'PiezaW{target.pk}')
+            self.assertEqual(resp.status_code, 403)
+            self.assertIn('error', resp.json())
+
+        # Primary admin -> regular admin: recipient CANNOT decline (button hidden + HTTP 403).
+        resp, _ = assign(primary_c, self.admin, 'EjePrimario')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        task_p2a = DefectRepair.objects.get(pk=resp.json()['maintenance_defects'][0]['repair_id'])
+        self.assertNotContains(admin_c.get(inbox), reverse('decline_repair', args=[task_p2a.pk]))
+        self.assertEqual(admin_c.post(reverse('decline_repair', args=[task_p2a.pk])).status_code, 403)
+        self.assertTrue(DefectRepair.objects.filter(pk=task_p2a.pk).exists())
+
+        # Regular admin A -> regular admin B: recipient CAN decline (button visible + 302 deletes task).
+        resp, _ = assign(admin_c, self.other_admin, 'SelloMismoNivel')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        task_a2b = DefectRepair.objects.get(pk=resp.json()['maintenance_defects'][0]['repair_id'])
+        decline_a2b = reverse('decline_repair', args=[task_a2b.pk])
+        self.assertContains(other_c.get(inbox), decline_a2b)
+        self.assertRedirects(other_c.post(decline_a2b), inbox)
+        self.assertFalse(DefectRepair.objects.filter(pk=task_a2b.pk).exists())
+
+        # Regular admin -> primary admin: primary admin CAN decline.
+        resp, _ = assign(admin_c, primary, 'ValvulaAP')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        task_a2p = DefectRepair.objects.get(pk=resp.json()['maintenance_defects'][0]['repair_id'])
+        decline_a2p = reverse('decline_repair', args=[task_a2p.pk])
+        self.assertContains(primary_c.get(inbox), decline_a2p)
+        self.assertRedirects(primary_c.post(decline_a2p), inbox)
+        self.assertFalse(DefectRepair.objects.filter(pk=task_a2p.pk).exists())
+
+        # Any admin -> worker: worker CANNOT decline (button hidden + HTTP 403).
+        resp, _ = assign(admin_c, self.creator, 'CorreaWorker')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        task_a2w = DefectRepair.objects.get(pk=resp.json()['maintenance_defects'][0]['repair_id'])
+        self.assertNotContains(worker_c.get(inbox), reverse('decline_repair', args=[task_a2w.pk]))
+        self.assertEqual(worker_c.post(reverse('decline_repair', args=[task_a2w.pk])).status_code, 403)
+        self.assertTrue(DefectRepair.objects.filter(pk=task_a2w.pk).exists())
+
+    def test_deleting_button_removes_all_maintenance_defect_and_repair_notifications(self):
+        from django.utils import timezone
+        from .models import MaintenancePartUsage, SparePart
+
+        plan = self.plan('pdf')
+        admin_c = Client()
+        admin_c.force_login(self.admin)
+        marker = self.add_button('pdf', plan, maintenance=self.schedule)
+        button = PdfMarker.objects.get(pk=marker['id'])
+        button.label = 'Motor Borrable'
+        button.save(update_fields=['label'])
+        mkey = button.maintenance_key
+        today = timezone.localdate()
+
+        part = SparePart.objects.create(
+            name='Rodamiento Borrar', code='ROD-B', is_mandatory=True, stock=7, min_stock=2, alert_enabled=True,
+        )
+        repair = DefectRepair.objects.create(
+            id=uuid4(), maintenance_key=mkey, plan_key=plan['cloud_key'], plan_name=button.plan.name,
+            button_name=button.label, piece='Eje', defect='Juego',
+            assigned_by=self.admin, assignee=self.creator, assigner_name='Ana', assignee_name='María',
+            status=DefectRepair.Status.REVIEW,
+        )
+        button.maintenance_defects = [{'key': 'Eje', 'value': 'Juego', 'urgency': 8, 'recipient': '', 'repair_id': str(repair.pk)}]
+        button.save(update_fields=['maintenance_defects'])
+        MaintenancePartUsage.objects.create(
+            spare_part=part, part_name=part.name, part_code=part.code, quantity=2, stock_deducted=True,
+            repair=repair, maintenance_key=mkey, status=MaintenancePartUsage.Status.RESERVED,
+        )
+        sub = MaintenanceSubmission.objects.create(
+            maintenance_key=mkey, submitted_by=self.creator, status=MaintenanceSubmission.Status.PENDING,
+            last_maintenance=today - timedelta(days=10), due_date=today - timedelta(days=2),
+            plan_name=button.plan.name, button_name=button.label, responsible_name='María', title='Pendiente',
+        )
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.ALERT, recipient=self.creator, responsible=self.creator,
+            maintenance_key=mkey, day=today, plan_name=button.plan.name, button_name=button.label,
+        )
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.REVIEW, recipient=self.admin, review_report=sub,
+            maintenance_key=mkey, day=today, plan_name=button.plan.name, button_name=button.label,
+        )
+        # APK-style defect/repair/inspect notices with maintenance_key=None.
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.DEFECT, recipient=self.admin,
+            maintenance_key=None, day=today, plan_name=button.plan.name, button_name=button.label,
+            message=f'Urgencia 8,0/10 · Eje · {button.label}', description='Juego',
+        )
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.REPAIR, recipient=self.creator, repair=repair,
+            maintenance_key=None, day=today, plan_name=button.plan.name, button_name=button.label,
+        )
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.INSPECT, recipient=self.admin, repair=repair,
+            maintenance_key=None, day=today, plan_name=button.plan.name, button_name=button.label,
+        )
+
+        # Button WITHOUT maintenance_key that still has a DEFECT alert.
+        optional_cat = ButtonCategory.objects.create(name='GeneralSinMant', maintenance_required=False)
+        no_sched = self.add_button('pdf', plan, category=optional_cat)
+        no_sched_btn = PdfMarker.objects.get(pk=no_sched['id'])
+        self.assertIsNone(no_sched_btn.maintenance_key)
+        no_sched_btn.label = 'Interruptor Sin Mant'
+        no_sched_btn.save(update_fields=['label'])
+        MaintenanceNotification.objects.create(
+            kind=MaintenanceNotification.Kind.DEFECT, recipient=self.admin,
+            maintenance_key=None, day=today, plan_name=no_sched_btn.plan.name, button_name=no_sched_btn.label,
+            message=f'Urgencia 8,0/10 · Tapa · {no_sched_btn.label}', description='Rota',
+        )
+
+        self.assertEqual(self.post(marker['delete_url'], client=admin_c).status_code, 200)
+        self.assertFalse(MaintenanceNotification.objects.filter(button_name=button.label).exists())
+        self.assertFalse(DefectRepair.objects.filter(pk=repair.pk).exists())
+        self.assertFalse(MaintenanceSubmission.objects.filter(pk=sub.pk).exists())
+        part.refresh_from_db()
+        self.assertEqual(part.stock, 7)
+
+        self.assertEqual(self.post(no_sched['delete_url'], client=admin_c).status_code, 200)
+        self.assertFalse(MaintenanceNotification.objects.filter(button_name=no_sched_btn.label).exists())
+
+    def test_apk_style_maintenance_schedule_and_pending_review_appear_in_pwa(self):
+        from django.utils import timezone
+        from .models import PdfPlan
+
+        primary = get_user_model().objects.create_superuser('apk-primary', first_name='Carlos', last_name='Principal')
+        UserProfile.objects.create(user=primary, rut='66666666-6', role=UserProfile.Role.ADMINISTRATOR, is_primary_administrator=True)
+        plan = self.plan('pdf')
+        plan_obj = PdfPlan.objects.get(pk=plan['id'])
+        changes_url = reverse('notification_changes')
+        inbox_url = reverse('notifications')
+        primary_c, sup_c, worker_c = [Client() for _ in range(3)]
+        for client, user in ((primary_c, primary), (sup_c, self.admin), (worker_c, self.creator)):
+            client.force_login(user)
+
+        # Capture initial revision before APK writes directly to Postgres (no MaintenanceInboxState update).
+        initial_worker_rev = worker_c.get(inbox_url).context['inbox_revision']
+        initial_primary_rev = primary_c.get(inbox_url).context['inbox_revision']
+        initial_sup_rev = sup_c.get(inbox_url).context['inbox_revision']
+
+        # 1) Simulate APK syncPublishedProject inserting an overdue scheduled button without creating alerts.
+        apk_mkey = uuid4()
+        today = timezone.localdate()
+        PdfMarker.objects.create(
+            plan=plan_obj, page=1, x=0.2, y=0.3, label='Compresor APK',
+            button_creator=self.creator.username, maintenance_key=apk_mkey,
+            last_maintenance=today - timedelta(days=20), maintenance_interval=10, maintenance_unit='days',
+            next_maintenance=today - timedelta(days=10),
+            maintenance_responsibles=[self.creator.username],
+            maintenance_supervisors=[primary.username, self.admin.username],
+        )
+        self.assertEqual(worker_c.get(changes_url, {'revision': initial_worker_rev}).json(), {'changed': True})
+        self.assertContains(worker_c.get(inbox_url), 'Compresor APK')
+
+        # 2) Simulate APK inbox.mjs:confirm inserting pending MaintenanceSubmission + review notice without touching inbox state.
+        report = MaintenanceSubmission.objects.create(
+            maintenance_key=apk_mkey, submitted_by=self.creator, status=MaintenanceSubmission.Status.PENDING,
+            last_maintenance=today - timedelta(days=20), due_date=today - timedelta(days=10),
+            plan_name=plan_obj.name, button_name='Compresor APK', responsible_name='María Soto',
+            title='Mantención hecha en APK', description='Listo desde celular',
+        )
+        MaintenanceNotification.objects.bulk_create([
+            MaintenanceNotification(
+                kind=MaintenanceNotification.Kind.REVIEW, recipient=recipient, review_report=report,
+                maintenance_key=apk_mkey, day=today, plan_name=plan_obj.name, button_name='Compresor APK',
+            ) for recipient in (primary, self.admin)
+        ])
+        self.assertEqual(primary_c.get(changes_url, {'revision': initial_primary_rev}).json(), {'changed': True})
+        self.assertEqual(sup_c.get(changes_url, {'revision': initial_sup_rev}).json(), {'changed': True})
+        for client in (primary_c, sup_c):
+            page = client.get(inbox_url)
+            self.assertContains(page, 'Mantención hecha en APK')
+            self.assertContains(page, 'data-inbox-empty hidden')
 
 
 class OverdueNotificationMigrationTests(TransactionTestCase):

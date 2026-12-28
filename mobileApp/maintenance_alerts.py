@@ -207,7 +207,10 @@ def generate_all_workspaces(*, check_maintenance=True, run_cleanup=None):
             if check_maintenance:
                 accounts = [
                     *CompanyAdminSetup.objects.filter(company_id=company_id),
-                    *CompanyAccount.objects.filter(company_id=company_id, role=UserProfile.Role.ADMINISTRATOR),
+                    *CompanyAccount.objects.filter(
+                        company_id=company_id,
+                        role__in=(UserProfile.Role.ADMINISTRATOR, UserProfile.Role.WORKER),
+                    ),
                 ]
             if run_cleanup:
                 drive = _cached_company_drive(
