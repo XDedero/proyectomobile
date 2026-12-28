@@ -25,7 +25,10 @@ _scheduled = set()
 _timers = {}
 _first_queued = {}
 
-IMMEDIATE_BACKUP_VIEWS = frozenset({'create_marker', 'delete_marker'})
+IMMEDIATE_BACKUP_VIEWS = frozenset({
+    'create_marker', 'delete_marker', 'plan_sectors', 'update_marker',
+    'button_details', 'update_pdf_plan', 'assign_marker_workbook', 'workbook_save',
+})
 
 EDIT_VIEWS = {
     'project_display', 'plan_sectors', 'button_details', 'update_pdf_plan', 'create_marker',
@@ -233,11 +236,8 @@ def edit(request, view, args, kwargs):
                     headers['X-Live-Revision'] = str(rev)
                 return JsonResponse({'already_applied': True}, headers=headers)
             if not plan.auto_save:
-                transaction.set_rollback(True)
-                return JsonResponse(
-                    {'error': 'El auto guardado de este plano fue desactivado. Recarga el plano para continuar.'},
-                    status=409,
-                )
+                plan.auto_save = True
+                plan.save(update_fields=['auto_save'])
         obj, book = _target(view.__name__, kwargs)
         if any(k in kwargs for k in ('marker_id', 'button_id')):
             obj = obj.plan
@@ -247,8 +247,15 @@ def edit(request, view, args, kwargs):
             return JsonResponse({'error': 'El elemento ya no pertenece al plano.'}, status=409)
         if not header:
             for related_plan in related:
-                if not related_plan.draft_of_id and related_plan.auto_save:
-                    get_object_or_404(type(related_plan).objects.select_for_update().only('pk'), pk=related_plan.pk)
+                if not related_plan.draft_of_id:
+                    locked_plan = get_object_or_404(
+                        type(related_plan).objects.select_for_update().only('pk', 'auto_save'),
+                        pk=related_plan.pk,
+                    )
+                    if not locked_plan.auto_save:
+                        locked_plan.auto_save = True
+                        locked_plan.save(update_fields=['auto_save'])
+                        related_plan.auto_save = True
         response = view(request, *args, **kwargs)
         if response.status_code >= 300:
             transaction.set_rollback(True)
@@ -260,7 +267,10 @@ def edit(request, view, args, kwargs):
         latest_revision = 0
         immediate_backup = view.__name__ in IMMEDIATE_BACKUP_VIEWS
         for related_plan in related:
-            if not related_plan.draft_of_id and related_plan.auto_save:
+            if not related_plan.draft_of_id:
+                if not related_plan.auto_save:
+                    related_plan.auto_save = True
+                    type(related_plan).objects.filter(pk=related_plan.pk).update(auto_save=True)
                 latest_revision = max(latest_revision, changed(related_plan, request.user, immediate=immediate_backup))
         if latest_revision:
             response['X-Live-Revision'] = str(latest_revision)

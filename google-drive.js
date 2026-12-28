@@ -229,7 +229,7 @@ const PROJECT_KEY_PATTERN = /^(?:local_(pdf|dxf)_\d+|project_[a-f0-9]{32})$/;
 
 const GoogleDriveService = {
     BASE_URL: 'https://www.googleapis.com/drive/v3',
-    FILE_FIELDS: 'id,name,mimeType,size,modifiedTime,version,sha256Checksum,parents,trashed,appProperties,webViewLink,webContentLink',
+    FILE_FIELDS: 'id,name,mimeType,size,modifiedTime,version,sha256Checksum,md5Checksum,parents,trashed,appProperties,webViewLink,webContentLink',
 
     fileMetadata: async function (id) {
         const params = new URLSearchParams({fields: this.FILE_FIELDS});
@@ -480,7 +480,8 @@ const GoogleDriveService = {
                 }
             }
             return {...this._formatDriveRecordForDB(file, target, assocKey, companyId),
-                action: 'reused', modified_time: file.modifiedTime, drive_version: file.version, sha256_checksum: file.sha256Checksum};
+                action: 'reused', modified_time: file.modifiedTime, drive_version: file.version,
+                sha256_checksum: file.sha256Checksum, md5_checksum: file.md5Checksum};
         }
 
         const boundary = '-------DriveProjectBoundary' + Date.now();
@@ -538,6 +539,7 @@ const GoogleDriveService = {
                 action: existing ? 'updated' : 'created',
                 modified_time: driveFile.modifiedTime,
                 drive_version: driveFile.version,
+                md5_checksum: driveFile.md5Checksum,
                 sha256_checksum: driveFile.sha256Checksum || (
                     typeof Buffer !== 'undefined' && typeof require === 'function' && Buffer.isBuffer(content)
                         ? require('node:crypto').createHash('sha256').update(content).digest('hex')

@@ -28,7 +28,9 @@ function appendElement(xml, root, name, attributes) {
     return xml.replace(empty, `$1>${element}${closing}`);
 }
 
-async function workbookDigest(zip) {
+const MEDIA_STORED_EXTS = /\.(png|jpe?g|gif|webp)$/i;
+
+async function workbookDigest(zip, { storeMedia = false } = {}) {
     const expandedSize = Object.values(zip.files).reduce((total, part) => total + (part._data?.uncompressedSize || 0), 0);
     if (expandedSize > 250 * 1024 * 1024) throw new Error('El Excel descomprimido supera el tamaño permitido.');
     const hash = createHash('sha256');
@@ -36,16 +38,23 @@ async function workbookDigest(zip) {
         // Package relationships change when adding our part. Sheet relationships
         // and all actual content remain covered, including images and formulas.
         if (zip.files[name].dir || [PART, RELS, '[Content_Types].xml'].includes(name)) continue;
-        const bytes = await zip.files[name].async('nodebuffer');
+        const entry = zip.files[name];
+        const bytes = await entry.async('nodebuffer');
         hash.update(JSON.stringify([name, bytes.length]));
         hash.update(bytes);
+        if (storeMedia) {
+            const lower = name.toLowerCase();
+            if (lower.startsWith('xl/media/') && MEDIA_STORED_EXTS.test(lower)) {
+                zip.file(name, bytes, { compression: 'STORE', date: entry.date });
+            }
+        }
     }
     return hash.digest('hex');
 }
 
 async function attachMetadata(content, manifest, pdf, projectKey) {
     const zip = await JSZip.loadAsync(content);
-    const metadata = { version: 1, projectKey, pdfSha256: resolvePdfSha256(pdf), workbookSha256: await workbookDigest(zip), manifest };
+    const metadata = { version: 1, projectKey, pdfSha256: resolvePdfSha256(pdf), workbookSha256: await workbookDigest(zip, { storeMedia: true }), manifest };
     const json = Buffer.from(JSON.stringify(metadata));
     if (json.length > MAX_METADATA) throw new Error('La configuración del proyecto supera el tamaño permitido.');
     zip.file(PART, '<?xml version="1.0" encoding="UTF-8"?><project xmlns="urn:reloncavi:project:1">' + json.toString('base64') + '</project>');

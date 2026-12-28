@@ -71,6 +71,8 @@ async function cloudPublishTarget(pdfId, knownExcelId = '') {
             excelId: knownExcel.id, excelName: knownExcel.name, date: knownExcel.modifiedTime || file.modifiedTime,
             pdfRevision: file.version, excelRevision: knownExcel.version,
             pdfChecksum: file.sha256Checksum, excelChecksum: knownExcel.sha256Checksum,
+            pdfMd5: file.md5Checksum, excelMd5: knownExcel.md5Checksum,
+            pdfSize: file.size, excelSize: knownExcel.size,
         };
         Object.defineProperty(targetObj, '_knownPdfFile', { value: file, enumerable: false });
         Object.defineProperty(targetObj, '_knownExcelFile', { value: knownExcel, enumerable: false });
@@ -89,7 +91,9 @@ async function cloudPublishTarget(pdfId, knownExcelId = '') {
     const project = { id: pdf.id, name: pdf.name, projectKey: key, pdfVersion: pdf.modifiedTime,
         excelId: excel?.id || null, excelName: excel?.name || '', date: excel?.modifiedTime || pdf.modifiedTime,
         pdfRevision: pdf.version, excelRevision: excel?.version,
-        pdfChecksum: pdf.sha256Checksum, excelChecksum: excel?.sha256Checksum };
+        pdfChecksum: pdf.sha256Checksum, excelChecksum: excel?.sha256Checksum,
+        pdfMd5: pdf.md5Checksum, excelMd5: excel?.md5Checksum,
+        pdfSize: pdf.size, excelSize: excel?.size };
     Object.defineProperty(project, '_knownPdfFile', { value: pdf, enumerable: false });
     if (excel) Object.defineProperty(project, '_knownExcelFile', { value: excel, enumerable: false });
     return project;
@@ -440,6 +444,8 @@ async function publishProjectBatch(spec, deps = {}) {
             modified_time: remote.pdfVersion,
             drive_version: remote.pdfRevision,
             sha256_checksum: remote.pdfChecksum,
+            md5_checksum: remote.pdfMd5,
+            size_bytes: remote.pdfSize ? Number(remote.pdfSize) : undefined,
             action: 'reused',
         })
         : (async () => {

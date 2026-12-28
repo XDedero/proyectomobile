@@ -413,3 +413,30 @@ test('upsertFileToProjectFolder reuses driveTarget.knownFile without calling fil
     });
     assert.equal(metadataCalls, 1);
 });
+
+test('attachMetadata stores xl/media images with STORE and keeps readMetadata verification intact', async () => {
+    const crypto = require('node:crypto');
+    const JSZip = require('../mobileApp/static/mobileApp/vendor/jszip.min.js');
+    const { attachMetadata, readMetadata } = require('./cloud-workbook');
+
+    const sourceZip = new JSZip();
+    sourceZip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>');
+    sourceZip.file('xl/_rels/workbook.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>');
+    sourceZip.file('xl/worksheets/sheet1.xml', '<worksheet>' + 'x'.repeat(2000) + '</worksheet>');
+    sourceZip.file('xl/media/photo.png', Buffer.alloc(4096, 42));
+    const rawXlsx = await sourceZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    const pdf = Buffer.from('%PDF-1.7-media-test');
+    const projectKey = 'project_' + 'm'.repeat(32);
+    const manifest = {
+        format: 'motor-plan-project', version: 3, kind: 'pdf', name: 'ConImagen.pdf',
+        markers: [], sheets: [{ name: 'Sheet1', is_listing: false, is_primary: false, is_protected: false, listing_order: 0 }],
+    };
+
+    const packed = await attachMetadata(rawXlsx, manifest, crypto.createHash('sha256').update(pdf).digest('hex'), projectKey);
+    const outZip = await JSZip.loadAsync(packed);
+    assert.equal(outZip.file('xl/media/photo.png')._data.compressedSize, 4096);
+    assert.equal(outZip.file('xl/media/photo.png')._data.uncompressedSize, 4096);
+    assert.ok(outZip.file('xl/worksheets/sheet1.xml')._data.compressedSize < 500);
+    const parsed = await readMetadata(packed, pdf, projectKey);
+    assert.deepEqual(parsed, manifest);
+});

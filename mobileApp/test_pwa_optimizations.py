@@ -347,18 +347,30 @@ class AutoSaveAndPollingOptimizationTests(TransactionTestCase):
             self.assertEqual(ch2.status_code, 204)
             LivePlanState.objects.filter(pk=state.pk).update(archived_revision=state.revision)
 
-            # Rapid update_marker edits coalesce via debounce (immediate=False)
+            # Rapid project_display (opacity slider) edits coalesce via debounce (immediate=False),
+            # while explicit update_marker runs immediately (immediate=True).
             persist_calls.clear()
             marker = c_res.json()['marker']
+            u_res = self.client.post(
+                marker['update_url'],
+                json.dumps({'x': 0.45, 'y': 0.5}),
+                content_type='application/json',
+                headers={'X-Live-Plan': f"pdf/{plan['cloud_key']}", 'X-Live-Token': str(uuid4())},
+            )
+            self.assertEqual(u_res.status_code, 200)
+            self.assertTrue(qb_spy.call_args.kwargs.get('immediate'))
+            self._drain_workers()
+
+            persist_calls.clear()
             with override_settings(PLANOS_LIVE_BACKUP_DEBOUNCE_SECONDS=0.08):
                 for idx in range(3):
-                    u_res = self.client.post(
-                        marker['update_url'],
-                        json.dumps({'x': 0.4 + idx * 0.1, 'y': 0.5}),
+                    d_res = self.client.post(
+                        plan['display_url'],
+                        json.dumps({'display_settings': {'opacity': 0.5 + idx * 0.1}}),
                         content_type='application/json',
                         headers={'X-Live-Plan': f"pdf/{plan['cloud_key']}", 'X-Live-Token': str(uuid4())},
                     )
-                    self.assertEqual(u_res.status_code, 200)
+                    self.assertEqual(d_res.status_code, 200)
                 self.assertFalse(qb_spy.call_args.kwargs.get('immediate'))
                 self.assertEqual(len(persist_calls), 0)
                 deadline = time.monotonic() + 2.0
@@ -1015,6 +1027,289 @@ class ButtonPlacementSpeedOptimizationTests(TestCase):
         with button_descriptions.TemplateReader(mixed_doc) as reader:
             _, _, _, _, _, strings_digest, _ = reader._package(mixed_doc.pk)
             self.assertTrue(strings_digest)
+
+
+class AutosaveDecouplingAndMetadataOnlyTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = get_user_model().objects.create_superuser('decouple_admin', password='clave')
+        cls.category = ButtonCategory.objects.first() or ButtonCategory.objects.create(name='Motores Decouple')
+        cls.category.maintenance_required = False
+        cls.category.save(update_fields=['maintenance_required'])
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='pwa-decouple-')
+        self.addCleanup(directory.cleanup)
+        self.enterContext(override_settings(MEDIA_ROOT=directory.name))
+        self.client.force_login(self.user)
+        monitor._ACTIVE_PUBLISH_KEYS.clear()
+        monitor._REGISTRATION_RETRIES.clear()
+
+    def test_immediate_backup_views_and_auto_heal_auto_save(self):
+        for view_name in (
+            'create_marker', 'delete_marker', 'plan_sectors', 'update_marker',
+            'button_details', 'update_pdf_plan', 'assign_marker_workbook', 'workbook_save',
+        ):
+            self.assertIn(view_name, live_plans.IMMEDIATE_BACKUP_VIEWS)
+        self.assertNotIn('project_display', live_plans.IMMEDIATE_BACKUP_VIEWS)
+
+        plan_data = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        PdfPlan.objects.filter(pk=plan_data['id']).update(auto_save=False)
+
+        # detail_pdf auto-enables auto_save instead of leaving legacy False state.
+        detail = self.client.get(plan_data['detail_url'])
+        self.assertEqual(detail.status_code, 200)
+        self.assertTrue(detail.json()['auto_save'])
+        self.assertTrue(PdfPlan.objects.get(pk=plan_data['id']).auto_save)
+
+        # X-Live-Plan edit auto-enables auto_save instead of returning HTTP 409.
+        PdfPlan.objects.filter(pk=plan_data['id']).update(auto_save=False)
+        res = self.client.post(
+            plan_data['markers_url'],
+            json.dumps({'page': 1, 'x': 0.2, 'y': 0.3, 'label': 'AutoHeal'}),
+            content_type='application/json',
+            HTTP_X_LIVE_PLAN=f"pdf/{plan_data['cloud_key']}",
+            HTTP_X_LIVE_TOKEN=str(uuid4()),
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertTrue(PdfPlan.objects.get(pk=plan_data['id']).auto_save)
+
+    def test_live_edits_never_call_export_project_and_leave_content_empty(self):
+        from . import project_views
+
+        plan_data = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        plan = PdfPlan.objects.get(pk=plan_data['id'])
+        with (
+            override_settings(PLANOS_CLOUD_MODE=True),
+            patch.object(monitor, 'is_monitor_enabled', return_value=False),
+            patch.object(project_views, 'export_project', side_effect=AssertionError('export_project must not run on live/cloud persist')),
+        ):
+            res_m = self.client.post(
+                plan_data['markers_url'],
+                json.dumps({'page': 1, 'x': 0.3, 'y': 0.4, 'label': 'M1', 'origin': 'blank', 'category_id': str(self.category.pk)}),
+                content_type='application/json',
+            )
+            self.assertEqual(res_m.status_code, 201)
+            sector = {'id': str(uuid4()), 'name': 'Sector Rápido', 'shape': 'rectangle', 'color': '#22c55e', 'page': 1, 'x': 200, 'y': 200, 'width': 100, 'height': 80, 'rotation': 0}
+            res_s = self.client.post(
+                plan_data['sectors_url'],
+                json.dumps({'action': 'save', 'sector': sector}),
+                content_type='application/json',
+            )
+            self.assertEqual(res_s.status_code, 200, res_s.content)
+            saved, _ = project_views.persist_project('pdf', plan, self.user, live=True)
+            self.assertEqual(saved.__dict__['content'], '')
+            saved_cloud, _ = project_views.persist_project('pdf', plan, self.user, live=False)
+            self.assertEqual(saved_cloud.__dict__['content'], '')
+
+    def test_metadata_only_sync_skips_drive_updates_mobile_projects_and_interoperates_with_apk(self):
+        from . import cloud_save
+
+        upload = pdf_upload()
+        pdf_bytes = upload.read()
+        pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+        plan_data = plan_fixture(self.client, 'pdf', SimpleUploadedFile('MetaOnly.pdf', pdf_bytes, content_type='application/pdf')).json()
+        marker_res = self.client.post(
+            plan_data['markers_url'],
+            json.dumps({'page': 1, 'x': 0.25, 'y': 0.25, 'label': 'Bomba 1', 'origin': 'blank', 'category_id': str(self.category.pk)}),
+            content_type='application/json',
+        )
+        self.assertEqual(marker_res.status_code, 201, marker_res.content)
+        marker = marker_res.json()['marker']
+        plan = PdfPlan.objects.get(pk=plan_data['id'])
+        raw_wb_sha = cloud_save.workbook_digest(plan.workbook)
+        remote_wb_sha = 'e' * 64
+        wb_md5 = 'f' * 32
+        sql_log = []
+
+        def fake_sql(sql, *, read_only=False):
+            sql_log.append(sql)
+            if 'SELECT m.id FROM public.pdf_markers' in sql:
+                count = PdfPlan.objects.get(pk=plan.pk).markers.count()
+                return {'rows': [{'id': 500 + i} for i in range(count)]}
+            return {'rows': [{'saved': True}]}
+
+        # 1) Initial upload records drive_checksums, drive_pair, cloud_workbook_version and remote_workbook_sha256.
+        with (
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()),
+            patch.object(cloud_projects, 'supabase_query', side_effect=fake_sql),
+            patch.object(monitor, '_sync_pdf_plan_worker', return_value={
+                'drive_file_id': 'drv-pdf-meta', 'modified_time': '2026-12-28T01:00:00Z',
+                'drive_version': '1', 'sha256_checksum': pdf_sha, 'md5_checksum': 'a' * 32, 'size_bytes': len(pdf_bytes),
+            }),
+            patch.object(monitor, '_sync_workbook_worker', return_value={
+                'drive_file_id': 'drv-xlsx-meta', 'modified_time': '2026-12-28T01:00:05Z',
+                'drive_version': '3', 'sha256_checksum': remote_wb_sha, 'md5_checksum': wb_md5, 'size_bytes': 12345,
+            }),
+        ):
+            saved, _ = SavedProject.objects.update_or_create(pdf_plan=plan, defaults={'name': plan.name, 'saved_by': self.user, 'content': b''})
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference='', live=True)
+
+        plan.refresh_from_db()
+        original_version = plan.cloud_workbook_version
+        original_checksums = list(plan.cloud_base_state['drive_checksums'])
+        original_pair = list(plan.cloud_base_state['drive_pair'])
+        self.assertEqual(original_version, 'drv-xlsx-meta:2026-12-28T01:00:05Z')
+        self.assertEqual(plan.cloud_base_state['synced_cloud']['remote_workbook_sha256'], remote_wb_sha)
+        self.assertTrue(any('UPDATE app_mobile.projects' in s and 'files = jsonb_set' in s for s in sql_log))
+
+        # 2) Creating a sector + renaming/recoloring button + changing opacity/display_settings:
+        #    ZERO Drive uploads, ZERO Node processes, ZERO sheet re-hashing, ONLY metadata SQL + app_mobile.projects.
+        sql_log.clear()
+        sector = {'id': str(uuid4()), 'name': 'Sector Norte', 'shape': 'rectangle', 'color': '#10b981', 'page': 1, 'x': 150, 'y': 150, 'width': 120, 'height': 90, 'rotation': 0}
+        self.assertEqual(self.client.post(plan_data['sectors_url'], json.dumps({'action': 'save', 'sector': sector}), content_type='application/json').status_code, 200)
+        self.assertEqual(self.client.post(marker['details_url'], json.dumps({'name': 'Bomba Norte', 'color': '#ef4444'}), content_type='application/json').status_code, 200)
+        self.assertEqual(self.client.post(plan_data['display_url'], json.dumps({'display_settings': {'opacity': 0.65}}), content_type='application/json').status_code, 200)
+        plan.refresh_from_db()
+        saved, _ = SavedProject.objects.update_or_create(pdf_plan=plan, defaults={'name': plan.name, 'saved_by': self.user, 'content': b''})
+
+        with (
+            patch.object(monitor, 'is_monitor_enabled', return_value=True),
+            patch.object(monitor, '_log_line'),
+            patch.object(monitor, 'enqueue_sync_task', side_effect=lambda fn: fn()),
+            patch.object(monitor, '_run_gdrive_publish_batch', side_effect=AssertionError('Must not spawn Drive batch when Excel is unchanged')),
+            patch.object(monitor, '_sync_pdf_plan_worker', side_effect=AssertionError('Must not upload PDF')),
+            patch.object(monitor, '_sync_workbook_worker', side_effect=AssertionError('Must not upload Excel')),
+            patch.object(cloud_save, '_sheet_hashes', side_effect=AssertionError('Must not re-hash sheets')),
+            patch.object(cloud_projects, 'supabase_query', side_effect=fake_sql),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                monitor.queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference='', live=True)
+
+        self.assertEqual(len(sql_log), 1)
+        self.assertIn('UPDATE app_mobile.projects', sql_log[0])
+        self.assertIn('Sector Norte', sql_log[0])
+        self.assertIn('Bomba Norte', sql_log[0])
+        plan.refresh_from_db()
+        self.assertEqual(plan.cloud_workbook_version, original_version)
+        self.assertEqual(plan.cloud_base_state['drive_checksums'], original_checksums)
+        self.assertEqual(plan.cloud_base_state['drive_pair'], original_pair)
+        self.assertEqual(plan.cloud_base_state['synced_cloud']['workbook_sha256'], raw_wb_sha)
+        self.assertEqual(plan.cloud_base_state['synced_cloud']['remote_workbook_sha256'], remote_wb_sha)
+
+        # 3) APK metadata_only commit referencing remote_workbook_sha256 skips unnecessary Drive download in sync_mobile_workbook.
+        from django.db.models import F
+        LivePlanState.objects.filter(pdf_plan=plan).update(archived_revision=F('revision'))
+        next_base = dict(plan.cloud_base_state)
+        next_base['mobile_workbook'] = {
+            'excel_id': 'drv-xlsx-meta',
+            'sha256': remote_wb_sha,
+            'md5': wb_md5,
+            'version': original_version,
+            'modified_time': '2026-12-28T01:00:05Z',
+        }
+        plan.cloud_base_state = next_base
+        plan.save(update_fields=['cloud_base_state'])
+        with patch.object(cloud_projects, 'drive_command', side_effect=AssertionError('Should not re-download identical workbook')):
+            self.assertTrue(cloud_projects.sync_mobile_workbook(plan, self.user))
+        plan.refresh_from_db()
+        self.assertNotIn('mobile_workbook', plan.cloud_base_state)
+
+        # 4) read_cloud_snapshot overlays latest manifest from app_mobile.projects when Drive workbook matches.
+        from .project_service import build_project_manifest
+        wb_bytes = bytes(plan.workbook.content)
+        wb_sha_actual = hashlib.sha256(wb_bytes).hexdigest()
+        stale_manifest, _, _ = build_project_manifest(plan)
+        stale_manifest['sectors'] = []
+        fresh_manifest, _, _ = build_project_manifest(plan)
+
+        def fake_read_drive(*args):
+            out_dir = Path(args[args.index('--output') + 1])
+            (out_dir / 'plan.pdf').write_bytes(pdf_bytes)
+            (out_dir / 'project.xlsx').write_bytes(wb_bytes)
+            return {
+                'ok': True,
+                'project': {
+                    'id': 'drv-pdf-meta', 'projectKey': plan.cloud_key, 'name': plan.name,
+                    'pdfVersion': '2026-12-28T01:00:00Z', 'pdfChecksum': pdf_sha,
+                    'excelId': 'drv-xlsx-meta', 'excelName': 'MetaOnly.xlsx',
+                    'date': '2026-12-28T01:00:05Z', 'excelChecksum': wb_sha_actual,
+                },
+                'manifest': stale_manifest,
+            }
+
+        with (
+            patch.object(cloud_projects, 'drive_command', side_effect=fake_read_drive),
+            patch.object(cloud_projects, 'supabase_query', return_value={'rows': [{'manifest': fresh_manifest}]}),
+        ):
+            _, _, _, meta_out, portable_out, warning = cloud_projects.read_cloud_snapshot('drv-pdf-meta')
+        self.assertEqual(warning, '')
+        self.assertEqual(portable_out['sectors'], fresh_manifest['sectors'])
+        self.assertEqual(meta_out['sectors'], fresh_manifest['sectors'])
+
+    def test_download_project_and_saved_project_rebuild_fresh_planproj_without_queuing_sync(self):
+        from django.db.models.signals import post_save
+        from zipfile import ZipFile
+
+        plan_data = plan_fixture(self.client, 'pdf', pdf_upload()).json()
+        plan = PdfPlan.objects.get(pk=plan_data['id'])
+        saved, _ = SavedProject.objects.update_or_create(
+            pdf_plan=plan, defaults={'name': plan.name, 'content': b'', 'saved_by': self.user},
+        )
+
+        # Add a marker and sector AFTER creating SavedProject (without calling save_project).
+        m_res = self.client.post(
+            plan_data['markers_url'],
+            json.dumps({'page': 1, 'x': 0.4, 'y': 0.5, 'label': 'Motor Fresco', 'origin': 'blank', 'category_id': str(self.category.pk)}),
+            content_type='application/json',
+        )
+        self.assertEqual(m_res.status_code, 201)
+        sector = {'id': str(uuid4()), 'name': 'Sector Fresco', 'shape': 'rectangle', 'color': '#2563eb', 'page': 1, 'x': 120, 'y': 140, 'width': 80, 'height': 60, 'rotation': 0}
+        self.assertEqual(self.client.post(plan_data['sectors_url'], json.dumps({'action': 'save', 'sector': sector}), content_type='application/json').status_code, 200)
+
+        signals_fired = []
+
+        def on_saved(sender, **kwargs):
+            signals_fired.append(sender)
+
+        post_save.connect(on_saved, sender=SavedProject)
+        self.addCleanup(post_save.disconnect, on_saved, sender=SavedProject)
+
+        with patch.object(monitor, 'queue_saved_project_sync', side_effect=AssertionError('Export must never queue cloud sync')):
+            # Local mode: refreshes .planproj on disk via .update() with zero post_save signals.
+            r1 = self.client.get(plan_data['export_project_url'])
+            self.assertEqual(r1.status_code, 200)
+            body1 = b''.join(r1.streaming_content)
+            r1.close()
+            with ZipFile(BytesIO(body1)) as zf:
+                m1 = json.loads(zf.read('manifest.json'))
+            self.assertEqual([item['label'] for item in m1['markers']], ['Motor Fresco'])
+            self.assertEqual([item['name'] for item in m1['sectors']], ['Sector Fresco'])
+            saved.refresh_from_db()
+            saved_ref = SavedProject.objects.filter(pk=saved.pk).values_list('content', flat=True).get()
+            self.assertTrue(saved_ref.endswith('.planproj'), saved_ref)
+
+            # Add another marker -> download_saved_project must NOT return stale cached ZIP.
+            m2_res = self.client.post(
+                plan_data['markers_url'],
+                json.dumps({'page': 1, 'x': 0.6, 'y': 0.7, 'label': 'Motor Dos', 'origin': 'blank', 'category_id': str(self.category.pk)}),
+                content_type='application/json',
+            )
+            self.assertEqual(m2_res.status_code, 201)
+            r2 = self.client.get(reverse('download_saved_project', args=[saved.pk]))
+            self.assertEqual(r2.status_code, 200)
+            body2 = b''.join(r2.streaming_content)
+            r2.close()
+            with ZipFile(BytesIO(body2)) as zf:
+                m2 = json.loads(zf.read('manifest.json'))
+            self.assertEqual([item['label'] for item in m2['markers']], ['Motor Fresco', 'Motor Dos'])
+            self.assertEqual(signals_fired, [])
+
+            # Cloud mode: still builds fresh .planproj on demand and keeps SavedProject.content untouched.
+            SavedProject.objects.filter(pk=saved.pk).update(content='')
+            with override_settings(PLANOS_CLOUD_MODE=True):
+                r3 = self.client.get(reverse('download_saved_project', args=[saved.pk]))
+                self.assertEqual(r3.status_code, 200)
+                body3 = b''.join(r3.streaming_content)
+                r3.close()
+            with ZipFile(BytesIO(body3)) as zf:
+                m3 = json.loads(zf.read('manifest.json'))
+            self.assertEqual([item['label'] for item in m3['markers']], ['Motor Fresco', 'Motor Dos'])
+            self.assertEqual(SavedProject.objects.filter(pk=saved.pk).values_list('content', flat=True).get(), '')
+            self.assertEqual(signals_fired, [])
 
     def test_create_marker_skips_eligible_users_for_future_maintenance_and_notifies_when_due(self):
         from datetime import date, timedelta

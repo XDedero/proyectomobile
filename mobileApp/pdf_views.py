@@ -320,6 +320,9 @@ def import_pdf(request):
 @api_permissions()
 def detail_pdf(request, plan_id):
     plan = get_object_or_404(PdfPlan, pk=plan_id)
+    if not plan.draft_of_id and not plan.auto_save:
+        plan.auto_save = True
+        PdfPlan.objects.filter(pk=plan.pk, auto_save=False).update(auto_save=True)
     if plan.cloud_origin and not plan.draft_of_id:
         from .cloud_projects import CloudUnavailable, sync_mobile_workbook
         try:

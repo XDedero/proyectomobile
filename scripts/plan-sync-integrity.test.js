@@ -560,3 +560,93 @@ test('listSaved statusOnly never overwrites global can_delete_pdf_plan with fals
     });
     assert.equal(fullSync.appState.user.permissions.can_delete_pdf_plan, false);
 });
+
+test('exportProjectWithProgress shows #planExportProgressBar, guards double clicks, downloads blob, and handles errors', async () => {
+    const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
+    const cssSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.css'), 'utf8');
+    const exportFnSrc = extractFunction(wfSrc, 'async function exportProjectWithProgress(');
+    const clearFnSrc = extractFunction(wfSrc, 'function clearExportTimers(');
+
+    assert.match(cssSrc, /\.plan-export-progress-bar\s*\{[^}]*z-index:\s*2850/);
+    assert.match(wfSrc, /planExportBar\.id\s*=\s*'planExportProgressBar'/);
+    assert.match(wfSrc, /await exportProjectWithProgress\(current\.plan\.export_project_url,\s*current\.plan\.name\)/);
+    assert.match(wfSrc, /exportProjectWithProgress\(local\.export_url,\s*name\)/);
+
+    function createBar() {
+        return { hidden: true, dataset: {} };
+    }
+    const label = { textContent: '' };
+    const timer = { textContent: '' };
+    const progress = { value: 0 };
+    const detail = { textContent: '' };
+    const bar = createBar();
+    const clicked = [];
+    const statusMessages = [];
+    let fetchCalls = 0;
+    let resolveFetch;
+    let fetchMode = 'ok';
+    const ctx = {
+        planExportBar: bar,
+        planExportLabel: label,
+        planExportTimerEl: timer,
+        planExportProgressEl: progress,
+        planExportDetailEl: detail,
+        exporting: false,
+        exportJobId: 0,
+        exportTickTimer: null,
+        exportHideTimer: null,
+        active: { plan: { name: 'Planta.pdf' } },
+        formatElapsed: (ms) => `${(ms / 1000).toFixed(1).replace('.', ',')} s`,
+        status: (msg, err) => statusMessages.push({ msg, err }),
+        performance: { now: () => 1000 },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
+        document: {
+            body: { append: () => {} },
+            createElement: () => ({
+                href: '', download: '',
+                click() { clicked.push({ href: this.href, download: this.download }); },
+                remove() {},
+            }),
+        },
+        fetch: () => {
+            fetchCalls++;
+            if (fetchMode === 'pending') {
+                return new Promise((resolve) => { resolveFetch = resolve; });
+            }
+            if (fetchMode === 'error') {
+                return Promise.resolve({ ok: false, json: async () => ({ error: 'Fallo al empaquetar' }) });
+            }
+            return Promise.resolve({ ok: true, blob: async () => ({ size: 12 }) });
+        },
+        Promise, String, Math, Error,
+    };
+    vm.runInNewContext(`${clearFnSrc}\n${exportFnSrc}`, ctx);
+
+    // Double-click guard while pending.
+    fetchMode = 'pending';
+    const first = ctx.exportProjectWithProgress('/api/projects/pdf/1/download/', 'Planta.pdf');
+    assert.equal(bar.hidden, false);
+    assert.equal(bar.dataset.state, 'uploading');
+    assert.equal(label.textContent, 'Actualizando .planproj…');
+    assert.equal(detail.textContent, 'Empaquetando plano, botones y Excel…');
+    await ctx.exportProjectWithProgress('/api/projects/pdf/1/download/', 'Planta.pdf');
+    assert.equal(fetchCalls, 1);
+    resolveFetch({ ok: true, blob: async () => ({ size: 12 }) });
+    await first;
+    assert.equal(bar.dataset.state, 'done');
+    assert.equal(label.textContent, '.planproj actualizado');
+    assert.equal(progress.value, 100);
+    assert.deepEqual(clicked, [{ href: 'blob:test', download: 'Planta.planproj' }]);
+
+    // Error handling clears exporting flag and surfaces message.
+    fetchMode = 'error';
+    await ctx.exportProjectWithProgress('/api/projects/pdf/1/download/', 'Planta.pdf');
+    assert.equal(bar.dataset.state, 'error');
+    assert.equal(detail.textContent, 'Fallo al empaquetar');
+    assert.equal(ctx.exporting, false);
+    assert.equal(statusMessages[0].err, true);
+});

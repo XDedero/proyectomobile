@@ -722,6 +722,56 @@ def _sql_value(value):
     return _sql_text(value)
 
 
+def _mobile_project_manifest_sql(company_uuid, key, plan_name, manifest, *, files_update_sql=''):
+    if not company_uuid or not key:
+        return ''
+    manifest_json = _sql_text(json.dumps(manifest, ensure_ascii=False))
+    inner = (
+        "BEGIN "
+        "IF to_regclass('app_mobile.projects') IS NOT NULL THEN "
+        "UPDATE app_mobile.projects "
+        f"SET revision = gen_random_uuid(), name = {_sql_text(plan_name)}, "
+        f"manifest = {manifest_json}::jsonb{files_update_sql}, updated_at = now() "
+        f"WHERE company_id = {_sql_text(company_uuid)}::uuid "
+        f"AND project_key = {_sql_text(key)} AND deleted_at IS NULL; "
+        "END IF; "
+        "END;"
+    )
+    tag = '$rel_mob$'
+    suffix = 0
+    while tag in inner:
+        suffix += 1
+        tag = f'$rel_mob_{suffix}$'
+    return f"DO {tag} {inner} {tag};\n"
+
+
+def _mobile_file_json(record, name, *, fallback_size=0, fallback_sha=''):
+    drive_id = record.get('drive_file_id') or ''
+    if not drive_id:
+        return None
+    size_val = record.get('size_bytes')
+    try:
+        size_int = int(size_val) if size_val is not None else int(fallback_size or 0)
+    except (TypeError, ValueError):
+        size_int = int(fallback_size or 0)
+    entry = {
+        'id': drive_id,
+        'name': record.get('name') or name,
+    }
+    if size_int > 0:
+        entry['size'] = str(size_int)
+    if record.get('md5_checksum'):
+        entry['md5Checksum'] = str(record['md5_checksum']).lower()
+    sha = record.get('sha256_checksum') or fallback_sha
+    if sha:
+        entry['sha256Checksum'] = str(sha).lower()
+    if record.get('modified_time'):
+        entry['modifiedTime'] = str(record['modified_time'])
+    if record.get('drive_version'):
+        entry['version'] = str(record['drive_version'])
+    return entry
+
+
 def _manifest_extra_sha256(manifest):
     """Hash portable fields not mirrored to SQL marker columns (sectors, descriptions, maintenance, defects)."""
     marker_extras = []
@@ -1199,6 +1249,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
     refs = [index for index, item in enumerate(manifest['markers']) if item.get('descriptions')]
     display = manifest.get('display_settings', {})
     company = workspace.get()
+    from .models import RELONCAVI_COMPANY_ID
+    company_uuid = str(company.company_id) if company else str(RELONCAVI_COMPANY_ID)
     active_key = (company.company_id if company else None, saved_pk or plan_pk, saved_at.isoformat())
     pinned_refs = tuple({ref for ref in (content_reference, workbook_ref) if isinstance(ref, str) and ref})
     pinned_now = [False]
@@ -1218,8 +1270,8 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         found = [row['id'] for row in last_sql_rows() if isinstance(row, dict) and isinstance(row.get('id'), int)]
         return dict(zip(curr_rows, found)) if len(found) == len(curr_rows) else None
 
-    def synced_state(pdf_drive_id, excel_drive_id, key, source_hash, workbook_hash, remote_ids):
-        return {
+    def synced_state(pdf_drive_id, excel_drive_id, key, source_hash, workbook_hash, remote_ids, remote_workbook_sha256=''):
+        data = {
             'pdf_id': pdf_drive_id, 'excel_id': excel_drive_id, 'key': key,
             'source_sha256': source_hash, 'workbook_sha256': workbook_hash,
             'manifest_extra_sha256': manifest_extra_sha256, 'title': title,
@@ -1227,6 +1279,9 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             'listing': bool(manifest.get('listing')), 'revision': workbook_args[1], 'plan_mode': workbook_args[2],
             'markers': curr_rows, 'remote_marker_ids': remote_ids,
         }
+        if remote_workbook_sha256:
+            data['remote_workbook_sha256'] = str(remote_workbook_sha256).lower()
+        return data
 
     def read_workbook_only():
         if content_reference:
@@ -1292,8 +1347,9 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             book_sql = (f"UPDATE public.workbook_documents SET revision = {int(workbook_args[1] or 1)}, "
                         f"plan_mode = {_sql_text(workbook_args[2] or 'pdf')}, updated_at = CURRENT_TIMESTAMP "
                         f"WHERE drive_file_id = {_sql_text(excel_drive_id)};\n")
+            mobile_sql = _mobile_project_manifest_sql(company_uuid, key, plan_name, manifest)
             full_body = (name_sql + book_sql + _plan_catalog_sql(excel_drive_id, key, manifest, None)
-                         + _sync_marker_snapshot(pdf_drive_id, manifest, sql_only=True))
+                         + _sync_marker_snapshot(pdf_drive_id, manifest, sql_only=True) + mobile_sql)
             full_script = wrap(full_body, pdf_drive_id, True)
             delta = None
             if curr_rows is not None and isinstance(prev_cloud.get('markers'), dict):
@@ -1307,10 +1363,15 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     head += book_sql
                 head += _plan_catalog_sql(excel_drive_id, key, manifest, prev_cloud)
                 with_ids = bool(delta[0].strip())
+                if manifest_extra_sha256 != prev_cloud.get('manifest_extra_sha256') or head or with_ids:
+                    head += mobile_sql
                 body = head + delta[0]
                 script = wrap(body, pdf_drive_id, with_ids) if body.strip() else None
-            synced = synced_state(pdf_drive_id, excel_drive_id, key, source_sha256, workbook_sha256,
-                                  remote_ids if delta is not None else {})
+            synced = synced_state(
+                pdf_drive_id, excel_drive_id, key, source_sha256, workbook_sha256,
+                remote_ids if delta is not None else {},
+                remote_workbook_sha256=prev_cloud.get('remote_workbook_sha256') or '',
+            )
             if script is None:
                 database_ok = True
             else:
@@ -1366,8 +1427,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 and prev_cloud.get('source_sha256') == source_sha256
                 and (prev_cloud.get('title') or '').casefold() == title.casefold()
             )
-            if (same_pdf and prev_cloud.get('workbook_sha256') == workbook_sha256
-                    and prev_cloud.get('manifest_extra_sha256') == manifest_extra_sha256):
+            if same_pdf and prev_cloud.get('workbook_sha256') == workbook_sha256:
                 unchanged = pdf_reused = True
                 database_ok = publish_unchanged(prev_base, prev_cloud, current_pdf_id, current_previous_workbook_version)
                 if superseded:
@@ -1570,7 +1630,16 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             snapshot_markers = _sync_marker_snapshot(pdf_drive_id, manifest, sql_only=True)
             display_json = json.dumps(display).replace("'", "''")
             display_sql = f"UPDATE public.pdf_plans SET display_settings='{display_json}'::jsonb WHERE drive_file_id='{pdf_drive_id}';"
-            full_script = wrap(body + snapshot_markers + display_sql, pdf_drive_id, True)
+            files_update_sql = ''
+            wb_file_meta = _mobile_file_json(book, f'{basename}.xlsx', fallback_size=len(workbook_content))
+            if wb_file_meta:
+                files_expr = f"jsonb_set(COALESCE(files, '{{}}'::jsonb), '{{workbook}}', {_sql_text(json.dumps(wb_file_meta))}::jsonb, true)"
+                src_file_meta = _mobile_file_json(pdf, pdf_name, fallback_size=src_size, fallback_sha=actual_source_sha256)
+                if src_file_meta and src_file_meta.get('md5Checksum'):
+                    files_expr = f"jsonb_set({files_expr}, '{{source}}', {_sql_text(json.dumps(src_file_meta))}::jsonb, true)"
+                files_update_sql = f", files = {files_expr}"
+            mobile_sql = _mobile_project_manifest_sql(company_uuid, key, plan_name, manifest, files_update_sql=files_update_sql)
+            full_script = wrap(body + snapshot_markers + display_sql + mobile_sql, pdf_drive_id, True)
             delta = None
             known_ids = {}
             if (prev_cloud and curr_rows is not None and isinstance(prev_cloud.get('markers'), dict)
@@ -1580,12 +1649,15 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
             script, with_ids = full_script, True
             if delta is not None:
                 with_ids = bool(delta[0].strip())
-                script = wrap(body + delta[0] + display_sql, pdf_drive_id, with_ids)
+                script = wrap(body + delta[0] + display_sql + mobile_sql, pdf_drive_id, with_ids)
             wb_version = workbook_version(remote)
             pair = drive_pair_version(remote)
             checksums = drive_pair_checksums(remote)
-            synced = synced_state(pdf_drive_id, excel_drive_id, key, actual_source_sha256, actual_workbook_sha256,
-                                  known_ids if delta is not None else {})
+            synced = synced_state(
+                pdf_drive_id, excel_drive_id, key, actual_source_sha256, actual_workbook_sha256,
+                known_ids if delta is not None else {},
+                remote_workbook_sha256=book.get('sha256_checksum') or '',
+            )
             preserved_base = _preserve_sheets(dict(base_state), prev_base)
             receipt = {'sql': full_script, 'pdf_pk': plan_pk, 'workbook_version': wb_version, 'base_state': preserved_base,
                        'synced_cloud': {**synced, 'remote_marker_ids': {}}}

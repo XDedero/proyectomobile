@@ -900,7 +900,18 @@ def project_file(content, name):
 def download_project(request, kind, plan_id):
     plan = get_plan(kind, plan_id)
     try:
-        return project_file(export_project(kind, plan), plan.name)
+        archive = export_project(kind, plan)
+        if not getattr(settings, 'PLANOS_CLOUD_MODE', False):
+            target = {'pdf_plan': plan.draft_of_id or plan.pk}
+            existing = SavedProject.objects.filter(**target).values_list('pk', 'content').first()
+            if existing:
+                from .file_content import write_content
+                saved_pk, previous_ref = existing
+                new_ref = write_content(archive, 'planproj')
+                SavedProject.objects.filter(pk=saved_pk).update(name=plan.name, content=new_ref)
+                if isinstance(previous_ref, str) and previous_ref and previous_ref != new_ref:
+                    _schedule_cleanup_replaced_content(previous_ref)
+        return project_file(archive, plan.name)
     except (ValidationError, OSError) as exc:
         return error_response(exc)
 
@@ -914,23 +925,15 @@ def download_saved_project(request, saved_id):
         return error_response('Su rol no permite exportar este plano.', 403)
     try:
         kind = 'pdf'
-        reference = saved.__dict__['content']
-        if reference and not getattr(settings, 'PLANOS_CLOUD_MODE', False):
-            from zipfile import BadZipFile, ZipFile
-            from .file_content import open_content
-            stream = open_content(reference)
-            try:
-                has_source = False
-                with ZipFile(stream) as archive:
-                    has_source = f'plan/source.{kind}' in archive.namelist()
-                if has_source:
-                    stream.seek(0)
-                    return FileResponse(stream, as_attachment=True,
-                                        filename=Path(saved.name).stem + '.planproj', content_type='application/zip')
-            except (BadZipFile, OSError):
-                pass
-            stream.close()
-        return project_file(export_project(kind, plan), saved.name)
+        archive = export_project(kind, plan)
+        if not getattr(settings, 'PLANOS_CLOUD_MODE', False):
+            from .file_content import write_content
+            previous_ref = saved.__dict__.get('content')
+            new_ref = write_content(archive, 'planproj')
+            SavedProject.objects.filter(pk=saved.pk).update(name=plan.name, content=new_ref)
+            if isinstance(previous_ref, str) and previous_ref and previous_ref != new_ref:
+                _schedule_cleanup_replaced_content(previous_ref)
+        return project_file(archive, plan.name)
     except (ValidationError, OSError) as exc:
         return error_response(exc)
 

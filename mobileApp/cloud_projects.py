@@ -480,6 +480,56 @@ def manifest_metadata(manifest):
     return {'name': manifest.get('name'), 'plan_mode': manifest.get('workbook_mode'), 'markers': manifest.get('markers'), 'display_settings':manifest.get('display_settings', {}), 'sectors': manifest.get('sectors', [])}
 
 
+def _latest_mobile_manifest(project_key, excel_id, excel_sha256, expected_sheets):
+    """Return the latest metadata-only manifest from app_mobile.projects when it matches Drive's XLSX."""
+    if (not project_key or not excel_id or not excel_sha256
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', str(project_key))
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', str(excel_id))
+            or not re.fullmatch(r'[a-fA-F0-9]{64}', str(excel_sha256))):
+        return None
+    from .models import RELONCAVI_COMPANY_ID
+    from .tenant_runtime import workspace
+    company = workspace.get()
+    company_uuid = str(company.company_id) if company else str(RELONCAVI_COMPANY_ID)
+    safe_key = str(project_key).replace("'", "''")
+    safe_excel = str(excel_id).replace("'", "''")
+    safe_sha = str(excel_sha256).lower()
+    sql = (
+        "SELECT manifest FROM app_mobile.projects "
+        f"WHERE company_id = '{company_uuid}'::uuid "
+        f"AND project_key = '{safe_key}' "
+        "AND deleted_at IS NULL "
+        f"AND files->'workbook'->>'id' = '{safe_excel}' "
+        f"AND lower(COALESCE(files->'workbook'->>'sha256Checksum', '')) = '{safe_sha}' "
+        "LIMIT 1;"
+    )
+    try:
+        result = supabase_query(sql, read_only=True)
+    except CloudUnavailable:
+        return None
+    rows = result.get('rows') if isinstance(result, dict) else None
+    if not rows or not isinstance(rows[0], dict):
+        return None
+    manifest = rows[0].get('manifest')
+    if isinstance(manifest, str):
+        try:
+            manifest = json.loads(manifest)
+        except ValueError:
+            return None
+    if (not isinstance(manifest, dict)
+            or manifest.get('format') != 'motor-plan-project'
+            or manifest.get('version') != 3
+            or manifest.get('kind') != 'pdf'):
+        return None
+    manifest_sheets = manifest.get('sheets')
+    if not isinstance(manifest_sheets, list) or not manifest_sheets:
+        return None
+    names = [row.get('name') for row in manifest_sheets if isinstance(row, dict) and isinstance(row.get('name'), str)]
+    if len(names) != len(manifest_sheets) or set(names) != set(expected_sheets):
+        return None
+    return manifest
+
+
 def read_cloud_snapshot(pdf_id):
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', pdf_id):
         raise ValidationError('El identificador del plano en la nube no es válido.')
@@ -507,6 +557,16 @@ def read_cloud_snapshot(pdf_id):
         if (not isinstance(portable, dict) or portable.get('format') != 'motor-plan-project'
                 or portable.get('version') != 3 or portable.get('kind') != 'pdf'):
             raise ValidationError('El Excel contiene una configuración de proyecto incompatible.')
+        expected_sheets = [
+            row.get('name') for row in (portable.get('sheets') or [])
+            if isinstance(row, dict) and isinstance(row.get('name'), str)
+        ]
+        if expected_sheets and project.get('projectKey') and project.get('excelId') and project.get('excelChecksum'):
+            latest_manifest = _latest_mobile_manifest(
+                project['projectKey'], project['excelId'], project['excelChecksum'], expected_sheets,
+            )
+            if latest_manifest is not None:
+                portable = latest_manifest
         metadata = manifest_metadata(portable)
         warning = ''
     return project, source, content, metadata, portable, warning
@@ -643,9 +703,18 @@ def sync_mobile_workbook(plan, user=None):
             except OSError:
                 current_sha = ''
 
+    synced_cloud = base.get('synced_cloud') if isinstance(base.get('synced_cloud'), dict) else {}
+    remote_wb_sha = str(synced_cloud.get('remote_workbook_sha256') or '').lower()
+    same_as_last_upload = bool(
+        expected_sha
+        and synced_cloud.get('excel_id') == excel_id
+        and remote_wb_sha == expected_sha
+        and current_sha
+        and str(synced_cloud.get('workbook_sha256') or '').lower() == current_sha
+    )
     wb_bytes = None
     remote = None
-    if not (expected_sha and current_sha == expected_sha):
+    if not (expected_sha and (current_sha == expected_sha or same_as_last_upload)):
         args = ['--read-workbook', '--drive-id', plan.cloud_origin]
         if excel_id and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', excel_id):
             args.extend(['--excel-id', excel_id])
