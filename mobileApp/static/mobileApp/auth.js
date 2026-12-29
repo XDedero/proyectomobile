@@ -43,6 +43,7 @@
         const previousId = appState.user?.id;
         if (previousId && previousId !== user?.id) {
             window.pdfWorkflow?.reset?.();
+            window.workbookEditor?.clearCache?.();
             window.planVersions?.reset();
             window.projectWorkspace?.reset();
             window.pieceLibrary?.reset();

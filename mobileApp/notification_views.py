@@ -15,7 +15,7 @@ from django.views.decorators.http import require_http_methods, require_POST
 from .authorization import is_administrator
 from .cloud_projects import CloudUnavailable
 from .company_brand import brand_context
-from .device_push import format_summary_body, public_key, push_worker_wakeup, validate_subscription
+from .device_push import _active_session_keys, format_summary_body, public_key, push_worker_wakeup, validate_subscription
 from .maintenance_alerts import account_name, prune_expired_notifications, touch_inboxes
 from .models import DevicePushDelivery, DevicePushSubscription, MaintenanceNotification
 from .notification_recipients import recipient_catalog
@@ -63,18 +63,24 @@ def compose_announcement(request):
                 if company:
                     recipients = [workspace_user(account) for account in recipients]
                 recipient_ids = sorted({user.pk for user in recipients})
-                items = MaintenanceNotification.objects.bulk_create([
-                    MaintenanceNotification(recipient_id=recipient_id, kind=MaintenanceNotification.Kind.GENERAL,
-                                            day=timezone.localdate(), sender_name=account_name(request.user),
-                                            title=form.cleaned_data['title'], message=form.cleaned_data['message'])
-                    for recipient_id in recipient_ids
-                ], batch_size=500)
-                touch_inboxes(recipient_ids)
-                transaction.on_commit(push_worker_wakeup.set)
-            count = len(items)
-            messages.success(request, 'Notificación enviada a 1 usuario.' if count == 1
-                             else f'Notificación enviada a {count} usuarios.')
-            return redirect('compose_announcement')
+                try:
+                    items = MaintenanceNotification.objects.bulk_create([
+                        MaintenanceNotification(recipient_id=recipient_id, kind=MaintenanceNotification.Kind.GENERAL,
+                                                day=timezone.localdate(), sender_name=account_name(request.user),
+                                                title=form.cleaned_data['title'], message=form.cleaned_data['message'])
+                        for recipient_id in recipient_ids
+                    ], batch_size=500)
+                except IntegrityError:
+                    form.add_error('recipients', 'Uno de los destinatarios ya no existe. Recarga la página e intenta nuevamente.')
+                    items = None
+                else:
+                    touch_inboxes(recipient_ids)
+                    transaction.on_commit(push_worker_wakeup.set)
+            if items is not None:
+                count = len(items)
+                messages.success(request, 'Notificación enviada a 1 usuario.' if count == 1
+                                 else f'Notificación enviada a {count} usuarios.')
+                return redirect('compose_announcement')
     return render(request, 'mobileApp/compose_announcement.html', {
         'form': form, 'asset_version': asset_version(),
         **(company.brand if company else brand_context()),
@@ -83,9 +89,22 @@ def compose_announcement(request):
 
 @transaction.atomic
 def _dismiss_notification(user, notification_id):
+    from .accounts import is_primary_administrator
+    from .maintenance_reports import button_users, published_button
+    from .models import PdfMarker
     item = get_object_or_404(MaintenanceNotification.objects.select_for_update(),
                             pk=notification_id, recipient=user)
-    if not item.can_dismiss:
+    dismissible = item.can_dismiss
+    if not dismissible and item.kind == MaintenanceNotification.Kind.DEFECT and not item.button_deleted:
+        if not is_administrator(user):
+            dismissible = True
+        elif not is_primary_administrator(user):
+            button = published_button(item.maintenance_key) if item.maintenance_key else PdfMarker.objects.filter(
+                plan__draft_of__isnull=True, plan__name=item.plan_name, label=item.button_name,
+            ).select_related('plan').first()
+            if button is not None and user not in button_users(button, sync=True)[1]:
+                dismissible = True
+    if not dismissible:
         return False
     item.delete()
     touch_inboxes([user.pk])
@@ -143,9 +162,12 @@ def push_subscription(request):
                 should_wake = False
                 if existing is None:
                     prune_expired_notifications(recipient=request.user)
-                    had_other_subscription = DevicePushSubscription.objects.filter(
-                        recipient=request.user,
-                    ).exclude(session_key=session_key).exists()
+                    other_keys = set(
+                        DevicePushSubscription.objects.filter(recipient=request.user)
+                        .exclude(session_key=session_key)
+                        .values_list('session_key', flat=True)
+                    )
+                    had_other_subscription = bool(other_keys and _active_session_keys(other_keys, None))
                     backlog = MaintenanceNotification.objects.filter(
                         recipient=request.user,
                     ).exclude(push_state=MaintenanceNotification.PushState.SENT)
@@ -171,14 +193,18 @@ def push_subscription(request):
                             push_state=MaintenanceNotification.PushState.PENDING,
                         )
                         should_wake = True
-                subscriptions.delete()
-                DevicePushSubscription.objects.create(
-                    recipient=request.user,
-                    session_key=session_key,
-                    pending_summary=pending_summary,
-                    summary_available_at=summary_available_at,
-                    **data,
-                )
+                    DevicePushSubscription.objects.create(
+                        recipient=request.user,
+                        session_key=session_key,
+                        pending_summary=pending_summary,
+                        summary_available_at=summary_available_at,
+                        **data,
+                    )
+                else:
+                    # Update rotated subscription keys in place to avoid cascading delivery deletion.
+                    for field, value in data.items():
+                        setattr(existing, field, value)
+                    existing.save(update_fields=list(data.keys()))
                 if should_wake:
                     transaction.on_commit(push_worker_wakeup.set)
     except IntegrityError:

@@ -728,6 +728,8 @@ def delete_cloud_project(request, pdf_id):
             f"{mobile_delete_sql}COMMIT;",
             read_only=False,
         )
+        from .terminal_monitor import mark_cloud_key_deleted
+        mark_cloud_key_deleted(project_key, pdf_id)
         drive_command('--delete-project', '--drive-id', pdf_id, '--excel-id', excel_id)
     except (CloudUnavailable, OSError) as exc:
         return error_response(exc, status=503)
@@ -791,6 +793,10 @@ def save_project(request, kind, plan_id):
             saved, layout_changed = persist_project(kind, plan, request.user, check_conflict=bool(working is not None or offline_sync))
             from django.db.models import F
             from .models import LivePlanState
+            if working is not None or layout_changed:
+                LivePlanState.objects.filter(pdf_plan_id=plan.pk).update(
+                    revision=F('revision') + 1,
+                )
             LivePlanState.objects.filter(pdf_plan_id=plan.pk).update(
                 archived_revision=F('revision'),
             )
@@ -992,6 +998,10 @@ def project_file(content, name):
 def download_project(request, kind, plan_id):
     plan = get_plan(kind, plan_id)
     try:
+        from .plan_workbook import markers as plan_markers, materialize_button_sources
+        if kind == 'pdf' and plan_markers(plan).filter(source_workbook__isnull=False).exists():
+            with transaction.atomic():
+                materialize_button_sources(plan, request.user)
         archive = export_project(kind, plan)
         if not getattr(settings, 'PLANOS_CLOUD_MODE', False) and not getattr(plan, 'draft_of_id', None):
             target = {'pdf_plan': plan.pk}
@@ -1017,6 +1027,10 @@ def download_saved_project(request, saved_id):
         return error_response('Su rol no permite exportar este plano.', 403)
     try:
         kind = 'pdf'
+        from .plan_workbook import markers as plan_markers, materialize_button_sources
+        if plan_markers(plan).filter(source_workbook__isnull=False).exists():
+            with transaction.atomic():
+                materialize_button_sources(plan, request.user)
         archive = export_project(kind, plan)
         if not getattr(settings, 'PLANOS_CLOUD_MODE', False):
             from .file_content import write_content
@@ -1037,6 +1051,8 @@ def upload_project(request):
     upload = request.FILES.get('file')
     if upload is None:
         return error_response('Seleccione un archivo de proyecto .planproj.')
+    publish = capabilities(request.user)['can_save_pdf_plan']
+    plan = None
     try:
         from .cloud_projects import CloudUnavailable
         with transaction.atomic():
@@ -1045,10 +1061,23 @@ def upload_project(request):
                 plan.auto_save = True
                 plan.save(update_fields=['auto_save'])
             LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
-            persist_project(kind, plan, request.user, live=True)
+            if publish:
+                persist_project(kind, plan, request.user, live=True)
+                if kind == 'pdf':
+                    from .maintenance_reports import refresh_button_inboxes
+                    for marker in plan.markers.exclude(maintenance_key__isnull=True):
+                        refresh_button_inboxes(marker)
     except (CloudUnavailable, OSError):
+        if plan is not None:
+            for ref in (plan.source.name if plan.source else '', plan.workbook.__dict__.get('content') if plan.workbook_id else ''):
+                if ref:
+                    _schedule_cleanup_replaced_content(ref)
         return error_response('No se pudo almacenar el proyecto en este momento. Intente nuevamente.', status=503)
     except ValidationError as exc:
+        if plan is not None:
+            for ref in (plan.source.name if plan.source else '', plan.workbook.__dict__.get('content') if plan.workbook_id else ''):
+                if ref:
+                    _schedule_cleanup_replaced_content(ref)
         return error_response(exc)
     return JsonResponse({'kind': kind, 'plan': pdf_data(plan)}, status=201)
 
@@ -1206,6 +1235,12 @@ def project_version(request, kind, plan_id):
               'live_revision': revision_token(request.user, plan),
               'auto_save': bool(plan.auto_save),
               'refresh_url': reverse('refresh_project', args=[kind, plan.pk]), 'verified': True}
+    if plan.cloud_origin and not pending_upload:
+        from .cloud_projects import sync_mobile_workbook
+        try:
+            sync_mobile_workbook(plan, request.user)
+        except (CloudUnavailable, ValidationError):
+            pass
     if plan.cloud_origin and plan.cloud_workbook_version and not pending_upload:
         try:
             remote = cloud_project_reference(plan.cloud_origin)
@@ -1234,9 +1269,21 @@ def refresh_project(request, kind, plan_id):
             pending_upload = has_unsynced_local_changes(plan)
             if pending_upload:
                 return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
+            from .cloud_projects import sync_mobile_workbook
+            before_wb = (plan.workbook_id, plan.workbook.revision if plan.workbook_id else None)
+            try:
+                sync_mobile_workbook(plan, request.user)
+            except (CloudUnavailable, ValidationError):
+                pass
+            after_wb = (plan.workbook_id, plan.workbook.revision if plan.workbook_id else None)
+            wb_updated = after_wb != before_wb
             if plan.cloud_workbook_version:
                 remote = cloud_project_reference(plan.cloud_origin)
                 if remote and remote.get('excelId') and drive_pair_matches(plan, remote):
+                    if wb_updated:
+                        state, _ = LivePlanState.objects.get_or_create(pdf_plan=plan, defaults={'revision': 1, 'archived_revision': 1})
+                        next_rev = state.revision + 1
+                        LivePlanState.objects.filter(pk=state.pk).update(revision=next_rev, archived_revision=next_rev, editor=request.user)
                     return JsonResponse({'plan': pdf_data(plan), 'warning': ''})
             plan, warning = restore(plan.cloud_origin, request.user, replace_plan=plan)
             restored = True

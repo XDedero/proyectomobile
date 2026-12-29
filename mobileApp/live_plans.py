@@ -316,7 +316,7 @@ def changes(request, kind, plan_id):
 
     if not request.user.is_authenticated or kind != 'pdf':
         return HttpResponse(status=403)
-    base_fields = ('id', 'auto_save', 'sectors', 'cloud_key', 'draft_of_id', 'imported_by_id', 'owner_username', 'cloud_origin')
+    base_fields = ('id', 'auto_save', 'sectors', 'cloud_key', 'draft_of_id', 'imported_by_id', 'owner_username', 'cloud_origin', 'cloud_base_state')
     plan, replaced = find_plan_or_replacement(
         plan_id,
         cloud_key=request.GET.get('cloud_key', ''),
@@ -330,8 +330,12 @@ def changes(request, kind, plan_id):
     state = LivePlanState.objects.filter(**target(plan)).values('pk', 'revision', 'archived_revision').first()
     if state and state['revision'] != state['archived_revision']:
         transaction.on_commit(lambda pk=state['pk']: queue_backup(pk))
+    has_mobile_wb = bool(
+        isinstance(plan.cloud_base_state, dict)
+        and isinstance(plan.cloud_base_state.get('mobile_workbook'), dict)
+    )
     revision = revision_token(request.user, plan, state=state)
-    if not replaced and request.GET.get('since') == revision:
+    if not replaced and not has_mobile_wb and request.GET.get('since') == revision:
         return HttpResponse(status=204)
     full_qs = PdfPlan.objects.select_related('workbook', 'listing', 'imported_by')
     full_plan, refetched_replaced = find_plan_or_replacement(
@@ -342,10 +346,14 @@ def changes(request, kind, plan_id):
     replaced = replaced or refetched_replaced
     if not can_access_plan(request.user, full_plan):
         return HttpResponse(status=403)
+    wb_updated = False
     if full_plan.cloud_origin:
         from .cloud_projects import CloudUnavailable, sync_mobile_workbook
+        before_wb = (full_plan.workbook_id, full_plan.workbook.revision if full_plan.workbook_id else None)
         try:
             if sync_mobile_workbook(full_plan, request.user):
+                after_wb = (full_plan.workbook_id, full_plan.workbook.revision if full_plan.workbook_id else None)
+                wb_updated = after_wb != before_wb
                 reloaded, reloaded_replaced = find_plan_or_replacement(
                     full_plan.pk, cloud_key=full_plan.cloud_key, cloud_origin=full_plan.cloud_origin, queryset=full_qs,
                 )
@@ -354,7 +362,12 @@ def changes(request, kind, plan_id):
                     replaced = replaced or reloaded_replaced
         except (CloudUnavailable, ValidationError):
             pass
-    if replaced:
+    if wb_updated:
+        state_obj, _ = LivePlanState.objects.get_or_create(**target(full_plan), defaults={'revision': 1, 'archived_revision': 1})
+        next_rev = state_obj.revision + 1
+        LivePlanState.objects.filter(pk=state_obj.pk).update(revision=next_rev, archived_revision=next_rev, editor=request.user)
+        revision = revision_token(request.user, full_plan, state={'revision': next_rev})
+    elif replaced:
         revision = revision_token(request.user, full_plan)
     data = pdf_data(full_plan)
     data['permissions'] = capabilities(request.user, full_plan)

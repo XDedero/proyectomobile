@@ -35,6 +35,13 @@ class CloudUnavailable(Exception):
         self.code = code
 
 
+class DriveStorageError(CloudUnavailable, OSError):
+    """Raised by GoogleDriveStorage so both CloudUnavailable and OSError handlers catch it."""
+    def __init__(self, message, *, code='unavailable'):
+        OSError.__init__(self, message)
+        self.code = code
+
+
 def command_json(command, message, *, timeout, env=None):
     try:
         result = subprocess.run(command, cwd=settings.BASE_DIR, capture_output=True, text=True,
@@ -305,6 +312,17 @@ def postgres_query(database_url, sql, *, read_only):
                 except Exception:
                     pass
                 connection = None
+            except Exception:
+                try:
+                    if not connection.closed:
+                        connection.rollback()
+                        pool.put_nowait(connection)
+                except Exception:
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
+                raise
 
         connection = psycopg.connect(database_url, **connection_options)
         keep_connection = False
@@ -807,6 +825,20 @@ def sync_mobile_workbook(plan, user=None):
                 for row in spec_rows
             ])
             locked.markers.filter(source_workbook__isnull=True).exclude(sheet_name='').update(workbook=document)
+            synced_names = {row['name'] for row in spec_rows}
+            stale_sources = list(
+                locked.markers.filter(source_workbook__isnull=False, sheet_name__in=synced_names)
+                .values_list('pk', 'source_workbook_id')
+            )
+            if stale_sources:
+                stale_ids = [pk for pk, _ in stale_sources]
+                stale_doc_ids = {doc_id for _, doc_id in stale_sources if doc_id}
+                locked.markers.filter(pk__in=stale_ids).update(
+                    workbook=document, source_workbook=None, source_sheet='', source_output='', source_revision=None,
+                )
+                WorkbookDocument.objects.filter(
+                    pk__in=stale_doc_ids, plan_mode='source', markers__isnull=True,
+                ).delete()
             locked.workbook = document
             locked.listing = document if listings else None
 

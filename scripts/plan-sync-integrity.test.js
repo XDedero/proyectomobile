@@ -810,3 +810,31 @@ test('button-details.js never auto-saves maintenance edits on change until Guard
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(fetchCalls.filter(c => c.method === 'POST').length, 1, 'description mode should still auto-save on change');
 });
+
+test('audit fixes: workbook-editor, button-details pendingFinish, project-workflow guards, and spare-part-picker', () => {
+    const wbeSrc = fs.readFileSync(path.join(staticDir, 'workbook-editor.js'), 'utf8');
+    const bdSrc = fs.readFileSync(path.join(staticDir, 'button-details.js'), 'utf8');
+    const wfSrc = fs.readFileSync(path.join(staticDir, 'project-workflow.js'), 'utf8');
+    const pickerSrc = fs.readFileSync(path.join(staticDir, 'spare-part-picker.js'), 'utf8');
+    const pushSrc = fs.readFileSync(path.join(staticDir, 'device-push.js'), 'utf8');
+
+    // WorkbookEditor: requestClose escape hatch, 409 clears busy before markStale, orphan editor removed, clearCache exposed.
+    assert.match(wbeSrc, /clearCache\(\)/);
+    assert.match(wbeSrc, /Descartar y cerrar/);
+    assert.match(wbeSrc, /error\.status === 409[\s\S]{0,60}this\.setBusy\(false\)[\s\S]{0,40}this\.markStale\(\)/);
+    assert.match(wbeSrc, /markStale\(\)[\s\S]{0,200}this\.cancelCellEditor\(\)/);
+
+    // button-details: pendingFinish re-runs saveDetails(true) when Save clicked mid-request.
+    assert.match(bdSrc, /if \(finish\) context\.pendingFinish = true;/);
+    assert.match(bdSrc, /saveDetails\(nextFinish\);/);
+
+    // project-workflow: orphaned sector sentinel preserved & targetRevision checked before stale error.
+    assert.match(wfSrc, /__deleted_sector__/);
+    const archivedIdx = wfSrc.indexOf('if (targetRevision && archived < targetRevision)');
+    const errorIdx = wfSrc.indexOf("if (saved.cloud_status === 'error')", wfSrc.indexOf('async function awaitAutoSaveCloud('));
+    assert.ok(archivedIdx > 0 && errorIdx > archivedIdx, 'targetRevision check must precede stale cloud_status error check');
+
+    // spare-part-picker: epoch guard & stock sync; device-push: clears ready flag on error.
+    assert.match(pickerSrc, /requestEpoch !== state\.epoch/);
+    assert.match(pushSrc, /delete control\.dataset\.ready;/);
+});

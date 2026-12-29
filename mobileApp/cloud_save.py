@@ -161,7 +161,6 @@ def capture_base_state(plan, content=None, *, source=None, manifest=None, docume
     from .project_service import build_project_manifest
 
     workbook = None
-    document = None
     if content is not None:
         with ZipFile(BytesIO(content)) as archive:
             manifest = json.loads(archive.read('manifest.json'))

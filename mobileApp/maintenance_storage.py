@@ -93,6 +93,10 @@ def call(url, *, token=None, data=None, content_type=None, method='GET', gone_ok
         raise EvidenceUnavailable('No se pudo acceder a Google Drive para las imágenes.') from None
 
 
+class InvalidEvidenceId(EvidenceUnavailable):
+    pass
+
+
 class EvidenceDrive:
     def __init__(self):
         try:
@@ -139,8 +143,8 @@ class EvidenceDrive:
 
     @staticmethod
     def url(file_id):
-        if not DRIVE_ID.fullmatch(file_id):
-            raise EvidenceUnavailable('La referencia de la imagen no es válida.')
+        if not isinstance(file_id, str) or not DRIVE_ID.fullmatch(file_id):
+            raise InvalidEvidenceId('La referencia de la imagen no es válida.')
         return f'https://www.googleapis.com/drive/v3/files/{file_id}'
 
     def download(self, file_id):

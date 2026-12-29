@@ -61,6 +61,7 @@ document.addEventListener('inbox-device-ready', ({ detail: control }) => {
             active = settings.registered && usesCurrentKey(installedSubscription) && Notification.permission === 'granted';
             show(active ? 'Notificaciones activadas.' : 'Recibe los avisos nuevos y un resumen de tus pendientes aunque la app esté cerrada.');
         } catch {
+            delete control.dataset.ready;
             show('No se pudieron preparar las notificaciones. Vuelve a abrir el buzón para reintentar.', true);
         }
     }

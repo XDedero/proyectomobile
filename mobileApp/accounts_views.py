@@ -212,6 +212,8 @@ def manage_user(request):
                 invalidate_user_sessions(user.pk)
                 user.delete()
                 return JsonResponse({'deleted': True})
+            if not user.is_active:
+                raise ValidationError('Esta cuenta está desactivada y no se puede editar.')
             profile = getattr(user, 'app_profile', None)
             if profile is None:
                 profile = UserProfile(user=user, rut=next_test_rut(), rut_is_test=True, role=previous_role)
@@ -236,6 +238,9 @@ def manage_user(request):
                 profile.can_delete_plans = data['can_delete_plans']
             if rut_in_use(rut, exclude_user=user.pk):
                 raise ValidationError('Ya existe un usuario con ese RUT.')
+            from . import shared_accounts
+            if rut != profile.rut and shared_accounts.enabled() and shared_accounts.account_rut_exists(rut):
+                raise ValidationError('Ya existe un usuario con ese RUT.')
             if previous_role == 'administrator' and role != 'administrator':
                 ensure_other_administrator(user)
             user.first_name, user.last_name = first_name, last_name
@@ -257,7 +262,6 @@ def manage_user(request):
                 user.set_password(password)
             user.save()
             profile.full_clean()
-            from . import shared_accounts
             if shared_accounts.enabled() and profile.cloud_id:
                 shared_accounts.update_account(user, profile)
             profile.save()
@@ -267,6 +271,13 @@ def manage_user(request):
                     user.user_permissions.add(permission)
                 else:
                     user.user_permissions.remove(permission)
+                if role == 'viewer':
+                    from .maintenance_alerts import ACTION_KINDS, touch_inboxes
+                    from .models import MaintenanceNotification
+                    MaintenanceNotification.objects.filter(
+                        recipient=user, kind__in=ACTION_KINDS, button_deleted=False,
+                    ).delete()
+                    touch_inboxes([user.pk])
             if changed_role or password is not None:
                 invalidate_user_sessions(user.pk)
         return JsonResponse({'user': user_data(user), 'requires_login': changed_role or password is not None,

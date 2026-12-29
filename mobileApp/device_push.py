@@ -272,12 +272,14 @@ def _deliver_activation_summaries(*, schema=None):
 
 
 def _deliver_single(delivery, pending, ttl, schema):
+    notice_id = delivery.notification_id
     try:
         _send(delivery, ttl, schema)
     except WebPushException as exc:
         status = exc.response.status_code if exc.response is not None else None
         if status in (404, 410):
             delivery.subscription.delete()
+            _mark_notices_sent_if_delivered([notice_id])
             return
         logger.warning('Web Push provider rejected delivery %s (HTTP %s).', delivery.pk, status)
         if status in (408, 429) or status is None or status >= 500:
@@ -290,15 +292,20 @@ def _deliver_single(delivery, pending, ttl, schema):
     else:
         with transaction.atomic():
             if delivery.delete()[0]:
-                _mark_notices_sent_if_delivered([delivery.notification_id])
+                _mark_notices_sent_if_delivered([notice_id])
         return
     delivery.delete()
+    _mark_notices_sent_if_delivered([notice_id])
 
 
 def deliver_push_notifications(*, schema=None):
     from .maintenance_alerts import prune_expired_notifications
     prune_expired_notifications()
-    DevicePushDelivery.objects.filter(expires_at__lte=timezone.now()).delete()
+    expired_qs = DevicePushDelivery.objects.filter(expires_at__lte=timezone.now())
+    expired_notice_ids = list(expired_qs.values_list('notification_id', flat=True).distinct()[:500])
+    if expired_notice_ids:
+        expired_qs.delete()
+        _mark_notices_sent_if_delivered(expired_notice_ids)
     more_summaries = _deliver_activation_summaries(schema=schema)
     more_to_queue = _queue_pending_notifications()
     now = timezone.now()
@@ -327,18 +334,23 @@ def deliver_push_notifications(*, schema=None):
     for group in grouped.values():
         subscription = group[0].subscription
         if subscription.session_key not in active:
+            dropped_notice_ids = [d.notification_id for d in group]
             subscription.delete()
+            _mark_notices_sent_if_delivered(dropped_notice_ids)
             continue
         live_group = []
         expired_ids = []
+        expired_group_notices = []
         check_now = timezone.now()
         for delivery in group:
             if delivery.expires_at <= check_now:
                 expired_ids.append(delivery.pk)
+                expired_group_notices.append(delivery.notification_id)
             else:
                 live_group.append(delivery)
         if expired_ids:
             DevicePushDelivery.objects.filter(pk__in=expired_ids).delete()
+            _mark_notices_sent_if_delivered(expired_group_notices)
         if not live_group:
             continue
         if len(live_group) <= DIGEST_THRESHOLD:
@@ -382,6 +394,7 @@ def deliver_push_notifications(*, schema=None):
         ttl = min(int((delivery.expires_at - timezone.now()).total_seconds()) for delivery in claimed_group)
         if ttl <= 0:
             DevicePushDelivery.objects.filter(pk__in=claimed_ids).delete()
+            _mark_notices_sent_if_delivered([delivery.notification_id for delivery in claimed_group])
             continue
         try:
             _send_digest(subscription, [delivery.notification for delivery in claimed_group], ttl, schema)
@@ -389,6 +402,7 @@ def deliver_push_notifications(*, schema=None):
             status = exc.response.status_code if exc.response is not None else None
             if status in (404, 410):
                 subscription.delete()
+                _mark_notices_sent_if_delivered([delivery.notification_id for delivery in claimed_group])
                 continue
             logger.warning('Web Push provider rejected digest for subscription %s (HTTP %s).', subscription.pk, status)
             if status in (408, 429) or status is None or status >= 500:
@@ -406,5 +420,6 @@ def deliver_push_notifications(*, schema=None):
             continue
         for offset in range(0, len(claimed_ids), 500):
             DevicePushDelivery.objects.filter(pk__in=claimed_ids[offset:offset + 500]).delete()
+        _mark_notices_sent_if_delivered([delivery.notification_id for delivery in claimed_group])
     if len(ready_sub_ids) == PUSH_BATCH_SIZE or more_summaries or more_to_queue:
         push_worker_wakeup.set()

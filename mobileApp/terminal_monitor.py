@@ -1358,10 +1358,11 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
         timings = []
         stage, started = 'queued', queued_at
         pdf_reused = unchanged = superseded = False
+        current_pdf_id = pdf_id
         pending_backfill = None
 
         def is_superseded():
-            return not SavedProject.objects.filter(**target).exists()
+            return is_cloud_key_deleted(assoc_key, current_pdf_id) or not SavedProject.objects.filter(**target).exists()
 
         def next_stage(name):
             nonlocal stage, started
@@ -1467,7 +1468,7 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                 and prev_cloud.get('source_sha256') == source_sha256
                 and (prev_cloud.get('title') or '').casefold() == title.casefold()
             )
-            if same_pdf and prev_cloud.get('workbook_sha256') == workbook_sha256:
+            if same_pdf and prev_cloud.get('workbook_sha256') == workbook_sha256 and not isinstance(prev_base.get('mobile_workbook'), dict):
                 unchanged = pdf_reused = True
                 database_ok = publish_unchanged(prev_base, prev_cloud, current_pdf_id, current_previous_workbook_version)
                 if superseded:
@@ -1658,6 +1659,17 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
                     remote[field] = record[attr]
             if is_superseded():
                 superseded = True
+                if not is_cloud_key_deleted(key, pdf['drive_file_id']):
+                    latest_row = PdfPlan.objects.filter(pk=plan_pk).values_list('cloud_base_state', flat=True).first()
+                    if isinstance(latest_row, dict):
+                        patched = dict(latest_row)
+                        sc = dict(patched.get('synced_cloud') or {})
+                        sc['excel_id'] = book['drive_file_id']
+                        sc['workbook_sha256'] = actual_workbook_sha256
+                        if book.get('sha256_checksum'):
+                            sc['remote_workbook_sha256'] = str(book['sha256_checksum']).lower()
+                        patched['synced_cloud'] = sc
+                        PdfPlan.objects.filter(pk=plan_pk).update(cloud_base_state=patched)
                 return
             identity = snapshot_identity(remote, manifest_metadata(manifest), manifest)
             local = PdfPlan.objects.filter(pk=plan_pk)
@@ -1805,6 +1817,36 @@ def queue_saved_project_sync(kind, plan, content, saved_at, *, content_reference
 
 _REGISTRATION_RETRIES = {}
 _ACTIVE_PUBLISH_KEYS = set()
+_DELETED_CLOUD_KEYS = {}
+_MAX_DELETED_KEYS = 512
+
+
+def _prune_deleted_keys(now):
+    cutoff = now - 300
+    for stale in [k for k, ts in _DELETED_CLOUD_KEYS.items() if ts < cutoff]:
+        _DELETED_CLOUD_KEYS.pop(stale, None)
+    while len(_DELETED_CLOUD_KEYS) >= _MAX_DELETED_KEYS:
+        _DELETED_CLOUD_KEYS.pop(next(iter(_DELETED_CLOUD_KEYS)), None)
+
+
+def mark_cloud_key_deleted(cloud_key='', cloud_origin=''):
+    now = time.monotonic()
+    with _REGISTRATION_LOCK:
+        _prune_deleted_keys(now)
+        if cloud_key:
+            _DELETED_CLOUD_KEYS[f'key:{cloud_key}'] = now
+        if cloud_origin:
+            _DELETED_CLOUD_KEYS[f'origin:{cloud_origin}'] = now
+
+
+def is_cloud_key_deleted(cloud_key='', cloud_origin=''):
+    now = time.monotonic()
+    with _REGISTRATION_LOCK:
+        _prune_deleted_keys(now)
+        return (
+            (bool(cloud_key) and f'key:{cloud_key}' in _DELETED_CLOUD_KEYS)
+            or (bool(cloud_origin) and f'origin:{cloud_origin}' in _DELETED_CLOUD_KEYS)
+        )
 
 
 _MAX_REGISTRATION_RETRIES = 512
@@ -1840,7 +1882,14 @@ def retry_cloud_registrations(project_ids=None):
             _REGISTRATION_RETRIES[key] = now
         def resume(pk=saved.pk, stamp=saved.saved_at, sql=sql, receipt=saved.cloud_receipt):
             query = SavedProject.objects.filter(pk=pk, saved_at=stamp, cloud_status='uploaded')
-            if query.exists() and run_supabase_sql_sync('Confirmación automática del guardado', sql, attempts=1):
+            if not query.exists():
+                return
+            pdf_pk = receipt.get('pdf_pk')
+            if pdf_pk:
+                plan_state = PdfPlan.objects.filter(pk=pdf_pk).values_list('cloud_base_state', flat=True).first()
+                if isinstance(plan_state, dict) and isinstance(plan_state.get('mobile_workbook'), dict):
+                    return
+            if run_supabase_sql_sync('Confirmación automática del guardado', sql, attempts=1):
                 from .cloud_projects import invalidate_cloud_projects_cache
                 invalidate_cloud_projects_cache()
                 query.update(cloud_status='synced', cloud_stage='done', cloud_progress=100, cloud_error='')
@@ -1889,7 +1938,7 @@ def retry_cloud_registrations(project_ids=None):
             _prune_registration_retries(now)
             _REGISTRATION_RETRIES[key] = now
         try:
-            queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference=content_ref or '')
+            queue_saved_project_sync('pdf', plan, None, saved.saved_at, content_reference=content_ref or '', live=True)
         except OSError:
             SavedProject.objects.filter(pk=saved.pk, saved_at=saved.saved_at, cloud_status='pending').update(
                 cloud_status='error',
