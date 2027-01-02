@@ -423,22 +423,39 @@
         return false;
     }
 
-    async function sendLive(url, request, plan) {
+    async function sendLive(url, options, inputRequest, plan) {
         const owner = appState.user?.id;
         if (!owner) throw new Error('Inicia sesión para guardar los cambios en la nube.');
         const token = newToken();
-        const headers = new Headers(request.headers);
+        const headers = new Headers(options.headers || (inputRequest ? inputRequest.headers : undefined));
         headers.set('X-CSRFToken', csrfToken());
         headers.set('X-Reloncavi-Expected-User', String(owner));
         headers.set('X-Live-Plan', `${plan.kind}/${plan.cloud_key}`);
         headers.set('X-Live-Token', token);
-        const bodyBlob = request.body ? await request.blob() : null;
+        // Send FormData/string/Blob bodies directly instead of round-tripping through
+        // new Request(...).blob(), which in Firefox can emit Content-Length: 0 for FormData.
+        let body = null;
+        if (options.body !== undefined) {
+            body = options.body;
+            if (typeof FormData === 'function' && body instanceof FormData) {
+                headers.delete('content-type');
+            }
+        } else if (inputRequest) {
+            const clone = inputRequest.clone();
+            const contentType = (clone.headers.get('content-type') || '').toLowerCase();
+            if (contentType.startsWith('multipart/form-data')) {
+                body = await clone.formData();
+                headers.delete('content-type');
+            } else {
+                body = clone.body ? await clone.blob() : null;
+            }
+        }
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 45_000);
         try {
             const response = await nativeFetch(url.pathname + url.search, {
                 method: 'POST', credentials: 'same-origin', headers,
-                body: bodyBlob, signal: controller.signal,
+                body, signal: controller.signal,
             });
             if (proxyUnavailable(response)) {
                 throw Object.assign(new Error(OFFLINE_ERROR), { isNetworkError: true });
@@ -450,19 +467,18 @@
         } finally { clearTimeout(timer); }
     }
 
-    async function liveRequest(url, options, plan) {
+    async function liveRequest(url, options, plan, inputRequest = null) {
         await ready;
         if (!navigator.onLine) {
             disconnected = true;
             emit();
             throw new Error(OFFLINE_ERROR);
         }
-        const request = new Request(url, options);
         liveSending++;
         emit();
         const started = performance.now();
         try {
-            const response = await sendLive(url, request, plan);
+            const response = await sendLive(url, options, inputRequest, plan);
             disconnected = false;
             plan._queuedOfflineSave = false;
             const latencyMs = Math.round(performance.now() - started);
@@ -511,7 +527,7 @@
         const standaloneBook = url.pathname.includes('/workbooks/') && (editor?.pieceEdit || editor?.context === 'piece-import');
         if (method === 'POST' && plan?.auto_save === true && plan.cloud_key && !plan.is_draft && !standaloneBook
                 && !isInspectRequest(options) && livePaths.test(url.pathname)) {
-            return liveRequest(url, options, plan);
+            return liveRequest(url, options, plan, input instanceof Request ? input : null);
         }
         const send = async () => {
             const response = await nativeFetch(input, options);
